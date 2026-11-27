@@ -8,6 +8,7 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
 foreach ($name in @('transaction.ps1','paths.ps1','service.ps1','provider.ps1')) {
     . (Join-Path $PSScriptRoot $name)
 }
+. (Join-Path $PSScriptRoot 'uninstall-user-data.ps1')
 $script:ProductionServiceStartPolicy = ${function:Start-BlazerServiceIfRequired}
 $script:ProductionRegistryPath = ${function:Assert-BlazerRegistryPath}
 $script:NativeGetAcl = Get-Command -Name Get-Acl -CommandType Cmdlet
@@ -300,6 +301,39 @@ function Test-UpgradePolicy {
     Assert-Throws { Get-BlazerValidatedState $context Install } 'require an owned Blazer installation'
 }
 
+function Test-OptInUserDataRemoval {
+    $sid='S-1-5-21-111-222-333-1001'
+    $transaction='a'*32
+    $receipt=[pscustomobject]@{schema=1; operation='Uninstall'; result='complete';
+        transaction=$transaction; operator_sid=$sid; remove_local_user_data=$false}
+    Assert-True (-not (Test-BlazerUserDataReceipt $receipt $sid $transaction)) 'Default uninstall must preserve local data.'
+    $receipt.remove_local_user_data=$true
+    Assert-True (-not (Test-BlazerUserDataReceipt $receipt $sid ('b'*32))) 'Reject consent for another transaction.'
+    Assert-True (-not (Test-BlazerUserDataReceipt $receipt 'S-1-5-21-111-222-333-1002' $transaction)) 'Reject consent for another user.'
+    $receipt.result='failed'
+    Assert-True (-not (Test-BlazerUserDataReceipt $receipt $sid $transaction)) 'Reject consent when uninstall failed.'
+    $receipt.result='complete'
+    Assert-True (Test-BlazerUserDataReceipt $receipt $sid $transaction) 'Honor matching opt-in after successful uninstall.'
+
+    $local=New-CaseDirectory 'uninstall-local-data'
+    $target=Join-Path $local 'Blazer'
+    $sibling=New-CaseDirectory 'uninstall-independent-data'
+    $outside=Join-Path $sibling 'keep.txt'
+    [IO.File]::WriteAllText($outside,'keep')
+    Remove-BlazerLocalUserData $local
+    [void][IO.Directory]::CreateDirectory($target)
+    $catalog=Join-Path $target 'catalog.sealed'
+    [IO.File]::WriteAllText($catalog,'fixture')
+    $junction=Join-Path $target 'unrelated'
+    New-Item -ItemType Junction -Path $junction -Target $sibling | Out-Null
+    try {
+        Assert-Throws { Remove-BlazerLocalUserData $local } 'reparse point'
+        Assert-True ((Test-Path -LiteralPath $catalog) -and (Test-Path -LiteralPath $outside)) 'Reject a junction before deleting either tree.'
+    } finally { [IO.Directory]::Delete($junction) }
+    Remove-BlazerLocalUserData $local
+    Assert-True ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $outside)) 'Delete only the regular Blazer directory.'
+}
+
 function Test-PriorServiceStates {
     # These local fake adapters shadow the fail-closed guards only for this
     # production-function test; no live CIM object is obtained or modified.
@@ -381,7 +415,7 @@ function Test-NativeRegistryReadOnlyPreflight {
 }
 
 try {
-    $tests=@('Test-GracefulProcessOrdering','Test-BackupAndRestore','Test-FreshRegistrationRollbackPreservesForeignFiles','Test-EarlyCloseFailurePreservesRunningInstallation','Test-AtomicJson','Test-CleanupTombstone','Test-OperationOrdering','Test-UpgradePolicy','Test-PriorServiceStates','Test-RegistrySecurityPolicy','Test-NativeRegistryReadOnlyPreflight')
+    $tests=@('Test-GracefulProcessOrdering','Test-BackupAndRestore','Test-FreshRegistrationRollbackPreservesForeignFiles','Test-EarlyCloseFailurePreservesRunningInstallation','Test-AtomicJson','Test-CleanupTombstone','Test-OperationOrdering','Test-UpgradePolicy','Test-OptInUserDataRemoval','Test-PriorServiceStates','Test-RegistrySecurityPolicy','Test-NativeRegistryReadOnlyPreflight')
     if(@($Case | Where-Object { $_ -notin $tests }).Count){throw 'Unknown installer acceptance case.'}
     foreach ($test in $tests) {
         if($Case.Count -gt 0 -and $test -notin $Case){continue}

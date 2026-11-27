@@ -7,6 +7,7 @@ SetCompressor /SOLID zlib
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "nsDialogs.nsh"
 !include "security.nsh"
 
 !define PRODUCT_KEY "Software\KobaProduction\Blazer"
@@ -35,6 +36,8 @@ Var StageDirectory
 Var PowerShell
 Var MaintenanceCode
 Var MaintenanceOutput
+Var UserDataCheckbox
+Var RemoveLocalUserData
 
 !define MUI_ABORTWARNING
 !define MUI_CUSTOMFUNCTION_ABORT OnSetupAbort
@@ -46,6 +49,7 @@ Var MaintenanceOutput
 !insertmacro MUI_PAGE_LICENSE "${APP_LICENSE}"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
+UninstPage custom un.UserDataPage un.SaveUserDataChoice
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
@@ -59,6 +63,14 @@ LangString WrongPlatform ${LANG_ENGLISH} "Blazer requires 64-bit Windows 10 or n
 LangString WrongPlatform ${LANG_RUSSIAN} "Для Blazer требуется 64-разрядная Windows 10 или новее."
 LangString StartNormally ${LANG_ENGLISH} "Start this installer normally, without 'Run as administrator'. It requests administrator permission immediately at startup."
 LangString StartNormally ${LANG_RUSSIAN} "Запустите установщик обычным способом, без «Запуск от имени администратора». Права запрашиваются сразу при запуске."
+LangString UserDataTitle ${LANG_ENGLISH} "Local Blazer data"
+LangString UserDataTitle ${LANG_RUSSIAN} "Локальные данные Blazer"
+LangString UserDataDescription ${LANG_ENGLISH} "Choose whether to keep your profiles, subscriptions and settings."
+LangString UserDataDescription ${LANG_RUSSIAN} "Выберите, сохранить ли ваши профили, подписки и настройки."
+LangString UserDataRemove ${LANG_ENGLISH} "Delete my local Blazer data"
+LangString UserDataRemove ${LANG_RUSSIAN} "Удалить мои локальные данные Blazer"
+LangString UserDataFailure ${LANG_ENGLISH} "Blazer was uninstalled, but its local data could not be completely deleted."
+LangString UserDataFailure ${LANG_RUSSIAN} "Blazer удалён, но полностью удалить его локальные данные не удалось."
 
 !macro InitBootstrap Prefix
 Function ${Prefix}Initialize
@@ -226,7 +238,11 @@ Function ${Prefix}Initialize
   ; when UAC uses another administrator's credentials. It never shows a wizard.
   ClearErrors
 !if "${Prefix}" S== "un."
-  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction _?=$INSTDIR' SW_SHOWNORMAL
+  StrCpy $0 ""
+  ${If} ${Silent}
+    StrCpy $0 "/S"
+  ${EndIf}
+  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $0 _?=$INSTDIR' SW_SHOWNORMAL
 !else
   ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $UpdateMode' SW_SHOWNORMAL
 !endif
@@ -239,6 +255,9 @@ Function ${Prefix}Initialize
   ClearErrors
   ReadRegStr $0 HKLM "${PRODUCT_KEY}" "ProductId"
   ${If} ${Errors}
+    ${IfNot} ${Silent}
+      Call un.RemoveRequestedUserData
+    ${EndIf}
     SetErrorLevel 0
     Quit
   ${EndIf}
@@ -264,6 +283,7 @@ Function .onInit
   Call Initialize
 FunctionEnd
 Function un.onInit
+  StrCpy $RemoveLocalUserData ${BST_UNCHECKED}
   Call un.Initialize
 FunctionEnd
 Function OnSetupAbort
@@ -271,6 +291,43 @@ Function OnSetupAbort
 FunctionEnd
 Function un.OnSetupAbort
   SetErrorLevel 1602
+FunctionEnd
+
+Function un.UserDataPage
+  nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -Command "[Console]::Write([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"'
+  Pop $0
+  Pop $1
+  ${If} $0 != "0"
+  ${OrIf} $1 != $OperatorSid
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "$(UserDataTitle)" "$(UserDataDescription)"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == "error"
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 5u 100% 14u "$(UserDataRemove)"
+  Pop $UserDataCheckbox
+  ${NSD_SetState} $UserDataCheckbox $RemoveLocalUserData
+  nsDialogs::Show
+FunctionEnd
+
+Function un.SaveUserDataChoice
+  ${NSD_GetState} $UserDataCheckbox $RemoveLocalUserData
+FunctionEnd
+
+Function un.RemoveRequestedUserData
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "uninstall-user-data.ps1"
+  File "paths.ps1"
+  nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall-user-data.ps1" -OperatorSid "$OperatorSid" -Transaction "$Transaction"'
+  Pop $0
+  Pop $1
+  ${If} $0 != "0"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(UserDataFailure)" /SD IDOK
+  ${EndIf}
 FunctionEnd
 
 Function RequestAppLaunch
@@ -420,7 +477,11 @@ SectionEnd
 Section "Uninstall"
   ${If} $Elevated == "1"
     !insertmacro ExtractMaintenance uninstall
-    nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$StageDirectory\maintenance\maintenance.ps1" -Operation Uninstall -OperatorSid "$OperatorSid" -BootstrapPid $BootstrapPid -SetupPath "$EXEPATH" -Transaction "$Transaction"'
+    StrCpy $1 ""
+    ${If} $RemoveLocalUserData == ${BST_CHECKED}
+      StrCpy $1 "-RemoveLocalUserData"
+    ${EndIf}
+    nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$StageDirectory\maintenance\maintenance.ps1" -Operation Uninstall -OperatorSid "$OperatorSid" -BootstrapPid $BootstrapPid -SetupPath "$EXEPATH" -Transaction "$Transaction" $1'
     Pop $MaintenanceCode
     Pop $MaintenanceOutput
     DetailPrint "$MaintenanceOutput"

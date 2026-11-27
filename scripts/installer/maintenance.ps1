@@ -7,7 +7,8 @@ param(
     [int]$BootstrapPid,
     [string]$SetupPath,
     [string]$Transaction,
-    [switch]$Update
+    [switch]$Update,
+    [switch]$RemoveLocalUserData
 )
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 Set-StrictMode -Version Latest
@@ -48,6 +49,8 @@ $resultPath = $null
 $started = [DateTime]::UtcNow.ToString('o')
 try {
     Assert-BlazerSetupCaller
+    $recordUserDataConsent = $Operation -eq 'Uninstall' -and $RemoveLocalUserData -and
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq $OperatorSid
     $mutex = [Threading.Mutex]::new($false, 'Global\KobaProduction.Blazer.Setup')
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another Blazer installation or removal is already running.' }
@@ -64,7 +67,15 @@ try {
     if ($Operation -eq 'Recover') { Write-Output 'SETUP_RECOVERY_COMPLETE'; exit 0 }
     if ($Operation -eq 'Install') { $context.Payload=Read-BlazerIncomingPayload; $context.Metadata=$context.Payload }
     Invoke-BlazerInstallation (New-BlazerWindowsProvider $context) $Operation
-    try { Write-BlazerJson $resultPath @{ schema=1; operation=$Operation; transaction=$Transaction; result='complete'; started=$started; completed=[DateTime]::UtcNow.ToString('o') } }
+    $result = @{ schema=1; operation=$Operation; transaction=$Transaction; result='complete'; started=$started; completed=[DateTime]::UtcNow.ToString('o') }
+    if ($recordUserDataConsent) {
+        $result.remove_local_user_data = $true
+        $result.operator_sid = $OperatorSid
+    }
+    try {
+        Write-BlazerJson $resultPath $result
+        if ($recordUserDataConsent) { Set-BlazerProtectedFile $resultPath }
+    }
     catch { Write-Warning ('SETUP_DIAGNOSTIC_WRITE_FAILED: ' + $_.Exception.Message) }
     Write-Output 'SETUP_COMPLETE'
     exit 0
