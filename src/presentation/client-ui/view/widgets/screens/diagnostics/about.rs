@@ -7,9 +7,10 @@ use super::{
 use crate::view::widgets::connection_controls::CONNECTION_CONTROL_WIDTH;
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, action_button};
 use crate::view::widgets::layout::modal_content_width;
-use crate::{AppUpdates, UpdateRelease};
+use crate::{AppBuildChannel, AppUpdates, UpdateRelease};
 
 const REPOSITORY_URL: &str = "https://github.com/KobaProduction/Blazer";
+const RELEASES_URL: &str = "https://github.com/KobaProduction/Blazer/releases";
 const CONTENT_INSET: i8 = 10;
 const CONTENT_GAP: f32 = 10.0;
 
@@ -21,7 +22,6 @@ impl ViewFrame<'_> {
             .data_mut(|data| data.get_temp::<bool>(licenses_id))
             .unwrap_or_default();
         let rows = [
-            (self.tr(Key::AboutVersion), Some(APP_VERSION)),
             (
                 self.tr(Key::AboutCoreVersion),
                 self.snapshot
@@ -42,6 +42,7 @@ impl ViewFrame<'_> {
             ),
         ];
         group(ui, None, |ui| {
+            self.about_version(ui);
             for (label, value) in rows {
                 setting_row(ui, label, |ui| match value {
                     Some(value) => {
@@ -55,6 +56,12 @@ impl ViewFrame<'_> {
             setting_row(ui, self.tr(Key::AboutRepository), |ui| {
                 ui.hyperlink_to("KobaProduction/Blazer", REPOSITORY_URL);
             });
+            if self.view.host.app_updates.is_some() {
+                divider(ui);
+                setting_row(ui, self.tr(Key::AboutInstallers), |ui| {
+                    ui.hyperlink_to("Nightly / Stable", RELEASES_URL);
+                });
+            }
         });
         self.application_update(ui);
         group(ui, None, |ui| {
@@ -74,6 +81,26 @@ impl ViewFrame<'_> {
         }
         ui.ctx()
             .data_mut(|data| data.insert_temp(licenses_id, licenses_open));
+    }
+
+    fn about_version(&self, ui: &mut egui::Ui) {
+        setting_row(ui, self.tr(Key::AboutVersion), |ui| {
+            ui.add(egui::Label::new(APP_VERSION).truncate())
+                .on_hover_text(APP_VERSION);
+        });
+        divider(ui);
+        if let Some(updates) = &self.view.host.app_updates {
+            let channel = match updates.build_channel {
+                AppBuildChannel::Local => self.tr(Key::AboutLocalBuild).to_owned(),
+                AppBuildChannel::Nightly { sequence } => format!("Nightly {sequence}"),
+                AppBuildChannel::Stable => "Stable".to_owned(),
+            };
+            setting_row(ui, self.tr(Key::AboutBuildChannel), |ui| {
+                ui.add(egui::Label::new(&channel).truncate())
+                    .on_hover_text(&channel);
+            });
+            divider(ui);
+        }
     }
 
     fn licenses_dialog(&self, ui: &egui::Ui, id: egui::Id) -> bool {
@@ -314,7 +341,7 @@ impl ViewFrame<'_> {
         }
         divider(ui);
         update_details(ui, |ui| {
-            ui.label(self.message(Key::AboutUpdateTitle, &[("version", "0.2")]));
+            ui.label(self.message(Key::AboutUpdateTitle, &[("version", "0.2 · Nightly 101")]));
             ui.label(self.tr(Key::AboutUpdatePreview));
             self.preview_update_buttons(ui, id);
         });

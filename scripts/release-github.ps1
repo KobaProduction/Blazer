@@ -95,8 +95,8 @@ function Publish-Preview {
 
     # Move the tag only after the successor is uploaded and verified.
     Invoke-Gh @('api', '--method', 'PATCH', "repos/$repository/git/refs/tags/preview", '-f', "sha=$head", '-F', 'force=true') | Out-Null
-    $notes = "Установщик Blazer $version, preview $sequence из main, коммит $head. GitHub Actions: $env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT. ZIP — внутренний комплект закреплённого ядра для следующей сборки."
-    Invoke-Gh @('release', 'edit', 'preview', '--title', "Blazer $version prerelease ($short)", '--notes', $notes,
+    $notes = "Установщик Blazer $version Nightly $sequence из ветки main. Коммит $head, запуск GitHub Actions $env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT. ZIP — внутренний комплект закреплённого ядра для следующей сборки."
+    Invoke-Gh @('release', 'edit', 'preview', '--title', "Blazer $version Nightly $sequence", '--notes', $notes,
         '--prerelease', '--latest=false', '--repo', $repository)
     foreach ($old in $release.assets) {
         if (($old.name -cmatch $previewAsset -or $old.name -cmatch $previewInstallerAsset) -and
@@ -175,5 +175,5 @@ if ($Stage -eq 'Build') {
     Publish-Preview
 } else {
     # Tag creation is explicit. Publishing this package leaves the tagged source intact.
-    Invoke-Gh @('release', 'create', "v$version", $setupPath, $metadataPath, $archivePath, '--verify-tag', '--title', "Blazer $version", '--generate-notes', '--repo', $repository)
+    Invoke-Gh @('release', 'create', "v$version", $setupPath, $metadataPath, $archivePath, '--verify-tag', '--title', "Blazer $version Stable", '--generate-notes', '--repo', $repository)
 }

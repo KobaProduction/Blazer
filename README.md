@@ -179,7 +179,7 @@ pwsh -NoProfile -File scripts/build-windows.ps1
 `-Configuration Release`.
 `-Configuration Release -Installer` дополнительно собирает единый Windows
 Setup с клиентом, закреплённым BlazeCore, Wintun и управлением службой туннеля.
-Этот preview требует чистого checkout. Для незакоммиченных исходников есть
+Сборка Nightly требует чистого checkout. Для незакоммиченных исходников есть
 `-Configuration Release -DevelopmentInstaller`: неустанавливаемый compile-check
 артефакт с текущим клиентом, без публикации и без заявления immutable identity.
 Установщик использует мастер NSIS с русским и английским интерфейсом;
@@ -196,7 +196,7 @@ Setup с клиентом, закреплённым BlazeCore, Wintun и упр�
 
 ## Версии и обновления
 
-Версию стабильного выпуска задаёт Git-тег `vX.Y`, например `v0.1`. В Windows её показывают `blazer --version`,
+Версию выпуска Stable задаёт Git-тег `vX.Y`, например `v0.1`. В Windows её показывают `blazer --version`,
 свойства EXE и экран «О программе». Для обычных локальных сборок версия берётся
 из `Cargo.toml`. На Android `-TaggedVersion` берёт версию из тега для отладочного APK,
 `-Distribution Direct` собирает подписанный APK для GitHub. Канал Google Play
@@ -205,12 +205,15 @@ Setup с клиентом, закреплённым BlazeCore, Wintun и упр�
 
 `-Configuration Release -ReleaseArchive` собирает Windows Setup из чистого checkout
 тега для [GitHub Releases](https://github.com/KobaProduction/Blazer/releases).
-Пуш в `main` обновляет единственный [Windows prerelease](https://github.com/KobaProduction/Blazer/releases/tag/preview).
-Стабильный Setup публикуется по тегу `vX.Y`. Номер preview — количество
-first-parent коммитов Git; полный коммит отличает сборки с одинаковым `X.Y`.
-В Windows проверьте обновления в разделе «О программе», скачайте проверенный
-установщик. Сразу появится UAC, затем мастер, в котором нужно подтвердить
-установку. Отмена мастера или UAC оставляет
+Пуш в `main` обновляет единый выпуск [Nightly](https://github.com/KobaProduction/Blazer/releases/tag/preview).
+Stable публикуется по тегу `vX.Y`. Номер Nightly — количество коммитов
+по первым родителям Git. Полный SHA отличает сборки с одинаковым `X.Y`.
+Встроенное обновление использует канал установленного клиента. Чтобы перейти
+между Nightly и Stable, вручную запустите Setup нужного канала с той же или
+более новой версией `X.Y`. В заголовке мастера указан выбранный канал.
+В Windows проверьте обновления в разделе «О программе» и скачайте установщик.
+После проверки файла нажмите «Установить». Сразу появится UAC, затем мастер,
+в котором нужно подтвердить установку. Отмена мастера или UAC оставляет
 приложение открытым. [Установка и границы проверки](docs/windows-installation.md) ·
 [Контракт выпусков](docs/architecture.md#версионирование-и-выпуски)
 

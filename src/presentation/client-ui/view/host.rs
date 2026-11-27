@@ -8,6 +8,13 @@ pub type CaptureQrImage = Arc<dyn Fn() -> ImportResult + Send + Sync>;
 pub type ScanQrCamera = Arc<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>;
 pub type OpenUpdates = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+pub enum AppBuildChannel {
+    Local,
+    Nightly { sequence: u32 },
+    Stable,
+}
+
 #[derive(Clone)]
 pub struct UpdateRelease {
     pub version: String,
@@ -42,6 +49,7 @@ pub enum AppUpdateStatus {
 }
 
 pub struct AppUpdates {
+    pub build_channel: AppBuildChannel,
     pub check: Arc<dyn Fn() + Send + Sync>,
     pub download: Option<Arc<dyn Fn() + Send + Sync>>,
     pub install: Arc<dyn Fn() + Send + Sync>,

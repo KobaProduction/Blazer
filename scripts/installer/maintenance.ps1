@@ -6,7 +6,8 @@ param(
     [string]$OperatorSid,
     [int]$BootstrapPid,
     [string]$SetupPath,
-    [string]$Transaction
+    [string]$Transaction,
+    [switch]$Update
 )
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 Set-StrictMode -Version Latest
@@ -58,7 +59,7 @@ try {
     Set-BlazerProtectedDirectory $logs
     $resultPath = Join-Path $logs 'last-result.json'
     $context = @{ Directory=(Get-BlazerDirectory); OperatorSid=$OperatorSid; Transaction=$Transaction;
-        PayloadDirectory=$PayloadDirectory; Payload=$null; Metadata=$null }
+        PayloadDirectory=$PayloadDirectory; Payload=$null; Metadata=$null; Update=[bool]$Update }
     Repair-BlazerPendingTransaction $context
     if ($Operation -eq 'Recover') { Write-Output 'SETUP_RECOVERY_COMPLETE'; exit 0 }
     if ($Operation -eq 'Install') { $context.Payload=Read-BlazerIncomingPayload; $context.Metadata=$context.Payload }

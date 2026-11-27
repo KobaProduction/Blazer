@@ -274,17 +274,30 @@ function Test-OperationOrdering {
 function Test-UpgradePolicy {
     $installed=@{version='0.1';channel='preview';sequence=10;commit=('a'*40)}
     $incoming=@{version='0.1';channel='preview';sequence=11;commit=('b'*40)}
-    Assert-BlazerUpgradePolicy $installed $incoming
+    Assert-BlazerUpgradePolicy $installed $incoming -Update
     $incoming.sequence=9
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'newer|source history'
     $incoming.sequence=10
-    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'newer|source history'
+    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'newer|source history'
     $incoming.channel='stable'
     Assert-BlazerUpgradePolicy $installed $incoming
+    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'installed Blazer release channel'
     $installed.channel='stable'; $incoming.channel='preview'; $incoming.sequence=11
-    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'preview cannot replace'
+    Assert-BlazerUpgradePolicy $installed $incoming
+    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'installed Blazer release channel'
+    $incoming.version='0.2'
+    Assert-BlazerUpgradePolicy $installed $incoming
+    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'installed Blazer release channel'
+    $incoming.channel='stable'
+    Assert-BlazerUpgradePolicy $installed $incoming -Update
     $incoming.version='0.0'
+    Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'newer version'
+    $incoming.channel='preview'
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'newer version'
+
+    $context=New-Context 'update-without-installation'
+    $context.Update=$true
+    Assert-Throws { Get-BlazerValidatedState $context Install } 'require an owned Blazer installation'
 }
 
 function Test-PriorServiceStates {

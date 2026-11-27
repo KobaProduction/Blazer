@@ -11,7 +11,7 @@ SetCompressor /SOLID zlib
 
 !define PRODUCT_KEY "Software\KobaProduction\Blazer"
 !define PRODUCT_ID "KobaProduction.Blazer.Windows"
-Name "Blazer ${APP_VERSION}"
+Name "Blazer ${APP_VERSION} ${APP_CHANNEL_LABEL}"
 OutFile "${SETUP_OUTPUT}"
 InstallDir "$PROGRAMFILES64\Blazer"
 Icon "${APP_ICON}"
@@ -29,6 +29,7 @@ Var OperatorSid
 Var BootstrapPid
 Var Transaction
 Var Arguments
+Var UpdateMode
 Var StageRoot
 Var StageDirectory
 Var PowerShell
@@ -121,6 +122,17 @@ Function ${Prefix}Initialize
     Quit
   ${EndIf}
   ${GetParameters} $Arguments
+!if "${Prefix}" S== ""
+  StrCpy $UpdateMode ""
+  ${GetOptions} $Arguments "/UPDATE" $0
+  ${IfNot} ${Errors}
+    ${If} $0 != ""
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    StrCpy $UpdateMode "/UPDATE"
+  ${EndIf}
+!endif
   ClearErrors
   ${GetOptions} $Arguments "/ELEVATED=" $Elevated
   ${If} $Elevated == "1"
@@ -216,7 +228,7 @@ Function ${Prefix}Initialize
 !if "${Prefix}" S== "un."
   ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction _?=$INSTDIR' SW_SHOWNORMAL
 !else
-  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction' SW_SHOWNORMAL
+  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $UpdateMode' SW_SHOWNORMAL
 !endif
   ${If} ${Errors}
     MessageBox MB_OK|MB_ICONINFORMATION "$(Cancelled)" /SD IDOK
@@ -386,7 +398,11 @@ Section "Blazer"
       SetErrorLevel 2
       Abort
     ${EndIf}
-    nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$StageDirectory\maintenance\maintenance.ps1" -Operation Install -PayloadDirectory "$StageDirectory\payload" -OperatorSid "$OperatorSid" -BootstrapPid $BootstrapPid -SetupPath "$EXEPATH" -Transaction "$Transaction"'
+    StrCpy $1 ""
+    ${If} $UpdateMode == "/UPDATE"
+      StrCpy $1 "-Update"
+    ${EndIf}
+    nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$StageDirectory\maintenance\maintenance.ps1" -Operation Install -PayloadDirectory "$StageDirectory\payload" -OperatorSid "$OperatorSid" -BootstrapPid $BootstrapPid -SetupPath "$EXEPATH" -Transaction "$Transaction" $1'
     Pop $MaintenanceCode
     Pop $MaintenanceOutput
     DetailPrint "$MaintenanceOutput"

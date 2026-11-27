@@ -54,7 +54,9 @@ try {
         schema=1; product=$script:BlazerProduct; target='windows-x86_64'; version=$Version;
         channel=$Channel; sequence=$Sequence; commit=$Commit; files=$inventory }
     $temporary = Join-Path $stage $name
+    $channelLabel = if ($Development) { 'Development' } elseif ($Channel -eq 'preview') { 'Nightly' } else { 'Stable' }
     $arguments = @('/V2','/WX','/INPUTCHARSET','UTF8',"/DAPP_VERSION=$Version","/DSETUP_OUTPUT=$temporary",
+        "/DAPP_CHANNEL_LABEL=$channelLabel",
         "/DPAYLOAD_DIRECTORY=$payload", "/DAPP_ICON=$(Join-Path $repo 'src/platform/windows/assets/blazer.ico')",
         "/DAPP_LICENSE=$(Join-Path $repo 'LICENSE')", (Join-Path $PSScriptRoot 'blazer.nsi'))
     if ($Development) { $arguments = @('/DDEVELOPMENT_BUILD=1') + $arguments }

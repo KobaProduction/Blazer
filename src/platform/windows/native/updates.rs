@@ -84,6 +84,7 @@ pub(super) fn controls(context: &egui::Context) -> AppUpdates {
         Arc::new(move || for_download.download()) as Arc<dyn Fn() + Send + Sync>
     });
     AppUpdates {
+        build_channel: feed::build_channel(),
         check: Arc::new(move || for_check.check()),
         download,
         install: Arc::new(move || for_install.install()),

@@ -2,7 +2,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use client_ui::UpdateRelease;
+use client_ui::{AppBuildChannel, UpdateRelease};
 use reqwest::{StatusCode, Url, blocking::Client, redirect};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -75,27 +75,38 @@ struct Installed {
 
 pub(super) fn check() -> Result<CheckResult, String> {
     let installed = installed()?;
-    if let Some(custom) = option_env!("BLAZER_RELEASE_FEED_URL") {
-        return check_endpoint(custom, &installed);
-    }
-    check_channels(&installed, |endpoint| check_endpoint(endpoint, &installed))
+    let endpoint = update_endpoint(installed.channel, option_env!("BLAZER_RELEASE_FEED_URL"));
+    check_endpoint(&endpoint, &installed)
 }
 
-fn check_channels(
-    installed: &Installed,
-    mut fetch: impl FnMut(&str) -> Result<CheckResult, String>,
-) -> Result<CheckResult, String> {
-    let stable = fetch(&format!("{API}/latest"))?;
-    if installed.channel != ReleaseChannel::Preview || matches!(stable, CheckResult::Available(_)) {
-        return Ok(stable);
+fn update_endpoint(channel: ReleaseChannel, custom: Option<&str>) -> String {
+    custom.map_or_else(
+        || match channel {
+            ReleaseChannel::Stable => format!("{API}/latest"),
+            ReleaseChannel::Preview => format!("{API}/tags/preview"),
+        },
+        str::to_owned,
+    )
+}
+
+fn compiled_build() -> Option<BuildIdentity> {
+    option_env!("BLAZER_RELEASE_COMMIT")
+        .zip(option_env!("BLAZER_RELEASE_SEQUENCE"))
+        .and_then(|(commit, sequence)| BuildIdentity::parse(commit, sequence.parse().ok()?))
+}
+
+pub(super) fn build_channel() -> AppBuildChannel {
+    match compiled_build() {
+        Some(build) if APP_PREVIEW => AppBuildChannel::Nightly {
+            sequence: build.sequence,
+        },
+        Some(_) => AppBuildChannel::Stable,
+        None => AppBuildChannel::Local,
     }
-    fetch(&format!("{API}/tags/preview"))
 }
 
 fn installed() -> Result<Installed, String> {
-    let build = option_env!("BLAZER_RELEASE_COMMIT")
-        .zip(option_env!("BLAZER_RELEASE_SEQUENCE"))
-        .and_then(|(commit, sequence)| BuildIdentity::parse(commit, sequence.parse().ok()?));
+    let build = compiled_build();
     if APP_PREVIEW && build.is_none() {
         return Err(
             "InstalledBuildIdentity: preview source identity is missing; reinstall using Setup"
@@ -145,12 +156,20 @@ fn metadata_asset(release: &Release, channel: ReleaseChannel) -> Result<Option<&
     if release.draft {
         return Err("UpdateFeed: draft release rejected".into());
     }
-    let preview = release.tag_name == "preview" && release.prerelease;
-    if preview && channel != ReleaseChannel::Preview {
+    let release_channel = match (release.tag_name.as_str(), release.prerelease) {
+        ("preview", true) => ReleaseChannel::Preview,
+        (tag, false)
+            if tag
+                .strip_prefix('v')
+                .and_then(ReleaseVersion::parse)
+                .is_some() =>
+        {
+            ReleaseChannel::Stable
+        }
+        _ => return Err("UpdateFeed: release channel mismatch".into()),
+    };
+    if release_channel != channel {
         return Ok(None);
-    }
-    if !preview && (release.prerelease || !release.tag_name.starts_with('v')) {
-        return Err("UpdateFeed: release channel mismatch".into());
     }
     let mut candidates: Vec<_> = release
         .assets
@@ -230,9 +249,9 @@ fn evaluate(
         return Ok(CheckResult::Current);
     }
     let display = if identity.channel == ReleaseChannel::Preview {
-        format!("{} · preview {}", manifest.version, manifest.sequence)
+        format!("{} · Nightly {}", manifest.version, manifest.sequence)
     } else {
-        manifest.version
+        format!("{} · Stable", manifest.version)
     };
     Ok(CheckResult::Available(ReleaseAsset {
         release: UpdateRelease {
@@ -419,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_metadata_offers_same_xy_new_commit_and_stable_promotion() {
+    fn same_version_nightly_update_requires_same_channel_and_new_commit() {
         let (release, manifest, name, installed) = fixture(true);
         let CheckResult::Available(preview) =
             evaluate(&release, manifest, &name, &installed).unwrap()
@@ -428,18 +447,33 @@ mod tests {
         };
         assert_eq!(&*preview.release.notes, "## Changes\n\n- Improved updating");
         let (release, manifest, name, installed) = fixture(false);
-        let CheckResult::Available(stable) =
-            evaluate(&release, manifest, &name, &installed).unwrap()
-        else {
-            panic!("expected stable update");
-        };
-        assert!(stable.release.notes.is_empty());
+        assert!(matches!(
+            evaluate(&release, manifest, &name, &installed),
+            Ok(CheckResult::Current)
+        ));
         let (release, manifest, name, mut installed) = fixture(true);
         installed.channel = ReleaseChannel::Stable;
         assert!(matches!(
             evaluate(&release, manifest, &name, &installed),
             Ok(CheckResult::Current)
         ));
+    }
+
+    #[test]
+    fn unstamped_portable_client_can_discover_a_newer_stable_release() {
+        let (release, manifest, name, _) = fixture(false);
+        let portable = Installed {
+            version: ReleaseVersion::parse("0.0").unwrap(),
+            channel: ReleaseChannel::Stable,
+            build: None,
+        };
+        let CheckResult::Available(stable) =
+            evaluate(&release, manifest, &name, &portable).unwrap()
+        else {
+            panic!("expected stable update");
+        };
+        assert_eq!(stable.release.version, "0.1 · Stable");
+        assert!(stable.release.notes.is_empty());
     }
 
     #[test]
@@ -503,31 +537,36 @@ mod tests {
     }
 
     #[test]
-    fn preview_checks_its_tag_after_missing_stable_while_stable_never_does() {
-        let (_, _, _, mut installed) = fixture(true);
-        let mut calls = Vec::new();
-        let result = check_channels(&installed, |endpoint| {
-            calls.push(endpoint.to_owned());
-            if endpoint.ends_with("/latest") {
-                Ok(CheckResult::Unpublished)
-            } else {
-                Ok(CheckResult::Current)
-            }
-        });
-        assert!(matches!(result, Ok(CheckResult::Current)));
+    fn endpoints_follow_channel_unless_a_custom_endpoint_is_configured() {
         assert_eq!(
-            calls,
-            [format!("{API}/latest"), format!("{API}/tags/preview")]
+            update_endpoint(ReleaseChannel::Preview, None),
+            format!("{API}/tags/preview")
         );
-        installed.channel = ReleaseChannel::Stable;
-        calls.clear();
+        assert_eq!(
+            update_endpoint(ReleaseChannel::Stable, None),
+            format!("{API}/latest")
+        );
+        let custom = "https://example.invalid/release";
+        assert_eq!(
+            update_endpoint(ReleaseChannel::Preview, Some(custom)),
+            custom
+        );
+    }
+
+    #[test]
+    fn feed_ignores_other_channel_and_rejects_malformed_release() {
+        let (nightly, _, _, _) = fixture(true);
+        let (mut stable, _, _, _) = fixture(false);
         assert!(matches!(
-            check_channels(&installed, |endpoint| {
-                calls.push(endpoint.to_owned());
-                Ok(CheckResult::Unpublished)
-            }),
-            Ok(CheckResult::Unpublished)
+            metadata_asset(&nightly, ReleaseChannel::Stable),
+            Ok(None)
         ));
-        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            metadata_asset(&stable, ReleaseChannel::Preview),
+            Ok(None)
+        ));
+
+        stable.prerelease = true;
+        assert!(metadata_asset(&stable, ReleaseChannel::Preview).is_err());
     }
 }

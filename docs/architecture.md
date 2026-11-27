@@ -563,8 +563,8 @@ Application обращается к движку через `ClientEnginePort`. 
 версию в Rust при сборке. Она используется в `VERSIONINFO`, `--version`,
 GUI, User-Agent по умолчанию и OpenTelemetry. Для обычной локальной сборки
 источник версии — `workspace.package.version` в `Cargo.toml`.
-Identity-bearing Setup требует чистого checkout: stable — только `-ReleaseArchive`
-на теге, обычный `-Installer` — preview. `-DevelopmentInstaller` создаёт отдельный
+Identity-bearing Setup требует чистого checkout. Stable собирается `-ReleaseArchive`
+на теге, а обычный `-Installer` собирает Nightly. `-DevelopmentInstaller` создаёт отдельный
 неустанавливаемый compile-check executable из текущих исходников; он не публикуется
 и не представляет dirty-байты как immutable release.
 Android берёт `versionName` из тега для прямого выпуска или debug APK с
@@ -579,12 +579,11 @@ application ID этот номер должен расти при каждой �
 версии и build identity, Windows-адаптер проверяет GitHub и установщик,
 а `client-ui` показывает состояния. Маркетинговая версия остаётся `X.Y`,
 идентичность сборки содержит полный коммит и положительный bounded sequence
-из `git rev-list --first-parent --count HEAD`. Стабильный канал читает
-`/releases/latest` и не принимает preview. Preview сначала проверяет стабильный
-выпуск для перехода с тем же или более новым `X.Y`, затем `/releases/tags/preview`.
-Новое preview с тем же `X.Y` требует другого коммита и большего sequence;
-повтор текущего коммита не предлагается. HTTPS override `BLAZER_RELEASE_FEED_URL`
-сохраняет тот же строгий контракт метаданных.
+из `git rev-list --first-parent --count HEAD`. Stable читает `/releases/latest`,
+а Nightly читает `/releases/tags/preview`. Встроенное обновление проверяет
+выпуски своего канала. Новая Nightly с тем же `X.Y` требует другого коммита и
+большего sequence. HTTPS override `BLAZER_RELEASE_FEED_URL` сохраняет тот же
+строгий контракт метаданных.
 
 Основной артефакт — `Blazer-X.Y-windows-x86_64-setup.exe`, для preview —
 `Blazer-preview-COMMIT12-SEQUENCE-windows-x86_64-setup.exe`.
@@ -595,14 +594,12 @@ setup `{name,size,sha256}`. Клиент проверяет bounded JSON, его
 Authenticode не объявляется проверенным: доверие этой поставки основано на
 HTTPS GitHub и закреплённых метаданных, а не на отсутствующем сертификате подписи.
 
-Workflow `releases.yml` обновляет существующий prerelease `preview` после пуша
+Workflow `releases.yml` обновляет Nightly под тегом `preview` после пуша
 в `main`. Он загружает новый Setup, парный JSON и внутренний ZIP ядра,
 проверяет их SHA-256 на GitHub, переносит тег `preview` на собранный коммит
 и удаляет прежние артефакты этого канала. Номер
-прогона GitHub Actions и коммит указываются в описании сборки. Стабильные теги
-`vX.Y` и их выпуски публикуются отдельно по явному пушу тега. Windows-клиент
-на стабильном канале читает только `/latest`. Установленный prerelease может
-перейти на стабильный выпуск с тем же `X.Y`.
+прогона GitHub Actions и коммит указываются в описании сборки. Выпуск Stable
+публикуется по явному пушу тега `vX.Y`.
 
 Первый `preview` содержит локально упакованный закреплённый BlazeCore.
 Следующие запуски берут его и лицензии из опубликованного ZIP. При смене
@@ -616,7 +613,10 @@ ZIP остаётся только внутренним источником за
 только из управляемого `Program Files\Blazer` с согласованными protected HKLM и
 `blazer-installation.json`; portable-каталог получает ссылку на мастер установки.
 Проверенный Setup удерживается read-lock до завершения мастера и запускается
-обычным процессом с `/UPDATE`. Он сохраняет исходные SID/PID и немедленно
+обычным процессом с `/UPDATE`. В этом режиме Setup требует управляемую установку
+того же канала. Для перехода между Nightly и Stable пользователь вручную
+запускает Setup нужного канала с той же или более новой версией `X.Y`.
+Setup сохраняет исходные SID/PID и немедленно
 запрашивает UAC до показа повышенного мастера; bootstrap остаётся обычным.
 Updater не закрывает окно при запуске или отмене. Только после «Установить» установщик закрывает
 подтверждённые процессы управляемого продукта перед транзакцией службы/файлов.

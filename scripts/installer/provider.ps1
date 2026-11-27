@@ -35,6 +35,8 @@ function Get-BlazerValidatedState {
     Assert-BlazerProtectedPath (Split-Path -Parent $directory)
     Assert-BlazerShortcut
     $registration = Get-BlazerRegistration
+    $update = $Operation -eq 'Install' -and $Context['Update']
+    if ($update -and -not $registration) { throw 'In-app updates require an owned Blazer installation.' }
     $service = Get-BlazerServiceState
     $inventory = $null
     if ($registration) {
@@ -46,6 +48,7 @@ function Get-BlazerValidatedState {
         Assert-BlazerProtectedPath $identityPath
         $identity = Get-Content -Raw -LiteralPath $identityPath | ConvertFrom-Json
         if ($identity.product -cne $script:BlazerProduct -or $identity.schema -ne 1 -or
+            $identity.version -cne $registration.Version -or $identity.channel -cne $registration.Channel -or
             $identity.commit -cne $registration.Commit -or $identity.sequence -ne $registration.Sequence) {
             throw 'The installation identity does not match its protected registration.'
         }
@@ -56,7 +59,7 @@ function Get-BlazerValidatedState {
         if ($Operation -eq 'Install' -and $registration.OperatorSid -ine $Context.OperatorSid) {
             throw 'This Blazer installation belongs to another Windows user.'
         }
-        if ($Operation -eq 'Install') { Assert-BlazerUpgradePolicy $identity $Context.Metadata }
+        if ($Operation -eq 'Install') { Assert-BlazerUpgradePolicy $identity $Context.Metadata -Update:$update }
     } elseif (Test-Path -LiteralPath $directory) {
         throw 'The target folder already contains files not owned by this installer.'
     }
@@ -289,18 +292,18 @@ function Restore-BlazerTransaction {
 }
 
 function Assert-BlazerUpgradePolicy {
-    param($Installed, $Incoming)
+    param($Installed, $Incoming, [switch]$Update)
+    if ($Update -and $Incoming.channel -cne $Installed.channel) {
+        throw 'In-app updates must use the installed Blazer release channel.'
+    }
     $old = [version]($Installed.version + '.0.0')
     $new = [version]($Incoming.version + '.0.0')
     if ($new -lt $old) { throw 'A newer version of Blazer is already installed.' }
     if ($new -gt $old) { return }
-    if ($Installed.channel -eq 'stable' -and $Incoming.channel -ne 'stable') {
-        throw 'A preview cannot replace the same stable version.'
-    }
     if ($Installed.channel -eq 'preview' -and $Incoming.channel -eq 'preview' -and
         ($Incoming.sequence -lt $Installed.sequence -or
         ($Incoming.sequence -eq $Installed.sequence -and $Incoming.commit -cne $Installed.commit))) {
-        throw 'The installed preview is newer or belongs to another source history.'
+        throw 'The installed Nightly is newer or belongs to another source history.'
     }
 }
 

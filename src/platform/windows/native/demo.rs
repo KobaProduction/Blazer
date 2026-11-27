@@ -18,7 +18,7 @@ use super::{
     native_options,
 };
 use blazer::{NativeView, ui_host};
-use client_ui::{AppUpdateStatus, AppUpdates, BlazerView, UiHost, UpdateRelease};
+use client_ui::{AppBuildChannel, AppUpdateStatus, AppUpdates, BlazerView, UiHost, UpdateRelease};
 
 pub fn run_demo(updates: bool) -> eframe::Result {
     let title = if updates {
@@ -98,7 +98,7 @@ impl DemoUpdate {
 
 fn update_controls(context: &egui::Context) -> AppUpdates {
     let release = UpdateRelease {
-        version: "0.2".to_owned(),
+        version: "0.2 · Nightly 101".to_owned(),
         release_url: "https://github.com/KobaProduction/Blazer/releases/tag/preview".to_owned(),
         notes: Arc::from(
             "## Обновления приложения\n\n\
@@ -145,6 +145,7 @@ fn update_controls(context: &egui::Context) -> AppUpdates {
     let install = action(AppUpdateStatus::Installing, AppUpdateStatus::Current, 1100);
     let context = context.clone();
     AppUpdates {
+        build_channel: AppBuildChannel::Nightly { sequence: 100 },
         check,
         download: Some(download),
         install,

@@ -51,14 +51,13 @@ impl ReleaseIdentity {
         channel: ReleaseChannel,
         build: Option<&BuildIdentity>,
     ) -> bool {
+        if self.channel != channel {
+            return false;
+        }
         match self.channel {
-            ReleaseChannel::Stable => {
-                self.version > installed
-                    || (channel == ReleaseChannel::Preview && self.version == installed)
-            }
+            ReleaseChannel::Stable => self.version > installed,
             ReleaseChannel::Preview => {
-                channel == ReleaseChannel::Preview
-                    && self.version >= installed
+                self.version >= installed
                     && build.is_some_and(|installed| {
                         self.build.sequence > installed.sequence
                             && self.build.commit != installed.commit
@@ -100,9 +99,23 @@ mod tests {
         next.build.commit = "b".repeat(40);
         next.build.sequence = 9;
         assert!(!next.is_update_for(next.version, ReleaseChannel::Preview, Some(&current)));
-        next.channel = ReleaseChannel::Stable;
-        assert!(next.is_update_for(next.version, ReleaseChannel::Preview, Some(&current)));
-        assert!(!next.is_update_for(next.version, ReleaseChannel::Stable, Some(&current)));
+    }
+
+    #[test]
+    fn stable_updates_require_stable_channel_and_newer_version() {
+        let installed = ReleaseVersion::parse("0.1").unwrap();
+        let mut next = ReleaseIdentity {
+            version: installed,
+            channel: ReleaseChannel::Stable,
+            build: BuildIdentity::parse(&"b".repeat(40), 11).unwrap(),
+        };
+        let nightly = BuildIdentity::parse(&"a".repeat(40), 10).unwrap();
+        assert!(!next.is_update_for(installed, ReleaseChannel::Preview, Some(&nightly)));
+        assert!(!next.is_update_for(installed, ReleaseChannel::Stable, None));
+
+        next.version = ReleaseVersion::parse("0.2").unwrap();
+        assert!(!next.is_update_for(installed, ReleaseChannel::Preview, Some(&nightly)));
+        assert!(next.is_update_for(installed, ReleaseChannel::Stable, None));
     }
 
     #[test]

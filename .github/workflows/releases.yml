@@ -1,4 +1,4 @@
-name: Blazer releases
+name: Blazer Nightly and Stable releases
 
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
         env:
           BLAZER_WINDOWS_ENGINE_ARCHIVE_URL: ${{ vars.BLAZER_WINDOWS_ENGINE_ARCHIVE_URL }}
         run: ./scripts/release-github.ps1 -Stage Build
-      - name: Publish verified installer and replace the previous preview artifacts
+      - name: Publish verified Nightly or Stable release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
