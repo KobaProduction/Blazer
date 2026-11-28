@@ -1,5 +1,6 @@
 use super::*;
 use client_core::{ProbeHttpMethod, ProbeMethod, ProbeSettings, ProbeStrategy, ProfileProbeState};
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vpn_application::client::OwnedProbeTask;
 
@@ -10,6 +11,24 @@ struct Control {
     release: AtomicBool,
     ignore_cancel: bool,
     seen: Mutex<Vec<ProbeSettings>>,
+    entered: Condvar,
+}
+
+impl Control {
+    fn wait_for_workers(&self, count: usize) {
+        // Running in the snapshot means a worker was spawned. Its fixture can enter later.
+        let (seen, _) = self
+            .entered
+            .wait_timeout_while(self.seen.lock().unwrap(), SOCKET_TIMEOUT, |seen| {
+                seen.len() < count
+            })
+            .unwrap();
+        assert!(
+            seen.len() >= count,
+            "only {} probe workers entered",
+            seen.len()
+        );
+    }
 }
 
 struct Engine {
@@ -56,6 +75,7 @@ impl ClientEnginePort for Engine {
             }
             let _release = Release(control.clone());
             control.seen.lock().unwrap().push(settings);
+            control.entered.notify_one();
             let deadline = Instant::now() + Duration::from_secs(4);
             while !control.release.load(Ordering::SeqCst) {
                 if !control.ignore_cancel {
@@ -177,6 +197,7 @@ fn profile_background_probe_limits_all_requests_to_five_without_blocking_command
     });
     assert!(!running.busy);
     assert_eq!(running.probe_batches[0].total, 8);
+    control.wait_for_workers(5);
     let uuid = running.profiles[2].profile_uuid.clone();
     let single = backend.send(ClientCommand::ProbeProfile { profile_uuid: uuid });
     let ack = backend.send(ClientCommand::SetLanguage {
@@ -262,6 +283,7 @@ fn profile_background_probe_keeps_cancelled_workers_counted_and_rejects_stale_re
             .count()
             == 5
     });
+    control.wait_for_workers(5);
     let uuid = running.profiles[0].profile_uuid.clone();
     backend.run(ClientCommand::UpdateProfile {
         profile_uuid: uuid.clone(),
