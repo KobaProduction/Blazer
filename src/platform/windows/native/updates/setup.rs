@@ -25,6 +25,7 @@ pub(super) struct StagedSetup {
     locked: File,
     directory: TempDir,
     asset: ReleaseAsset,
+    release: UpdateRelease,
 }
 
 pub(super) enum SetupOutcome {
@@ -34,7 +35,7 @@ pub(super) enum SetupOutcome {
 
 impl StagedSetup {
     pub(super) fn release(&self) -> &UpdateRelease {
-        &self.asset.release
+        &self.release
     }
 
     pub(super) fn launch(self) -> Result<SetupOutcome, String> {
@@ -94,6 +95,7 @@ pub(super) fn stage(
     Ok(StagedSetup {
         directory,
         locked,
+        release: super::feed::release_summary(&asset),
         asset,
     })
 }
@@ -248,16 +250,24 @@ mod tests {
 
     fn asset(bytes: &[u8]) -> ReleaseAsset {
         ReleaseAsset {
-            release: UpdateRelease {
-                version: "0.1".into(),
-                release_url: String::new(),
-                notes: "Fixture notes".into(),
-            },
+            version: "0.1".into(),
+            release_url: String::new(),
+            notes: "Fixture notes".into(),
             name: "Blazer-0.1-windows-x86_64-setup.exe".into(),
             download_url: String::new(),
             size: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),
         }
+    }
+
+    #[test]
+    #[ignore = "requires a local NSIS fixture that accepts only /UPDATE"]
+    fn verified_setup_is_launched_with_update_flag() {
+        let fixture = std::env::var_os("BLAZER_TEST_UPDATE_SETUP")
+            .expect("BLAZER_TEST_UPDATE_SETUP must point to the silent NSIS fixture");
+        let bytes = fs::read(fixture).unwrap();
+        let staged = stage(asset(&bytes), bytes.as_slice(), |_| {}).unwrap();
+        assert!(matches!(staged.launch(), Ok(SetupOutcome::Completed)));
     }
 
     #[test]

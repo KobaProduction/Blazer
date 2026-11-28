@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][ValidateSet('preview','stable')][string]$Channel,
+    [Parameter(Mandatory)][ValidateSet('nightly','stable')][string]$Channel,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$Commit,
     [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$Sequence,
     [Parameter(Mandatory)][hashtable[]]$Files,
@@ -27,7 +27,7 @@ $stage = Join-Path $stageRoot ([Guid]::NewGuid().ToString('N'))
 [void](Assert-BlazerRegularPath $stage $repo)
 [IO.Directory]::CreateDirectory($stage) | Out-Null
 $name = if ($Development) { "Blazer-development-$($Commit.Substring(0,12))-$Sequence-windows-x86_64-setup.exe" }
-    elseif ($Channel -eq 'preview') { "Blazer-preview-$($Commit.Substring(0,12))-$Sequence-windows-x86_64-setup.exe" }
+    elseif ($Channel -eq 'nightly') { "Blazer-nightly-$($Commit.Substring(0,12))-$Sequence-windows-x86_64-setup.exe" }
     else { "Blazer-$Version-windows-x86_64-setup.exe" }
 $destination = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) $name
 try {
@@ -54,7 +54,7 @@ try {
         schema=1; product=$script:BlazerProduct; target='windows-x86_64'; version=$Version;
         channel=$Channel; sequence=$Sequence; commit=$Commit; files=$inventory }
     $temporary = Join-Path $stage $name
-    $channelLabel = if ($Development) { 'Development' } elseif ($Channel -eq 'preview') { 'Nightly' } else { 'Stable' }
+    $channelLabel = if ($Development) { 'Development' } elseif ($Channel -eq 'nightly') { 'Nightly' } else { 'Stable' }
     $arguments = @('/V2','/WX','/INPUTCHARSET','UTF8',"/DAPP_VERSION=$Version","/DSETUP_OUTPUT=$temporary",
         "/DAPP_CHANNEL_LABEL=$channelLabel",
         "/DPAYLOAD_DIRECTORY=$payload", "/DAPP_ICON=$(Join-Path $repo 'src/platform/windows/assets/blazer.ico')",

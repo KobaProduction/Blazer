@@ -21,9 +21,9 @@ unsafe внутри third-party GUI/SDK dependencies.
 полный финальный gate перед commit/отправкой изменений.
 
 Проверки выполняются локально, включая обязательный pre-push.
-GitHub Actions служит для сборки и публикации Windows-выпусков. Пуш в `main`
-обновляет prerelease `preview`, пуш тега `vX.Y` выпускает стабильную версию.
-Выпуск включает NSIS Setup и парные проверяемые update metadata. Внутренний ZIP
+GitHub Actions собирает релизные пакеты Windows, Linux и Android. Пуш в `main`
+обновляет prerelease `nightly`, пуш тега `vX.Y` выпускает Stable.
+Издатель проверяет комплекты всех платформ перед публикацией. Внутренний Windows ZIP
 сохраняется как источник закреплённого ядра следующей сборки, не как updater.
 Compiler NSIS 3.13 загружается только по закреплённому SHA-256;
 локально переиспользуется существующая установка. Контракт и приёмка:
@@ -32,6 +32,17 @@ Immutable Setup требует чистого checkout; стабильный в�
 требует точного тега. Для проверки незакоммиченной реализации используйте
 `build-windows.ps1 -Configuration Release -DevelopmentInstaller`: артефакт
 с текущим клиентом блокирует установку до UAC/SCM и не является релизом.
+
+Для первого общего выпуска задайте в GitHub Actions источники закреплённого
+BlazeCore для Windows, Linux и Android. Workflow читает
+`BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`, `BLAZER_LINUX_CORE_URL`,
+`BLAZER_LINUX_CORE_SHA256`, `BLAZER_LINUX_CORE_VERSION` и
+`BLAZER_ANDROID_ENGINE_ARCHIVE_URL`. Android использует alias
+`BLAZER_ANDROID_SIGNING_KEY_ALIAS` и секреты
+`BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64`, `BLAZER_ANDROID_STORE_PASSWORD`
+и при отдельном пароле ключа `BLAZER_ANDROID_KEY_PASSWORD`. Пароль и ключ
+задаются в секретах GitHub Actions. Обычная локальная сборка APK использует
+debug-ключ.
 
 ## Команды и gate
 

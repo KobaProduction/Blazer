@@ -14,7 +14,7 @@ try {
         'vpn-presentation' = @('vpn-application')
         'vpn-image-import' = @('vpn-presentation')
         'client-ui' = @('vpn-presentation', 'vpn-image-import')
-        'blazer' = @('client-ui', 'client-cli', 'client-core', 'vpn-application', 'vpn-presentation', 'vpn-image-import')
+        'blazer' = @('client-ui', 'client-cli', 'client-core', 'vpn-application', 'vpn-infrastructure', 'vpn-presentation', 'vpn-image-import')
         'vpn-android' = @('client-ui', 'client-core', 'vpn-infrastructure', 'vpn-presentation', 'vpn-image-import')
         'blazer-linux' = @('client-ui', 'client-core', 'vpn-infrastructure', 'vpn-presentation')
         'blazer-macos' = @('client-ui', 'client-core', 'vpn-application', 'vpn-infrastructure', 'vpn-presentation')

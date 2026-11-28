@@ -35,7 +35,7 @@ function Assert-BlazerSetupCaller {
 function Read-BlazerIncomingPayload {
     $payload = Read-BlazerInventory (Join-Path $PayloadDirectory 'payload.json')
     if ($payload.target -cne 'windows-x86_64' -or $payload.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
-        $payload.channel -cnotin @('preview','stable') -or $payload.commit -cnotmatch '^[a-f0-9]{40}$' -or
+        $payload.channel -cnotin @('nightly','stable') -or $payload.commit -cnotmatch '^[a-f0-9]{40}$' -or
         $payload.sequence -lt 1 -or $payload.sequence -gt 2147483647) { throw 'Invalid setup release metadata.' }
     $uninstaller = Join-Path $PayloadDirectory 'uninstall.exe'
     if (-not [IO.File]::Exists($uninstaller)) { throw 'The embedded uninstaller is missing.' }

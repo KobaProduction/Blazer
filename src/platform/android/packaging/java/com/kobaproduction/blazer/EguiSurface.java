@@ -41,6 +41,10 @@ final class EguiSurface extends GLSurfaceView {
         return handle;
     }
 
+    String updateStatus() {
+        return activity.updateStatus();
+    }
+
     void resumeDrawing() {
         drawing = true;
         super.onResume();

@@ -14,6 +14,8 @@ path = "main.rs"
 client-ui.workspace = true
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 getrandom = "=0.4.3"
+nix = { version = "=0.31.4", default-features = false, features = ["process"] }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-tokio-crypto-rust"] }
 sha2.workspace = true
 tokio.workspace = true

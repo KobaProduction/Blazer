@@ -10,12 +10,12 @@
 | OpenWrt / роутеры | Будущий демон на `client-core` с веб-интерфейсом управления; отдельно target/ABI/libc и ресурсный профиль |
 | Другие устройства | Поддержка определяется отдельным целевым контрактом |
 
-## Каналы мобильных обновлений
+## Доставка мобильных обновлений
 
-| Канал | Версия и установка |
+| Доставка | Версия и установка |
 | --- | --- |
-| Android, APK с GitHub | `-Distribution Direct` пакует `Blazer-X.Y-android.apk` из тега, подписывает его заданным ключом и прописывает канал `direct`. Кнопка в Android-оболочке открывает GitHub Releases в браузере. Скачанный APK устанавливает Android с подтверждением пользователя. |
-| Android, Google Play | Установки с `com.android.vending` и сборки с метаданными `google-play` открывают карточку приложения в Google Play. Скачивание и установка идут через Play. Для выпуска ещё нужны AAB, Play App Signing и настройка треков. |
+| Android, APK с GitHub | `-ReleaseChannel Nightly` собирает APK из текущего коммита, `-ReleaseChannel Stable` из тега `vX.Y`. При `-UpdateDelivery github` клиент проверяет и скачивает APK своего канала, сверяет подпись и передаёт установку Android для подтверждения. |
+| Android, Google Play | Установки с `com.android.vending` и сборки с метаданными `google-play` открывают карточку приложения в Google Play. Скачивание и установка идут через Play. Для выпуска через магазин требуются AAB, Play App Signing и настройка треков. |
 | iOS, App Store / TestFlight | App Store Connect получает `CFBundleShortVersionString` в формате `X.Y.0` и отдельный `CFBundleVersion`. Обновление выполняет App Store или TestFlight. |
 
 Android использует одно application ID `com.kobaproduction.blazer`. Для перехода
@@ -27,8 +27,10 @@ Android использует одно application ID `com.kobaproduction.blazer`
 Для прямого APK укажите `-SigningKeyStore`, `-SigningKeyAlias` и передайте
 пароль через `BLAZER_ANDROID_STORE_PASSWORD`. Если пароль ключа отличается,
 передайте его через `BLAZER_ANDROID_KEY_PASSWORD`. Отладочный APK использует
-локальный debug-ключ. Параметры `-TaggedVersion` и `-VersionCode` позволяют
-проверить версию на тестовом устройстве до публикации. [apksigner](https://developer.android.com/tools/apksigner) · [Версионирование Android](https://developer.android.com/studio/publish/versioning)
+локальный debug-ключ. Релиз требует явного `-VersionCode`. Workflow назначает
+`base + 2 × sequence` для Nightly и добавляет 1 для Stable из того же коммита.
+После начала публикаций база должна сохранять порядок кодов уже выпущенных APK.
+[apksigner](https://developer.android.com/tools/apksigner) · [Версионирование Android](https://developer.android.com/studio/publish/versioning)
 
 `build-apple.sh ios-simulator --tagged-version` и
 `build-apple.sh ios-device --tagged-version` переносят версию тега в `Info.plist`.
@@ -80,6 +82,13 @@ rustup run 1.95.0 cargo build --locked --target x86_64-unknown-linux-gnu -p blaz
 ```
 
 Исполняемый файл находится в `target/x86_64-unknown-linux-gnu/debug`.
+Встроенная установка доступна из пользовательского каталога
+`$HOME/.local/lib/blazer/<nightly|stable>/blazer-linux`. Каталог и исполняемый
+файл принадлежат пользователю и имеют права `0700`. Клиент проверяет пакет
+`linux-x86_64` своего канала, скачивает бинарник, проверяет размер и SHA-256
+и заменяет файл при перезапуске. Соседний `blazecore` и каталог профилей
+сохраняются. При смене закреплённого ядра понадобится соответствующий
+проверенный Linux-бинарник BlazeCore.
 В Ubuntu x86_64 проверены открытие окна через X11, сохранение и повторное
 чтение каталога с GNOME Keyring, а также передача байтов через SOCKS5,
 BlazeCore и локальный HTTP CONNECT. Wayland и системный TUN ещё не приняты.

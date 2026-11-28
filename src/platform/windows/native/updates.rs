@@ -42,7 +42,7 @@ impl State {
             },
             Self::Cancelled(code) => AppUpdateStatus::Cancelled { code: *code },
             Self::Available(asset) => AppUpdateStatus::Available {
-                release: asset.release.clone(),
+                release: feed::release_summary(asset),
             },
             Self::Ready(update) => AppUpdateStatus::Ready {
                 release: update.release().clone(),
@@ -125,7 +125,7 @@ impl Updater {
         };
         let asset = asset.clone();
         *state = State::Downloading {
-            release: asset.release.clone(),
+            release: feed::release_summary(&asset),
             fraction: 0.0,
         };
         drop(state);
@@ -136,7 +136,7 @@ impl Updater {
                     "ManagedInstallationRequired: install Blazer using the setup wizard".into(),
                 );
             }
-            let response = feed::download_response(&asset.download_url)?;
+            let response = feed::download_response(&asset)?;
             let size = asset.size;
             setup::stage(asset, response, |received| {
                 if received <= size

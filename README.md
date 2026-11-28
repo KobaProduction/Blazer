@@ -197,16 +197,17 @@ Setup с клиентом, закреплённым BlazeCore, Wintun и упр�
 ## Версии и обновления
 
 Версию выпуска Stable задаёт Git-тег `vX.Y`, например `v0.1`. В Windows её показывают `blazer --version`,
-свойства EXE и экран «О программе». Для обычных локальных сборок версия берётся
-из `Cargo.toml`. На Android `-TaggedVersion` берёт версию из тега для отладочного APK,
-`-Distribution Direct` собирает подписанный APK для GitHub. Канал Google Play
-открывает страницу приложения в магазине. iOS использует версию тега и отдельный
+свойства EXE и экран «О программе». В Linux версия доступна через `blazer-linux --version`.
+Для обычных локальных сборок версия берётся из `Cargo.toml`. Android использует
+Nightly и Stable как каналы выпуска и выбирает GitHub или Google Play по способу
+установки. iOS использует версию тега и отдельный
 номер сборки, а обновления поставляются через App Store или TestFlight.
 
 `-Configuration Release -ReleaseArchive` собирает Windows Setup из чистого checkout
 тега для [GitHub Releases](https://github.com/KobaProduction/Blazer/releases).
-Пуш в `main` обновляет единый выпуск [Nightly](https://github.com/KobaProduction/Blazer/releases/tag/preview).
-Stable публикуется по тегу `vX.Y`. Номер Nightly — количество коммитов
+Пуш в `main` обновляет единый выпуск [Nightly](https://github.com/KobaProduction/Blazer/releases/tag/nightly).
+Stable публикуется по тегу `vX.Y`. У каждого выпуска свой комплект Windows, Linux и
+Android из одного коммита. Номер Nightly — количество коммитов
 по первым родителям Git. Полный SHA отличает сборки с одинаковым `X.Y`.
 Встроенное обновление использует канал установленного клиента. Чтобы перейти
 между Nightly и Stable, вручную запустите Setup нужного канала с той же или
@@ -215,7 +216,8 @@ Stable публикуется по тегу `vX.Y`. Номер Nightly — ко�
 После проверки файла нажмите «Установить». Сразу появится UAC, затем мастер,
 в котором нужно подтвердить установку. Отмена мастера или UAC оставляет
 приложение открытым. [Установка и границы проверки](docs/windows-installation.md) ·
-[Контракт выпусков](docs/architecture.md#версионирование-и-выпуски)
+[Контракт выпусков](docs/architecture.md#версионирование-и-выпуски) ·
+[Обновления Linux и Android](docs/platforms.md)
 
 ## Локальные проверки Windows
 

@@ -27,6 +27,18 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         File directory = null;
         try {
             Context context = getTargetContext();
+            if ("true".equals(arguments.getString("updater"))) {
+                UpdateAcceptance.run();
+                result.putString("stream", "PASS Android updater fixtures\n");
+                finish(0, result);
+                return;
+            }
+            if ("true".equals(arguments.getString("updateInstaller"))) {
+                UpdateAcceptance.exerciseInstaller(this);
+                result.putString("stream", "PASS Android installer session fixture\n");
+                finish(0, result);
+                return;
+            }
             require(BlazeCoreNative.available(), "trusted BlazeCore library unavailable");
             require(BlazeCoreNative.selectorControlAvailable(), "selector-control ABI unavailable");
             require(VpnService.prepare(context) == null, "VPN consent must be granted on the isolated AVD");

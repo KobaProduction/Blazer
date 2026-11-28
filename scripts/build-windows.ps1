@@ -6,7 +6,7 @@ param(
     [string]$BlazeCorePath,
     [string]$BlazeCoreLicensePath,
     [switch]$ReleaseArchive,
-    [switch]$PreviewArchive,
+    [switch]$NightlyArchive,
     [switch]$Installer,
     [switch]$DevelopmentInstaller,
     [string]$NsisCompiler,
@@ -17,11 +17,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
 . (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
-$buildInstaller = $Installer -or $ReleaseArchive -or $PreviewArchive -or $DevelopmentInstaller
-$installerChannel = if ($ReleaseArchive) { 'stable' } else { 'preview' }
+$buildInstaller = $Installer -or $ReleaseArchive -or $NightlyArchive -or $DevelopmentInstaller
+$installerChannel = if ($ReleaseArchive) { 'stable' } else { 'nightly' }
 if ($buildInstaller -and $Configuration -ne 'Release') { throw 'Installer/release packaging requires -Configuration Release.' }
-if ($ReleaseArchive -and $PreviewArchive) { throw 'Select one archive channel.' }
-if ($DevelopmentInstaller -and ($Installer -or $ReleaseArchive -or $PreviewArchive)) {
+if ($ReleaseArchive -and $NightlyArchive) { throw 'Select one archive channel.' }
+if ($DevelopmentInstaller -and ($Installer -or $ReleaseArchive -or $NightlyArchive)) {
     throw 'DevelopmentInstaller is a separate compile-check mode and cannot publish release artifacts.'
 }
 
@@ -159,13 +159,13 @@ public static class BlazerPackageShell {
 function Build-Package {
     $previousVersion = $env:BLAZER_RELEASE_VERSION
     $previousUserAgent = $env:BLAZER_RELEASE_USER_AGENT
-    $previousPreview = $env:BLAZER_PREVIEW_BUILD
+    $previousNightly = $env:BLAZER_NIGHTLY_BUILD
     $previousCommit = $env:BLAZER_RELEASE_COMMIT
     $previousSequence = $env:BLAZER_RELEASE_SEQUENCE
     try {
         $env:BLAZER_RELEASE_VERSION = $releaseVersion
         $env:BLAZER_RELEASE_USER_AGENT = if ($releaseVersion) { "Blazer/$releaseVersion" } else { $null }
-        $env:BLAZER_PREVIEW_BUILD = if ($buildInstaller -and $installerChannel -eq 'preview') { '1' } else { $null }
+        $env:BLAZER_NIGHTLY_BUILD = if ($buildInstaller -and $installerChannel -eq 'nightly') { '1' } else { $null }
         $env:BLAZER_RELEASE_COMMIT = $releaseCommit
         $env:BLAZER_RELEASE_SEQUENCE = if ($releaseSequence) { $releaseSequence.ToString([Globalization.CultureInfo]::InvariantCulture) } else { $null }
         & cargo build --locked --target $target --target-dir $targetDirectory -p blazer --bin blazer @profileArguments
@@ -173,7 +173,7 @@ function Build-Package {
     } finally {
         $env:BLAZER_RELEASE_VERSION = $previousVersion
         $env:BLAZER_RELEASE_USER_AGENT = $previousUserAgent
-        $env:BLAZER_PREVIEW_BUILD = $previousPreview
+        $env:BLAZER_NIGHTLY_BUILD = $previousNightly
         $env:BLAZER_RELEASE_COMMIT = $previousCommit
         $env:BLAZER_RELEASE_SEQUENCE = $previousSequence
     }
@@ -210,7 +210,7 @@ function Build-Package {
     Publish-Package 'client' $directory $files
     if ($Configuration -eq 'Debug') { Update-BlazerShellIcon $executable }
     Write-Output $executable
-    if ($ReleaseArchive -or $PreviewArchive) { Write-ReleaseArchive $directory $files }
+    if ($ReleaseArchive -or $NightlyArchive) { Write-ReleaseArchive $directory $files }
     if ($buildInstaller) {
         $installerOptions = @{
             PackageDirectory = $directory; OutputDirectory = $output
@@ -263,7 +263,8 @@ function Write-ReleaseArchive {
     if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
         throw "Invalid X.Y version in the Blazer executable: '$version'."
     }
-    $name = if ($PreviewArchive) { 'Blazer-preview-windows-x86_64.zip' } else { "Blazer-$version-windows-x86_64.zip" }
+    $name = if ($NightlyArchive) { "Blazer-nightly-$($releaseCommit.Substring(0,12))-$releaseSequence-windows-x86_64.zip" }
+        else { "Blazer-$version-windows-x86_64.zip" }
     $destination = Join-Path $output $name
     Assert-PackageFileReplaceable $destination
     $temporary = Join-Path $output ".blazer-release-$([Guid]::NewGuid().ToString('N')).tmp"
@@ -288,7 +289,7 @@ function Write-ReleaseArchive {
 
 $repo = Split-Path -Parent $PSScriptRoot
 $releaseVersion = if ($ReleaseArchive) { Get-ReleaseVersion $repo }
-    elseif ($PreviewArchive -or $Installer -or $DevelopmentInstaller) { Get-WorkspaceAppVersion $repo 'blazer' }
+    elseif ($NightlyArchive -or $Installer -or $DevelopmentInstaller) { Get-WorkspaceAppVersion $repo 'blazer' }
     else { $null }
 $identity = if ($buildInstaller) { Get-PackageBuildIdentity } else { $null }
 $releaseCommit = if ($identity) { $identity.Commit } else { $null }

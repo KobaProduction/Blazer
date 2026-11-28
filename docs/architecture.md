@@ -33,7 +33,7 @@ Application применяет их правила при обновлении �
 | `vpn-presentation` | Общие контроллер, модели и локализация | `vpn-application` |
 | `vpn-image-import` | Декодирование QR из изображений и кадров камеры | `vpn-presentation` |
 | `client-ui` | Общий нативный интерфейс: адаптивные экраны, навигация и виджеты | `vpn-presentation`, `vpn-image-import` |
-| `blazer` | Windows-приложение с обычным, консольным и dev-запуском | `client-ui`, `client-cli`, `client-core`, `vpn-application`, `vpn-presentation`, `vpn-image-import` |
+| `blazer` | Windows-приложение с обычным, консольным и dev-запуском | `client-ui`, `client-cli`, `client-core`, `vpn-application`, `vpn-infrastructure`, `vpn-presentation`, `vpn-image-import` |
 | `vpn-android` | Android Activity, JNI, поверхность для egui и системные службы | `client-ui`, `client-core`, `vpn-presentation`, `vpn-image-import`, адаптеры `vpn-infrastructure` |
 | `blazer-linux` | Linux-оболочка, Secret Service и запуск закреплённого BlazeCore | `client-ui`, `client-core`, `vpn-infrastructure`, `vpn-presentation` |
 | `blazer-macos` | Оболочка Metal, Keychain и запуск закреплённого BlazeCore | `client-ui`, `client-core`, `vpn-application`, `vpn-infrastructure`, `vpn-presentation` |
@@ -575,37 +575,39 @@ application ID этот номер должен расти при каждой �
 сборку того же `versionName`. iOS записывает `X.Y.0` в `CFBundleShortVersionString`
 и хранит отдельный `CFBundleVersion`. [Подготовка выпуска для Apple](https://developer.apple.com/documentation/Xcode/preparing-your-app-for-distribution)
 
-Следуя разделению в RedmiBook Manager, `vpn-application` владеет политикой
-версии и build identity, Windows-адаптер проверяет GitHub и установщик,
-а `client-ui` показывает состояния. Маркетинговая версия остаётся `X.Y`,
+Пакет `vpn-application` владеет политикой версии и идентичности сборки.
+`vpn-infrastructure` проверяет выпуски GitHub для Windows и Linux, платформенные
+адаптеры отвечают за установку, а `client-ui` показывает состояния.
+Маркетинговая версия остаётся `X.Y`,
 идентичность сборки содержит полный коммит и положительный bounded sequence
 из `git rev-list --first-parent --count HEAD`. Stable читает `/releases/latest`,
-а Nightly читает `/releases/tags/preview`. Встроенное обновление проверяет
-выпуски своего канала. Новая Nightly с тем же `X.Y` требует другого коммита и
+а Nightly читает `/releases/tags/nightly`. Встроенное обновление проверяет пакет
+своего канала и платформы. Новая Nightly с тем же `X.Y` требует другого коммита и
 большего sequence. HTTPS override `BLAZER_RELEASE_FEED_URL` сохраняет тот же
 строгий контракт метаданных.
 
-Основной артефакт — `Blazer-X.Y-windows-x86_64-setup.exe`, для preview —
-`Blazer-preview-COMMIT12-SEQUENCE-windows-x86_64-setup.exe`.
-Парный `-update.json` содержит schema, version, channel, sequence, commit и
-setup `{name,size,sha256}`. Клиент проверяет bounded JSON, его GitHub SHA-256,
-согласованность канала, версии и имени, точный URL этого репозитория, digest и
-размер Setup в JSON и GitHub API, затем фактические скачанные байты.
+Stable использует основу имени `Blazer-X.Y-PLATFORM`, Nightly —
+`Blazer-nightly-COMMIT12-SEQUENCE-PLATFORM`. Платформы `windows-x86_64`,
+`linux-x86_64` и `android` добавляют суффикс `-setup.exe`, `.bin` и `.apk`.
+Парный `-update.json` использует схему 2 с полями `version`, `channel`,
+`sequence`, `commit`, `platform` и `package: {name,size,sha256}`.
+Android дополнительно проверяет `version_code` и подпись APK. Клиент сверяет
+размер и SHA-256 JSON по GitHub API, метаданные выбранного канала и платформы,
+точный URL репозитория и фактические скачанные байты.
 Authenticode не объявляется проверенным: доверие этой поставки основано на
 HTTPS GitHub и закреплённых метаданных, а не на отсутствующем сертификате подписи.
 
-Workflow `releases.yml` обновляет Nightly под тегом `preview` после пуша
-в `main`. Он загружает новый Setup, парный JSON и внутренний ZIP ядра,
-проверяет их SHA-256 на GitHub, переносит тег `preview` на собранный коммит
-и удаляет прежние артефакты этого канала. Номер
-прогона GitHub Actions и коммит указываются в описании сборки. Выпуск Stable
-публикуется по явному пушу тега `vX.Y`.
+Workflow `releases.yml` собирает три платформы из одного SHA. Единый издатель
+обновляет Nightly под тегом `nightly` после пуша в `main`. Манифесты получают
+окончательные имена после проверки пакетов. Предыдущий полный комплект
+остаётся доступен на время переключения. Выпуск Stable публикуется по пушу
+тега `vX.Y` после проверки всего комплекта в черновике.
+Порядок публикации и восстановления описан в [Windows installation](windows-installation.md#релизы).
 
-Первый `preview` содержит локально упакованный закреплённый BlazeCore.
-Следующие запуски берут его и лицензии из опубликованного ZIP. При смене
-закреплённого ядра CI может получить архив с новыми файлами через переменную
-репозитория `BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`. Упаковщик всегда сверяет
-SHA-256 ядра с утверждённым значением в исходниках.
+Для первого Nightly и смены закреплённого ядра Windows используется
+`BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`. Следующие запуски могут брать ядро и
+лицензии из ZIP последнего полного Nightly. Упаковщик сверяет SHA-256 ядра
+с утверждённым значением в исходниках.
 
 ZIP остаётся только внутренним источником закреплённого ядра для release-сборки,
 не запасным форматом updater. Обновление приложения выполняет тот же NSIS Setup,
@@ -630,7 +632,7 @@ Durable checkpoint отделяет отказ закрытия клиента �
 изменений от остановки службы и замены файлов: ранний отказ не запускает полный
 rollback работающего продукта. Каталог пользовательских данных не входит в пакет. Подробнее: [Windows installation](windows-installation.md).
 Правила распространения для Android и iOS описаны
-в [платформенном контракте](platforms.md#каналы-мобильных-обновлений).
+в [платформенном контракте](platforms.md#доставка-мобильных-обновлений).
 
 ## OpenTelemetry и диагностика
 

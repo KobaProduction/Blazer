@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
     private boolean pickingQr;
     private String[] cameraRequest;
     private QrCameraScanner cameraScanner;
-    private UpdateChannel updateChannel;
+    private AndroidUpdates updates;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -48,7 +48,7 @@ public final class MainActivity extends Activity {
             pickingQr = state.getBoolean("qrPicker");
             cameraRequest = state.getStringArray("qrCamera");
         }
-        updateChannel = UpdateChannel.installed(this);
+        updates = new AndroidUpdates(this);
         root = new FrameLayout(this);
         root.setBackgroundResource(R.color.background);
         configureInsets();
@@ -77,7 +77,9 @@ public final class MainActivity extends Activity {
             return;
         }
         if (surface == null) {
-            long handle = EguiNative.create(updateChannel != UpdateChannel.DEVELOPMENT);
+            UpdateChannel build = updates.build();
+            int sequence = build == null ? -1 : build.nightly() ? build.sequence() : 0;
+            long handle = EguiNative.create(sequence, build != null && build.github());
             if (handle == 0) {
                 showFailure("Blazer renderer could not be opened");
                 return;
@@ -100,7 +102,18 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        updates.foreground(true);
+    }
+
+    @Override protected void onPause() {
+        updates.foreground(false);
+        super.onPause();
+    }
+
     @Override protected void onDestroy() {
+        updates.close();
         if (surface != null) surface.dispose();
         super.onDestroy();
     }
@@ -177,8 +190,16 @@ public final class MainActivity extends Activity {
             this::deliverQr, () -> showMessage(labels[3]));
     }
 
-    void openUpdates(String error) {
-        if (!updateChannel.open(this)) showMessage(error);
+    void updateAction(int action) {
+        updates.action(action);
+    }
+
+    String updateStatus() {
+        return updates.status();
+    }
+
+    void requestUpdateRender() {
+        if (surface != null) surface.scheduleRender(0);
     }
 
     private void showMessage(String text) {

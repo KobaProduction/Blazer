@@ -14,11 +14,14 @@ use vpn_presentation::model::error_key;
 use vpn_presentation::session::ClientError;
 
 use crate::catalog::LinuxCatalogProtection;
+use crate::updates::{self, Restart};
 
 #[cfg(test)]
 mod tests;
 
-pub fn run(import: Option<String>) -> eframe::Result {
+pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let restart = Restart::default();
+    let update_restart = restart.clone();
     let icon = eframe::icon_data::from_png_bytes(client_ui::BLAZER_ICON_PNG)
         .expect("Blazer window icon must be a valid PNG");
     let options = eframe::NativeOptions {
@@ -30,7 +33,7 @@ pub fn run(import: Option<String>) -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         localization::text(Locale::Russian, Key::AppName),
         options,
         Box::new(move |creation| {
@@ -40,6 +43,7 @@ pub fn run(import: Option<String>) -> eframe::Result {
             })?;
             let host = UiHost {
                 device_info: Some(format!("Linux ({})", std::env::consts::ARCH)),
+                app_updates: updates::controls(context, update_restart),
                 ..Default::default()
             };
             let mut view = BlazerView::new(context, controller, host);
@@ -48,7 +52,10 @@ pub fn run(import: Option<String>) -> eframe::Result {
             }
             Ok(Box::new(NativeView(view)))
         }),
-    )
+    );
+    restart.finish(result.is_ok())?;
+    result?;
+    Ok(())
 }
 
 struct NativeView(BlazerView);

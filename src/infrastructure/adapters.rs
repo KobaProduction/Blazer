@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod app_updates;
 pub mod client_engine;
 pub mod client_http;
 pub mod client_normalize;

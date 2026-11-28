@@ -40,6 +40,9 @@ webpki-roots = "1"
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 getrandom = "=0.4.3"
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+reqwest = { workspace = true, features = ["blocking"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 

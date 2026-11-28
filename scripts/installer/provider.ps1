@@ -300,7 +300,7 @@ function Assert-BlazerUpgradePolicy {
     $new = [version]($Incoming.version + '.0.0')
     if ($new -lt $old) { throw 'A newer version of Blazer is already installed.' }
     if ($new -gt $old) { return }
-    if ($Installed.channel -eq 'preview' -and $Incoming.channel -eq 'preview' -and
+    if ($Installed.channel -eq 'nightly' -and $Incoming.channel -eq 'nightly' -and
         ($Incoming.sequence -lt $Installed.sequence -or
         ($Incoming.sequence -eq $Installed.sequence -and $Incoming.commit -cne $Installed.commit))) {
         throw 'The installed Nightly is newer or belongs to another source history.'

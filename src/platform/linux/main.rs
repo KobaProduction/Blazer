@@ -2,19 +2,37 @@
 mod app;
 #[cfg(target_os = "linux")]
 mod catalog;
+#[cfg(target_os = "linux")]
+mod updates;
+
+#[cfg(target_os = "linux")]
+const USAGE: &str = "usage: blazer-linux [--version | --help | blazer://add/{url}]";
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let Some(argument) = args.next() else {
-        return Ok(app::run(None)?);
+        return app::run(None);
     };
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    match argument.to_str() {
+        Some("-V" | "--version") => {
+            println!("{}", updates::version_line()?);
+            return Ok(());
+        }
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => {}
+    }
     let import = argument
         .to_str()
         .and_then(vpn_presentation::import::import_link)
-        .filter(|_| args.next().is_none())
-        .ok_or("usage: blazer-linux [blazer://add/{url}]")?;
-    Ok(app::run(Some(import.into_owned()))?)
+        .ok_or(USAGE)?;
+    app::run(Some(import.into_owned()))
 }
 
 #[cfg(not(target_os = "linux"))]

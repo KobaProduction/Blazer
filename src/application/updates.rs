@@ -14,7 +14,7 @@ impl ReleaseVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseChannel {
     Stable,
-    Preview,
+    Nightly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl ReleaseIdentity {
         }
         match self.channel {
             ReleaseChannel::Stable => self.version > installed,
-            ReleaseChannel::Preview => {
+            ReleaseChannel::Nightly => {
                 self.version >= installed
                     && build.is_some_and(|installed| {
                         self.build.sequence > installed.sequence
@@ -89,16 +89,16 @@ mod tests {
         let current = BuildIdentity::parse(&"a".repeat(40), 10).unwrap();
         let mut next = ReleaseIdentity {
             version: ReleaseVersion::parse("0.1").unwrap(),
-            channel: ReleaseChannel::Preview,
+            channel: ReleaseChannel::Nightly,
             build: BuildIdentity::parse(&"b".repeat(40), 11).unwrap(),
         };
-        assert!(next.is_update_for(next.version, ReleaseChannel::Preview, Some(&current)));
+        assert!(next.is_update_for(next.version, ReleaseChannel::Nightly, Some(&current)));
         assert!(!next.is_update_for(next.version, ReleaseChannel::Stable, Some(&current)));
         next.build.commit = current.commit.clone();
-        assert!(!next.is_update_for(next.version, ReleaseChannel::Preview, Some(&current)));
+        assert!(!next.is_update_for(next.version, ReleaseChannel::Nightly, Some(&current)));
         next.build.commit = "b".repeat(40);
         next.build.sequence = 9;
-        assert!(!next.is_update_for(next.version, ReleaseChannel::Preview, Some(&current)));
+        assert!(!next.is_update_for(next.version, ReleaseChannel::Nightly, Some(&current)));
     }
 
     #[test]
@@ -110,11 +110,11 @@ mod tests {
             build: BuildIdentity::parse(&"b".repeat(40), 11).unwrap(),
         };
         let nightly = BuildIdentity::parse(&"a".repeat(40), 10).unwrap();
-        assert!(!next.is_update_for(installed, ReleaseChannel::Preview, Some(&nightly)));
+        assert!(!next.is_update_for(installed, ReleaseChannel::Nightly, Some(&nightly)));
         assert!(!next.is_update_for(installed, ReleaseChannel::Stable, None));
 
         next.version = ReleaseVersion::parse("0.2").unwrap();
-        assert!(!next.is_update_for(installed, ReleaseChannel::Preview, Some(&nightly)));
+        assert!(!next.is_update_for(installed, ReleaseChannel::Nightly, Some(&nightly)));
         assert!(next.is_update_for(installed, ReleaseChannel::Stable, None));
     }
 

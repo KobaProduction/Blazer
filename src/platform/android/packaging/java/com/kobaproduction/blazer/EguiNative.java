@@ -6,7 +6,7 @@ import java.lang.ref.WeakReference;
 final class EguiNative {
     private static volatile WeakReference<EguiSurface> surface = new WeakReference<>(null);
 
-    static native long create(boolean updatesAvailable);
+    static native long create(int updateSequence, boolean githubUpdates);
     static native void destroy(long handle);
     static native void surfaceReset(long handle);
     static native byte[] render(long handle, int width, int height, float density, long nowNanos);
@@ -46,9 +46,14 @@ final class EguiNative {
         return view != null && view.postToActivity(activity -> activity.scanQrCamera(title, hint, cancel, error));
     }
 
-    static void openUpdates(long handle, String error) {
+    static void updateAction(long handle, int action) {
         EguiSurface view = find(handle);
-        if (view != null) view.postToActivity(activity -> activity.openUpdates(error));
+        if (view != null) view.postToActivity(activity -> activity.updateAction(action));
+    }
+
+    static String updateStatus(long handle) {
+        EguiSurface view = find(handle);
+        return view == null ? "" : view.updateStatus();
     }
 
     private static EguiSurface find(long handle) {

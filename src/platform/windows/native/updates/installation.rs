@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use vpn_application::{APP_PREVIEW, APP_VERSION};
+use vpn_application::{APP_NIGHTLY, APP_VERSION};
 use windows_registry::{Key, LOCAL_MACHINE};
 
 const PRODUCT: &str = "KobaProduction.Blazer.Windows";
@@ -73,7 +73,7 @@ fn registry_marker(key: &Key) -> Option<Marker> {
 }
 
 fn matches_current(marker: &Marker) -> bool {
-    let channel = if APP_PREVIEW { "preview" } else { "stable" };
+    let channel = if APP_NIGHTLY { "nightly" } else { "stable" };
     marker.schema == 1
         && marker.product == PRODUCT
         && marker.target == "windows-x86_64"

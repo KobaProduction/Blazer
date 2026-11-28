@@ -131,7 +131,7 @@ function New-Context {
     [IO.Directory]::CreateDirectory($payload) | Out-Null
     @{ Directory=(Join-Path $root 'Blazer'); PayloadDirectory=$payload;
        Transaction=[Guid]::NewGuid().ToString('N'); OperatorSid='S-1-5-21-111-222-333-1001';
-       Metadata=@{version='0.1';channel='preview';sequence=11;commit=('b'*40)};
+       Metadata=@{version='0.1';channel='nightly';sequence=11;commit=('b'*40)};
        Payload=@{schema=1;product=$script:BlazerProduct;files=@([pscustomobject]@{path='blazer.exe';sha256=('a'*64)})} }
 }
 
@@ -273,8 +273,8 @@ function Test-OperationOrdering {
 }
 
 function Test-UpgradePolicy {
-    $installed=@{version='0.1';channel='preview';sequence=10;commit=('a'*40)}
-    $incoming=@{version='0.1';channel='preview';sequence=11;commit=('b'*40)}
+    $installed=@{version='0.1';channel='nightly';sequence=10;commit=('a'*40)}
+    $incoming=@{version='0.1';channel='nightly';sequence=11;commit=('b'*40)}
     Assert-BlazerUpgradePolicy $installed $incoming -Update
     $incoming.sequence=9
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'newer|source history'
@@ -283,7 +283,7 @@ function Test-UpgradePolicy {
     $incoming.channel='stable'
     Assert-BlazerUpgradePolicy $installed $incoming
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'installed Blazer release channel'
-    $installed.channel='stable'; $incoming.channel='preview'; $incoming.sequence=11
+    $installed.channel='stable'; $incoming.channel='nightly'; $incoming.sequence=11
     Assert-BlazerUpgradePolicy $installed $incoming
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'installed Blazer release channel'
     $incoming.version='0.2'
@@ -293,9 +293,10 @@ function Test-UpgradePolicy {
     Assert-BlazerUpgradePolicy $installed $incoming -Update
     $incoming.version='0.0'
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming -Update } 'newer version'
-    $incoming.channel='preview'
+    $incoming.channel='nightly'
     Assert-Throws { Assert-BlazerUpgradePolicy $installed $incoming } 'newer version'
 
+    $script:Registration=$null
     $context=New-Context 'update-without-installation'
     $context.Update=$true
     Assert-Throws { Get-BlazerValidatedState $context Install } 'require an owned Blazer installation'

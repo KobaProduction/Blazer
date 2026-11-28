@@ -28,7 +28,7 @@ client-cli.workspace = true
 client-core.workspace = true
 eframe = { workspace = true, features = ["persistence"] }
 egui-winit = { version = "=0.37.0", default-features = false, features = ["serde"] }
-reqwest = { workspace = true, features = ["blocking", "native-tls"] }
+vpn-infrastructure.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

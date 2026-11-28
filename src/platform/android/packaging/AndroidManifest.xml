@@ -15,7 +15,6 @@
         android:icon="@drawable/blazer"
         android:label="Blazer"
         android:theme="@style/BlazerTheme">
-        <meta-data android:name="com.kobaproduction.blazer.update_channel" android:value="development" />
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize">

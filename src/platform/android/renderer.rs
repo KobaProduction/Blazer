@@ -3,6 +3,7 @@
 mod input;
 mod packet;
 mod textures;
+mod updates;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,7 @@ static NEXT_SURFACE: AtomicI64 = AtomicI64::new(1);
 
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    static extern fn create(updates_available: jboolean) -> jlong,
+    static extern fn create(update_sequence: jint, github_updates: jboolean) -> jlong,
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -75,7 +76,8 @@ struct Surface {
     dirty: Arc<AtomicBool>,
     input: Mutex<InputQueue>,
     renderer: Mutex<Option<Renderer>>,
-    updates_available: bool,
+    update_sequence: jint,
+    github_updates: bool,
 }
 
 struct JavaUi {
@@ -152,19 +154,6 @@ impl JavaUi {
             })
             .unwrap_or(false)
     }
-
-    fn open_updates(&self, error: &str) {
-        let _ = self.vm.attach_current_thread(|env| {
-            let error = env.new_string(error)?;
-            env.call_static_method(
-                &*self.class,
-                jni_str!("openUpdates"),
-                jni_sig!("(JLjava/lang/String;)V"),
-                &[JValue::Long(self.handle), JValue::Object(error.as_ref())],
-            )?;
-            Ok::<_, jni::errors::Error>(())
-        });
-    }
 }
 
 impl Surface {
@@ -175,7 +164,6 @@ impl Surface {
         let tunnel = self.java.clone();
         let qr = self.java.clone();
         let camera = self.java.clone();
-        let updates = self.java.clone();
         let host = UiHost {
             request_tunnel_start: Some(Arc::new(move || tunnel.request_tunnel_start())),
             pick_qr_image: Some(Arc::new(move |title| {
@@ -188,9 +176,7 @@ impl Surface {
             scan_qr_camera: Some(Arc::new(move |title, hint, cancel, error| {
                 camera.scan_qr_camera(title, hint, cancel, error)
             })),
-            open_updates: self
-                .updates_available
-                .then(|| Arc::new(move |error: &str| updates.open_updates(error)) as _),
+            app_updates: updates::controls(self),
             ..UiHost::default()
         };
         let controller = Controller::new(self.client.clone(), self.dirty.clone());
@@ -267,7 +253,8 @@ impl Renderer {
 fn create(
     env: &mut Env<'_>,
     class: JClass<'_>,
-    updates_available: jboolean,
+    update_sequence: jint,
+    github_updates: jboolean,
 ) -> jni::errors::Result<jlong> {
     let Some(client) = bridge::attach_client() else {
         return Ok(0);
@@ -287,7 +274,8 @@ fn create(
         dirty: Arc::new(AtomicBool::new(true)),
         input: Mutex::new(InputQueue::default()),
         renderer: Mutex::new(None),
-        updates_available,
+        update_sequence,
+        github_updates,
     }));
     Ok(handle)
 }
