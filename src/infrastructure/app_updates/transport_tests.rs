@@ -6,18 +6,18 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 const COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-struct Publication {
+struct Publication<'a> {
     manifest_url: String,
     package_url: String,
     manifest: Vec<u8>,
-    package: &'static [u8],
+    package: &'a [u8],
 }
 
-impl Publication {
-    fn new(platform: Platform, channel: ReleaseChannel) -> Self {
-        let (key, suffix, package): (&str, &str, &[u8]) = match platform {
-            Platform::WindowsX86_64 => ("windows-x86_64", "-setup.exe", b"MZ Windows fixture"),
-            Platform::LinuxX86_64 => ("linux-x86_64", ".bin", b"\x7fELF Linux fixture"),
+impl<'a> Publication<'a> {
+    fn new(platform: Platform, channel: ReleaseChannel, package: &'a [u8]) -> Self {
+        let (key, suffix) = match platform {
+            Platform::WindowsX86_64 => ("windows-x86_64", "-setup.exe"),
+            Platform::LinuxX86_64 => ("linux-x86_64", ".bin"),
         };
         let (channel_name, prefix) = match channel {
             ReleaseChannel::Nightly => ("nightly", "Blazer-nightly-bbbbbbbbbbbb-18"),
@@ -76,7 +76,7 @@ fn expected_endpoint(channel: ReleaseChannel) -> &'static str {
     }
 }
 
-fn release(publications: &[&Publication], channel: ReleaseChannel) -> Vec<u8> {
+fn release(publications: &[&Publication<'_>], channel: ReleaseChannel) -> Vec<u8> {
     let assets: Vec<_> = publications
         .iter()
         .flat_map(|publication| publication.assets())
@@ -124,7 +124,7 @@ impl HttpFixture {
         )
     }
 
-    fn run(routes: &[(&str, &[u8])], run: impl FnOnce(Self)) {
+    fn run<T>(routes: &[(&str, &[u8])], run: impl FnOnce(Self) -> T) -> T {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -140,9 +140,10 @@ impl HttpFixture {
                     reply(accept(&listener), path.path(), body);
                 }
             });
-            run(Self { address, client });
+            let result = run(Self { address, client });
             server.join().unwrap();
-        });
+            result
+        })
     }
 }
 
@@ -183,11 +184,44 @@ fn reply(mut stream: TcpStream, path: &str, body: &[u8]) {
     stream.write_all(body).unwrap();
 }
 
+/// Serve a release from loopback and give the consumer the checked asset and streaming GET body.
+#[cfg(feature = "update-test-support")]
+pub fn with_update_fixture<T>(
+    platform: Platform,
+    nightly: bool,
+    expected_bytes: &[u8],
+    served_bytes: &[u8],
+    consume: impl FnOnce(ReleaseAsset, Box<dyn Read>) -> T,
+) -> T {
+    let channel = if nightly {
+        ReleaseChannel::Nightly
+    } else {
+        ReleaseChannel::Stable
+    };
+    let publication = Publication::new(platform, channel, expected_bytes);
+    let feed = release(&[&publication], channel);
+    HttpFixture::run(
+        &[
+            (expected_endpoint(channel), &feed),
+            (&publication.manifest_url, &publication.manifest),
+            (&publication.package_url, served_bytes),
+        ],
+        |http| {
+            let CheckResult::Available(asset) = http.check(platform, channel).unwrap() else {
+                panic!("expected package for {platform:?} {channel:?}");
+            };
+            let response =
+                download_with_transport(&asset, |url, timeout| http.get(url, timeout)).unwrap();
+            consume(asset, Box::new(response))
+        },
+    )
+}
+
 #[test]
 fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_http() {
     for channel in [ReleaseChannel::Nightly, ReleaseChannel::Stable] {
-        let windows = Publication::new(Platform::WindowsX86_64, channel);
-        let linux = Publication::new(Platform::LinuxX86_64, channel);
+        let windows = Publication::new(Platform::WindowsX86_64, channel, b"MZ Windows fixture");
+        let linux = Publication::new(Platform::LinuxX86_64, channel, b"\x7fELF Linux fixture");
         let feed = release(&[&windows, &linux], channel);
         let endpoint = expected_endpoint(channel);
         for (platform, publication) in [
@@ -221,7 +255,7 @@ fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_h
 #[test]
 fn wrong_platform_or_channel_stops_after_the_feed_get() {
     let nightly = ReleaseChannel::Nightly;
-    let linux = Publication::new(Platform::LinuxX86_64, nightly);
+    let linux = Publication::new(Platform::LinuxX86_64, nightly, b"\x7fELF Linux fixture");
     let feed = release(&[&linux], nightly);
     for (platform, channel) in [
         (Platform::WindowsX86_64, nightly),
@@ -241,7 +275,7 @@ fn wrong_platform_or_channel_stops_after_the_feed_get() {
 fn corrupt_manifest_bytes_stop_before_the_package_get() {
     let channel = ReleaseChannel::Nightly;
     let platform = Platform::WindowsX86_64;
-    let publication = Publication::new(platform, channel);
+    let publication = Publication::new(platform, channel, b"MZ Windows fixture");
     let feed = release(&[&publication], channel);
     let mut corrupt = publication.manifest.clone();
     corrupt[0] = b'!';

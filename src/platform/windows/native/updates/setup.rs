@@ -263,10 +263,28 @@ mod tests {
     #[test]
     #[ignore = "requires a local NSIS fixture that accepts only /UPDATE"]
     fn verified_setup_is_launched_with_update_flag() {
+        use vpn_infrastructure::app_updates::{Platform, with_update_fixture};
+
         let fixture = std::env::var_os("BLAZER_TEST_UPDATE_SETUP")
             .expect("BLAZER_TEST_UPDATE_SETUP must point to the silent NSIS fixture");
         let bytes = fs::read(fixture).unwrap();
-        let staged = stage(asset(&bytes), bytes.as_slice(), |_| {}).unwrap();
+        let mut tampered = bytes.clone();
+        tampered[0] ^= 1;
+        let rejected = with_update_fixture(
+            Platform::WindowsX86_64,
+            true,
+            &bytes,
+            &tampered,
+            |asset, response| stage(asset, response, |_| {}),
+        );
+        assert!(matches!(rejected, Err(error) if error.to_string().contains("SHA-256")));
+        let staged = with_update_fixture(
+            Platform::WindowsX86_64,
+            true,
+            &bytes,
+            &bytes,
+            |asset, response| stage(asset, response, |_| {}).unwrap(),
+        );
         assert!(matches!(staged.launch(), Ok(SetupOutcome::Completed)));
     }
 

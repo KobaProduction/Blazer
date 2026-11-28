@@ -24,5 +24,8 @@ vpn-infrastructure.workspace = true
 vpn-presentation.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vpn-infrastructure = { workspace = true, features = ["update-test-support"] }
+
 [lints]
 workspace = true

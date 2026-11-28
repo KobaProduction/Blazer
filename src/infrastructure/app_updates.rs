@@ -548,8 +548,11 @@ fn network(error: reqwest::Error) -> String {
     format!("UpdateNetwork: {error}")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "update-test-support"))]
 mod transport_tests;
+
+#[cfg(feature = "update-test-support")]
+pub use transport_tests::with_update_fixture;
 
 #[cfg(test)]
 mod tests {

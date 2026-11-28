@@ -44,5 +44,8 @@ winit = { version = "=0.30.13", default-features = false }
 [target.'cfg(windows)'.build-dependencies]
 find-msvc-tools = "=0.1.15"
 
+[target.'cfg(windows)'.dev-dependencies]
+vpn-infrastructure = { workspace = true, features = ["update-test-support"] }
+
 [lints]
 workspace = true

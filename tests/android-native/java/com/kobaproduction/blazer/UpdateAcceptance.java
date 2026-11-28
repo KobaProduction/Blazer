@@ -37,7 +37,7 @@ final class UpdateAcceptance {
     private static final String DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     private static final String NIGHTLY = "Blazer-nightly-bbbbbbbbbbbb-11-android";
     private static final String PREVIOUS_COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    private static final URI LISTING = URI.create("https://api.github.com/repos/KobaProduction/Blazer/releases/tags/nightly");
+    private static final String RELEASES = "https://api.github.com/repos/KobaProduction/Blazer/releases/";
     private static final URI CDN = URI.create("https://release-assets.githubusercontent.com/fixture.apk");
 
     static void run(Context context) throws Exception {
@@ -86,16 +86,21 @@ final class UpdateAcceptance {
 
     private static Download checkDownload(Context context, File source, UpdateChannel installed, UpdateChannel next)
         throws Exception {
-        require(installed != null && installed.nightly() && next.nightly());
+        require(installed != null && installed.name().equals(next.name()));
         byte[] bytes = Files.readAllBytes(source.toPath());
-        String stem = "Blazer-nightly-" + next.commit().substring(0, 12) + "-" + next.sequence() + "-android";
-        JSONObject apk = asset(stem + ".apk", "uploaded", bytes);
+        String tag = next.nightly() ? "nightly" : "v" + next.version();
+        String identity = next.nightly()
+            ? "nightly-" + next.commit().substring(0, 12) + "-" + next.sequence()
+            : next.version();
+        String stem = "Blazer-" + identity + "-android";
+        JSONObject apk = asset(stem + ".apk", tag, bytes);
         byte[] manifest = manifest(next, apk);
-        JSONObject metadata = asset(stem + "-update.json", "uploaded", manifest);
-        byte[] listing = new JSONObject().put("tag_name", "nightly").put("draft", false).put("prerelease", true)
+        JSONObject metadata = asset(stem + "-update.json", tag, manifest);
+        byte[] listing = new JSONObject().put("tag_name", tag).put("draft", false).put("prerelease", next.nightly())
             .put("assets", new JSONArray().put(apk).put(metadata)).toString().getBytes(StandardCharsets.UTF_8);
+        URI endpoint = URI.create(RELEASES + (next.nightly() ? "tags/nightly" : "latest"));
         List<Response> responses = Arrays.asList(
-            new Response(LISTING, 200, null, listing),
+            new Response(endpoint, 200, null, listing),
             new Response(URI.create(metadata.getString("browser_download_url")), 200, null, manifest),
             new Response(URI.create(apk.getString("browser_download_url")), 302, CDN, new byte[0]),
             new Response(CDN, 200, null, bytes));
@@ -298,9 +303,9 @@ final class UpdateAcceptance {
             .put("digest", "sha256:" + DIGEST).put("browser_download_url", ROOT + "nightly/" + name);
     }
 
-    private static JSONObject asset(String name, String state, byte[] body) throws Exception {
-        return new JSONObject().put("name", name).put("state", state).put("size", body.length)
-            .put("digest", "sha256:" + digest(body)).put("browser_download_url", ROOT + "nightly/" + name);
+    private static JSONObject asset(String name, String tag, byte[] body) throws Exception {
+        return new JSONObject().put("name", name).put("state", "uploaded").put("size", body.length)
+            .put("digest", "sha256:" + digest(body)).put("browser_download_url", ROOT + tag + "/" + name);
     }
 
     private interface Fixture {

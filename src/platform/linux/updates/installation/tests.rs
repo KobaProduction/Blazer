@@ -2,6 +2,7 @@ use super::*;
 use std::fs::DirBuilder;
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::process::Command;
+use vpn_infrastructure::app_updates::{Platform, with_update_fixture};
 
 const EXEC_FIXTURE: &str = "BLAZER_TEST_LINUX_UPDATE_EXEC";
 
@@ -78,6 +79,30 @@ fn invalid_download_or_changed_installation_leaves_existing_client_available() {
 }
 
 #[test]
+fn tampered_http_download_keeps_the_installed_client() {
+    let fixture = Fixture::new();
+    let managed = fixture.managed();
+    let bytes = fs::read("/bin/false").unwrap();
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    with_update_fixture(
+        Platform::LinuxX86_64,
+        true,
+        &bytes,
+        &tampered,
+        |asset, body| {
+            assert!(matches!(
+                StagedBinary::download(&managed, &asset, body, |_| {}),
+                Err(error) if error.contains("SHA-256")
+            ));
+        },
+    );
+    assert_eq!(fs::read(fixture.0.join(EXECUTABLE)).unwrap(), b"old client");
+    assert!(!fixture.0.join(PREVIOUS).exists());
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 4);
+}
+
+#[test]
 fn failed_exec_restores_the_previous_binary() {
     let fixture = Fixture::new();
     let managed = fixture.managed();
@@ -96,7 +121,7 @@ fn failed_exec_restores_the_previous_binary() {
 }
 
 #[test]
-fn restart_executes_the_verified_replacement_and_retains_the_old_binary() {
+fn restart_executes_the_http_download_and_retains_the_old_binary() {
     let fixture = Fixture::new();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -130,10 +155,23 @@ fn restart_fixture_child() {
     };
     let managed = managed(Path::new(&path));
     let bytes = fs::read("/bin/false").unwrap();
-    stage(&managed, &bytes)
-        .replace()
-        .unwrap()
-        .restart()
-        .unwrap();
+    let staged = with_update_fixture(
+        Platform::LinuxX86_64,
+        true,
+        &bytes,
+        &bytes,
+        |asset, body| {
+            let mut received = 0;
+            let staged =
+                StagedBinary::download(&managed, &asset, body, |count| received = count).unwrap();
+            assert_eq!(received, asset.size);
+            assert_eq!(
+                fs::read(managed.executable.as_path()).unwrap(),
+                b"old client"
+            );
+            staged
+        },
+    );
+    staged.replace().unwrap().restart().unwrap();
     panic!("successful exec cannot return");
 }
