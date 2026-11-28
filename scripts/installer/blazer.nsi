@@ -22,7 +22,7 @@ VIAddVersionKey /LANG=0 "ProductName" "Blazer"
 VIAddVersionKey /LANG=0 "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=0 "FileVersion" "${APP_VERSION}.0.0"
 VIAddVersionKey /LANG=0 "CompanyName" "KobaProduction"
-VIAddVersionKey /LANG=0 "FileDescription" "Blazer installer"
+VIAddVersionKey /LANG=0 "FileDescription" "Blazer Setup and Uninstall"
 VIAddVersionKey /LANG=0 "LegalCopyright" "KobaProduction"
 
 Var Elevated
@@ -63,6 +63,8 @@ LangString WrongPlatform ${LANG_ENGLISH} "Blazer requires 64-bit Windows 10 or n
 LangString WrongPlatform ${LANG_RUSSIAN} "Для Blazer требуется 64-разрядная Windows 10 или новее."
 LangString StartNormally ${LANG_ENGLISH} "Start this installer normally, without 'Run as administrator'. It requests administrator permission immediately at startup."
 LangString StartNormally ${LANG_RUSSIAN} "Запустите установщик обычным способом, без «Запуск от имени администратора». Права запрашиваются сразу при запуске."
+LangString UninstallerBrandFailure ${LANG_ENGLISH} "Could not prepare Blazer Uninstall.exe."
+LangString UninstallerBrandFailure ${LANG_RUSSIAN} "Не удалось подготовить Blazer Uninstall.exe."
 LangString UserDataTitle ${LANG_ENGLISH} "Local Blazer data"
 LangString UserDataTitle ${LANG_RUSSIAN} "Локальные данные Blazer"
 LangString UserDataDescription ${LANG_ENGLISH} "Choose whether to keep your profiles, subscriptions and settings."
@@ -71,6 +73,8 @@ LangString UserDataRemove ${LANG_ENGLISH} "Delete my local Blazer data"
 LangString UserDataRemove ${LANG_RUSSIAN} "Удалить мои локальные данные Blazer"
 LangString UserDataFailure ${LANG_ENGLISH} "Blazer was uninstalled, but its local data could not be completely deleted."
 LangString UserDataFailure ${LANG_RUSSIAN} "Blazer удалён, но полностью удалить его локальные данные не удалось."
+
+!include "uninstaller-branding.nsh"
 
 !macro InitBootstrap Prefix
 Function ${Prefix}Initialize
@@ -218,6 +222,13 @@ Function ${Prefix}Initialize
     SetErrorLevel 2
     Quit
   ${EndIf}
+!if "${Prefix}" S== "un."
+  ${If} $EXEFILE != "${BLAZER_UNINSTALLER_BASENAME}"
+    Call un.RunBrandedBootstrap
+    Quit
+  ${EndIf}
+  Call un.RequireInstalledBrandedImage
+!endif
   System::Call 'kernel32::GetCurrentProcessId()i.r0'
   StrCpy $BootstrapPid $0
   nsExec::ExecToStack '"$PowerShell" -NoLogo -NoProfile -NonInteractive -Command "[Console]::Write([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"'
