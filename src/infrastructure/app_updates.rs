@@ -157,16 +157,32 @@ fn check_endpoint(
     installed: &Installed,
     platform: Platform,
 ) -> Result<CheckResult, String> {
+    check_with_transport(
+        endpoint,
+        installed,
+        platform,
+        release_response,
+        asset_response,
+    )
+}
+
+fn check_with_transport(
+    endpoint: &str,
+    installed: &Installed,
+    platform: Platform,
+    get_release: impl Fn(Url) -> Result<Response, String>,
+    get_asset: impl Fn(&str, Duration) -> Result<Response, String>,
+) -> Result<CheckResult, String> {
     let url = feed_endpoint(endpoint).ok_or("UpdateFeed: invalid HTTPS endpoint")?;
     let mut retry_manifest = installed.channel == ReleaseChannel::Nightly;
     loop {
-        let Some(release) = fetch_release(url.clone())? else {
+        let Some(release) = read_release(get_release(url.clone())?)? else {
             return Ok(CheckResult::Unpublished);
         };
         let Some(candidate) = select_candidate(&release, installed.channel, platform)? else {
             return Ok(CheckResult::Unpublished);
         };
-        let response = asset_response(&candidate.metadata.browser_download_url, CHECK_TIMEOUT)?;
+        let response = get_asset(&candidate.metadata.browser_download_url, CHECK_TIMEOUT)?;
         if response.status() == StatusCode::NOT_FOUND && retry_manifest {
             retry_manifest = false;
             std::thread::sleep(PROPAGATION_DELAY);
@@ -180,8 +196,8 @@ fn check_endpoint(
     }
 }
 
-fn fetch_release(url: Url) -> Result<Option<Release>, String> {
-    let response = client()
+fn release_response(url: Url) -> Result<Response, String> {
+    client()
         .redirect(redirect::Policy::none())
         .timeout(CHECK_TIMEOUT)
         .build()
@@ -190,7 +206,10 @@ fn fetch_release(url: Url) -> Result<Option<Release>, String> {
         .header("Accept", "application/vnd.github+json")
         .header("Cache-Control", "no-cache")
         .send()
-        .map_err(network)?;
+        .map_err(network)
+}
+
+fn read_release(response: Response) -> Result<Option<Release>, String> {
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -433,9 +452,16 @@ pub fn valid_sha256(digest: &str) -> bool {
 }
 
 pub fn download_response(asset: &ReleaseAsset) -> Result<Response, String> {
+    download_with_transport(asset, asset_response)
+}
+
+fn download_with_transport(
+    asset: &ReleaseAsset,
+    get_asset: impl Fn(&str, Duration) -> Result<Response, String>,
+) -> Result<Response, String> {
     let url = &asset.download_url;
     let started = Instant::now();
-    let mut response = asset_response(url, SETUP_TIMEOUT)?;
+    let mut response = get_asset(url, SETUP_TIMEOUT)?;
     // Re-resolve the redirect without changing the setup selected by the user.
     if response.status() == StatusCode::NOT_FOUND
         && started.elapsed() + PROPAGATION_DELAY < SETUP_TIMEOUT
@@ -443,7 +469,7 @@ pub fn download_response(asset: &ReleaseAsset) -> Result<Response, String> {
         std::thread::sleep(PROPAGATION_DELAY);
         let remaining = SETUP_TIMEOUT.saturating_sub(started.elapsed());
         if !remaining.is_zero() {
-            response = asset_response(url, remaining)?;
+            response = get_asset(url, remaining)?;
         }
     }
     successful(response)
@@ -521,6 +547,9 @@ fn allowed_redirect(url: &Url) -> bool {
 fn network(error: reqwest::Error) -> String {
     format!("UpdateNetwork: {error}")
 }
+
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod tests {

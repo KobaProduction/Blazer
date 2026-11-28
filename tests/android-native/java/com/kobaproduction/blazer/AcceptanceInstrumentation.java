@@ -28,7 +28,7 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         try {
             Context context = getTargetContext();
             if ("true".equals(arguments.getString("updater"))) {
-                UpdateAcceptance.run();
+                UpdateAcceptance.run(context);
                 result.putString("stream", "PASS Android updater fixtures\n");
                 finish(0, result);
                 return;

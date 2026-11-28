@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +35,12 @@ final class UpdateFeed {
     private static final Pattern DIGEST = Pattern.compile("[a-f0-9]{64}");
     private static final Pattern NIGHTLY_MANIFEST = Pattern.compile(
         "Blazer-nightly-[a-f0-9]{12}-([1-9][0-9]{0,9})-android-update\\.json");
+    private static final OpenConnection GITHUB = url -> (HttpsURLConnection) url.toURL().openConnection();
+
+    @FunctionalInterface
+    interface OpenConnection {
+        HttpURLConnection open(URI url) throws IOException;
+    }
 
     record Asset(String name, URI url, long size, String sha256) {}
     record Release(String version, String channel, int sequence, String commit,
@@ -54,21 +61,27 @@ final class UpdateFeed {
     record Pair(Asset manifest, Asset apk) {}
 
     static Check check(UpdateChannel installed) throws IOException, JSONException, InterruptedException {
+        return check(installed, GITHUB);
+    }
+
+    static Check check(UpdateChannel installed, OpenConnection connection)
+        throws IOException, JSONException, InterruptedException {
         long deadline = deadline(30);
         try {
-            return checkOnce(installed, deadline);
+            return checkOnce(installed, deadline, connection);
         } catch (AssetNotFound missing) {
             if (!installed.nightly()) throw missing;
             Thread.sleep(300);
-            return checkOnce(installed, deadline);
+            return checkOnce(installed, deadline, connection);
         }
     }
 
-    private static Check checkOnce(UpdateChannel installed, long deadline) throws IOException, JSONException {
+    private static Check checkOnce(UpdateChannel installed, long deadline, OpenConnection connection)
+        throws IOException, JSONException {
         String endpoint = installed.nightly() ? "tags/nightly" : "latest";
         JSONObject listing;
         try {
-            listing = readJson(URI.create(API + endpoint), null, deadline);
+            listing = readJson(URI.create(API + endpoint), null, deadline, connection);
         } catch (AssetNotFound unpublished) {
             return new Check(null, true);
         }
@@ -76,7 +89,7 @@ final class UpdateFeed {
         validateRelease(listing, tag, installed.nightly());
         Pair pair = select(listing.getJSONArray("assets"), tag, installed.nightly());
         if (pair == null) return new Check(null, true);
-        JSONObject manifest = readJson(pair.manifest.url, pair.manifest, deadline);
+        JSONObject manifest = readJson(pair.manifest.url, pair.manifest, deadline, connection);
         Release release = readManifest(manifest, pair, tag, installed.name());
         return new Check(release.newerThan(installed) ? release : null, false);
     }
@@ -205,8 +218,9 @@ final class UpdateFeed {
         return DIGEST.matcher(value).matches();
     }
 
-    private static JSONObject readJson(URI url, Asset metadata, long deadline) throws IOException, JSONException {
-        var response = open(url, metadata != null, deadline);
+    private static JSONObject readJson(URI url, Asset metadata, long deadline, OpenConnection connection)
+        throws IOException, JSONException {
+        var response = open(url, metadata != null, deadline, connection);
         try (InputStream stream = response.getInputStream(); var output = new ByteArrayOutputStream()) {
             transfer(stream, output, metadata, metadata == null ? MAX_FEED : MAX_MANIFEST, deadline, ignored -> {});
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(output.toByteArray())).toString();
@@ -246,13 +260,18 @@ final class UpdateFeed {
     }
 
     static void download(Asset asset, File file, LongConsumer progress) throws IOException, InterruptedException {
+        download(asset, file, progress, GITHUB);
+    }
+
+    static void download(Asset asset, File file, LongConsumer progress, OpenConnection connection)
+        throws IOException, InterruptedException {
         long deadline = deadline(180);
-        HttpsURLConnection response;
+        HttpURLConnection response;
         try {
-            response = open(asset.url, true, deadline);
+            response = open(asset.url, true, deadline, connection);
         } catch (AssetNotFound missing) {
             Thread.sleep(300);
-            response = open(asset.url, true, deadline);
+            response = open(asset.url, true, deadline, connection);
         }
         try (InputStream stream = response.getInputStream(); var output = new FileOutputStream(file)) {
             transfer(stream, output, asset, MAX_APK, deadline, progress);
@@ -311,10 +330,12 @@ final class UpdateFeed {
         return (int) Math.max(1, Math.min(10_000, remaining / 1_000_000));
     }
 
-    private static HttpsURLConnection open(URI url, boolean asset, long deadline) throws IOException {
+    private static HttpURLConnection open(URI url, boolean asset, long deadline, OpenConnection factory)
+        throws IOException {
         for (int hops = 0; hops < 5; hops++) {
             int timeout = checkDeadline(deadline);
-            HttpsURLConnection connection = (HttpsURLConnection) url.toURL().openConnection();
+            HttpURLConnection connection = factory.open(url);
+            connection.setRequestMethod("GET");
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
@@ -328,7 +349,7 @@ final class UpdateFeed {
         throw new IOException("UpdateNetwork: too many GitHub redirects");
     }
 
-    private static URI redirectOrSuccess(HttpsURLConnection connection, URI url, boolean asset) throws IOException {
+    private static URI redirectOrSuccess(HttpURLConnection connection, URI url, boolean asset) throws IOException {
         boolean success = false;
         try {
             int status = connection.getResponseCode();
