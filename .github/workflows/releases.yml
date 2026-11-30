@@ -53,7 +53,7 @@ jobs:
   linux:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -82,6 +82,7 @@ jobs:
           name: blazer-linux-release-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64.bin
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-blazecore.tar.gz
             ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-update.json
           if-no-files-found: error
           retention-days: 2
@@ -90,7 +91,7 @@ jobs:
   android:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 120
     permissions:
       contents: read
     outputs:
@@ -106,19 +107,27 @@ jobs:
         run: |
           rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
-          rustup target add --toolchain 1.95.0-x86_64-pc-windows-msvc aarch64-linux-android x86_64-linux-android
+          $targets = @('aarch64-linux-android', 'x86_64-linux-android')
+          if ($env:GITHUB_REF -ceq 'refs/heads/main') { $targets += 'armv7-linux-androideabi' }
+          rustup target add --toolchain 1.95.0-x86_64-pc-windows-msvc @targets
+          if ($LASTEXITCODE -ne 0) { throw 'Android Rust target installation failed.' }
       - name: Install pinned Android SDK packages
         shell: pwsh
         run: |
           & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --sdk_root="$env:ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.1' 'ndk;27.2.12479018'
-      - name: Build and sign the Android release APK
+      - name: Build and sign the Android Nightly APK
+        if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
-          BLAZER_ANDROID_ENGINE_ARCHIVE_URL: ${{ vars.BLAZER_ANDROID_ENGINE_ARCHIVE_URL }}
-          BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64 }}
-          BLAZER_ANDROID_SIGNING_KEY_ALIAS: ${{ vars.BLAZER_ANDROID_SIGNING_KEY_ALIAS }}
-          BLAZER_ANDROID_STORE_PASSWORD: ${{ secrets.BLAZER_ANDROID_STORE_PASSWORD }}
-          BLAZER_ANDROID_KEY_PASSWORD: ${{ secrets.BLAZER_ANDROID_KEY_PASSWORD }}
+          BLAZER_ANDROID_NIGHTLY_SIGNING_KEY: ${{ secrets.BLAZER_ANDROID_NIGHTLY_SIGNING_KEY }}
+          BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD: ${{ secrets.BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD }}
+        run: ./scripts/release-github.ps1 -Stage Build -Platform android
+      - name: Build and sign the Android Stable APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          BLAZER_ANDROID_STABLE_SIGNING_KEY: ${{ secrets.BLAZER_ANDROID_STABLE_SIGNING_KEY }}
+          BLAZER_ANDROID_STABLE_STORE_PASSWORD: ${{ secrets.BLAZER_ANDROID_STABLE_STORE_PASSWORD }}
         run: ./scripts/release-github.ps1 -Stage Build -Platform android
       - name: Preserve Android release bytes for retry
         id: package

@@ -1,40 +1,59 @@
+[CmdletBinding()]
 param(
     [string]$SdkRoot = $env:ANDROID_HOME,
     [string]$JavaHome = $env:JAVA_HOME,
     [string]$NdkVersion = '27.2.12479018',
     [string]$NdkRoot,
     [string]$BuildToolsVersion = '35.0.1',
-    [ValidateSet('x86_64', 'arm64-v8a')]
-    [string[]]$Abi = @('x86_64', 'arm64-v8a'),
-    [string]$BlazeCoreLibraries,
+    [ValidateNotNullOrEmpty()]
+    [ValidateSet('x86_64', 'arm64-v8a', 'armeabi-v7a')]
+    [string[]]$Abi,
+    [switch]$WithBlazeCore,
     [switch]$Acceptance,
     [switch]$TaggedVersion,
-    [ValidateSet('Nightly', 'Stable')]
-    [string]$ReleaseChannel,
+    [switch]$DebugBuild,
+    [switch]$Release,
+    [switch]$Stable,
     [ValidateSet('github', 'google-play')]
     [string]$UpdateDelivery = 'github',
     [ValidateRange(1, 2100000000)]
     [int]$VersionCode,
     [string]$SigningKeyStore,
-    [string]$SigningKeyAlias,
-    [string]$OutputPath = 'target/android/blazer-debug.apk'
+    [ValidateNotNullOrEmpty()]
+    [string]$SigningKeyAlias = 'blazer',
+    [string]$OutputPath = 'target/android/Blazer-nightly-local.apk'
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($Acceptance -and $ReleaseChannel) { throw 'Acceptance instrumentation is restricted to local Development APKs.' }
-if (-not $ReleaseChannel -and $PSBoundParameters.ContainsKey('UpdateDelivery')) { throw 'Update delivery requires a release channel.' }
-if ($Acceptance -and -not $PSBoundParameters.ContainsKey('OutputPath')) { $OutputPath = 'target/android/acceptance/blazer-acceptance.apk' }
+$development = $DebugBuild -or $Acceptance -or $TaggedVersion
+$publicRelease = $Release -or $Stable
+$localNightly = -not ($publicRelease -or $development)
+if ($Release -and $Stable) { throw 'Select either -Release for a distributable Nightly or -Stable.' }
+if ($publicRelease -and $development) { throw 'Release packaging cannot use development options.' }
+if (-not $publicRelease -and ($SigningKeyStore -or $PSBoundParameters.ContainsKey('UpdateDelivery'))) {
+    throw 'SigningKeyStore and UpdateDelivery require -Release or -Stable.'
+}
+if ($development -and -not $PSBoundParameters.ContainsKey('OutputPath')) {
+    $OutputPath = if ($Acceptance) { 'target/android/acceptance/blazer-acceptance.apk' }
+        else { 'target/android/blazer-debug.apk' }
+}
 . (Join-Path $PSScriptRoot 'release-version.ps1')
+. (Join-Path $PSScriptRoot 'blazecore-source.ps1')
+. (Join-Path $PSScriptRoot 'android-native-build.ps1')
 
 function Invoke-Step {
-    param([string]$Executable, [string[]]$Arguments)
+    param([string]$Executable, [string[]]$Arguments, [hashtable]$Environment = @{})
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = (Get-Location).Path
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    foreach ($secret in @('BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD', 'BLAZER_ANDROID_STABLE_STORE_PASSWORD')) {
+        $null = $start.Environment.Remove($secret)
+    }
+    foreach ($variable in $Environment.GetEnumerator()) { $start.Environment[$variable.Key] = $variable.Value }
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
     $process = [Diagnostics.Process]::Start($start)
     try {
@@ -128,11 +147,9 @@ function Publish-VerifiedApk {
     }
 }
 
-function Write-ReleaseManifest {
-    param([string]$Source, [string]$Destination)
-    $xml = [xml](Get-Content -Raw -LiteralPath $Source)
-    $namespace = 'http://schemas.android.com/apk/res/android'
-    $application = $xml.DocumentElement.application
+function Add-ReleaseIdentity {
+    param([xml]$Manifest, [string]$Namespace)
+
     $identity = [ordered]@{
         release_channel = $channel
         update_delivery = $delivery
@@ -140,11 +157,20 @@ function Write-ReleaseManifest {
         release_sequence = [string]$sequence
     }
     foreach ($field in $identity.GetEnumerator()) {
-        $node = $xml.CreateElement('meta-data')
-        $null = $node.SetAttribute('name', $namespace, "com.kobaproduction.blazer.$($field.Key)")
-        $null = $node.SetAttribute('value', $namespace, $field.Value)
-        $null = $application.AppendChild($node)
+        $node = $Manifest.CreateElement('meta-data')
+        $null = $node.SetAttribute('name', $Namespace, "com.kobaproduction.blazer.$($field.Key)")
+        $null = $node.SetAttribute('value', $Namespace, $field.Value)
+        $null = $Manifest.DocumentElement.application.AppendChild($node)
     }
+}
+
+function Write-BuildManifest {
+    param([string]$Source, [string]$Destination)
+    $xml = [xml](Get-Content -Raw -LiteralPath $Source)
+    $namespace = 'http://schemas.android.com/apk/res/android'
+    $application = $xml.DocumentElement.application
+    if ($nightly) { $null = $application.SetAttribute('label', $namespace, 'Blazer Nightly') }
+    if ($channel) { Add-ReleaseIdentity $xml $namespace }
     if ($delivery -eq 'github') {
         $permission = $xml.CreateElement('uses-permission')
         $null = $permission.SetAttribute('name', $namespace, 'android.permission.REQUEST_INSTALL_PACKAGES')
@@ -178,6 +204,25 @@ function Write-UpdaterMetadata {
     [IO.File]::WriteAllText($Destination, ($data | ConvertTo-Json -Depth 3 -Compress))
 }
 
+function Read-LocalNightlySettings {
+    param([string]$Repository)
+
+    $file = Join-Path $Repository '.env'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Local Nightly requires a .env in the repository root.' }
+    $names = @('BLAZER_ANDROID_NIGHTLY_KEYSTORE', 'BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD')
+    $settings = @{}
+    foreach ($line in [IO.File]::ReadLines($file)) {
+        $pair = $line.Split('=', 2)
+        if ($pair.Count -ne 2 -or $pair[0] -cnotin $names) { continue }
+        if ($settings.ContainsKey($pair[0])) { throw "Duplicate local Nightly setting: $($pair[0])." }
+        $settings[$pair[0]] = $pair[1]
+    }
+    foreach ($name in $names) {
+        if ([string]::IsNullOrWhiteSpace($settings[$name])) { throw "Set $name in .env for local Nightly." }
+    }
+    $settings
+}
+
 if (-not $SdkRoot -or -not $JavaHome) { throw 'Set ANDROID_HOME and JAVA_HOME, or supply -SdkRoot and -JavaHome.' }
 $sdk = (Resolve-Path -LiteralPath $SdkRoot).Path
 $env:JAVA_HOME = (Resolve-Path -LiteralPath $JavaHome).Path
@@ -185,9 +230,7 @@ $env:PATH = (Join-Path $env:JAVA_HOME 'bin') + [IO.Path]::PathSeparator + $env:P
 $tools = Join-Path $sdk "build-tools/$BuildToolsVersion"
 if (-not $NdkRoot) { $NdkRoot = Join-Path $sdk "ndk/$NdkVersion" }
 $ndk = Join-Path (Resolve-Path -LiteralPath $NdkRoot).Path 'toolchains/llvm/prebuilt/windows-x86_64/bin'
-$clang = Resolve-Tool (Join-Path $ndk 'clang.exe')
 $strip = Resolve-Tool (Join-Path $ndk 'llvm-strip.exe')
-$archiver = Resolve-Tool (Join-Path $ndk 'llvm-ar.exe')
 $javac = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin/javac.exe')
 $java = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin/java.exe')
 $keytool = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin/keytool.exe')
@@ -198,15 +241,34 @@ $d8 = Resolve-Tool (Join-Path $tools 'lib/d8.jar')
 $zipalign = Resolve-Tool (Join-Path $tools 'zipalign.exe')
 $signer = Resolve-Tool (Join-Path $tools 'lib/apksigner.jar')
 $repo = Split-Path -Parent $PSScriptRoot
-$channel = if ($ReleaseChannel) { $ReleaseChannel.ToLowerInvariant() }
-$delivery = $UpdateDelivery.ToLowerInvariant()
-$nightly = $channel -ceq 'nightly'
+$channel = if ($Stable) { 'stable' } elseif ($Release) { 'nightly' }
+$delivery = if ($channel) { $UpdateDelivery.ToLowerInvariant() }
+$nightly = $localNightly -or $Release
+if (-not $Abi) {
+    $Abi = @('x86_64', 'arm64-v8a')
+    if ($nightly) { $Abi += 'armeabi-v7a' }
+}
+$Abi = @($Abi | Select-Object -Unique)
 $releaseVersion = if ($nightly) { Get-WorkspaceAppVersion $repo 'vpn-android' }
-    elseif ($TaggedVersion -or $channel -ceq 'stable') { Get-ReleaseVersion $repo }
+    elseif ($TaggedVersion -or $Stable) { Get-ReleaseVersion $repo }
 $keyAlias = 'androiddebugkey'
 $signingPasswords = @('--ks-pass', 'pass:android', '--key-pass', 'pass:android')
+$signerEnvironment = @{}
+if ($localNightly) {
+    $settings = Read-LocalNightlySettings $repo
+    $SigningKeyStore = Resolve-Tool ([IO.Path]::GetFullPath($settings['BLAZER_ANDROID_NIGHTLY_KEYSTORE'], $repo))
+    $storePassword = 'BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD'
+    $signerEnvironment[$storePassword] = $settings[$storePassword]
+    Remove-Variable settings
+    $keyAlias = $SigningKeyAlias
+    $signingPasswords = @('--ks-pass', "env:$storePassword", '--key-pass', "env:$storePassword")
+    if (-not $VersionCode) {
+        $sequence = git -C $repo rev-list --first-parent --count HEAD
+        if ($LASTEXITCODE -ne 0 -or $sequence -cnotmatch '^[1-9][0-9]{0,9}$') { throw 'Could not read the local Nightly build sequence.' }
+        $VersionCode = Get-AndroidPackageVersionCode $sequence $true
+    }
+}
 if ($channel) {
-    if ($TaggedVersion) { throw 'Use ReleaseChannel alone to select the version of a public APK.' }
     $changes = git -C $repo status --porcelain --untracked-files=normal
     if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Android release packaging requires a clean checkout.' }
     $commit = git -C $repo rev-parse HEAD
@@ -217,13 +279,15 @@ if ($channel) {
     }
     $sequence = [int]$sequenceText
     if (-not $VersionCode) { throw 'A public APK needs an explicit monotonically increasing VersionCode.' }
-    if (-not $SigningKeyStore -or -not $SigningKeyAlias -or -not $env:BLAZER_ANDROID_STORE_PASSWORD) {
-        throw 'Public APK signing requires SigningKeyStore, SigningKeyAlias and BLAZER_ANDROID_STORE_PASSWORD.'
+    $storePassword = if ($nightly) { 'BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD' }
+        else { 'BLAZER_ANDROID_STABLE_STORE_PASSWORD' }
+    $signerEnvironment[$storePassword] = [Environment]::GetEnvironmentVariable($storePassword)
+    if (-not $SigningKeyStore -or -not $signerEnvironment[$storePassword]) {
+        throw "Public APK signing requires SigningKeyStore and $storePassword."
     }
     $SigningKeyStore = (Resolve-Path -LiteralPath $SigningKeyStore).Path
     $keyAlias = $SigningKeyAlias
-    $keyPassword = if ($env:BLAZER_ANDROID_KEY_PASSWORD) { 'BLAZER_ANDROID_KEY_PASSWORD' } else { 'BLAZER_ANDROID_STORE_PASSWORD' }
-    $signingPasswords = @('--ks-pass', 'env:BLAZER_ANDROID_STORE_PASSWORD', '--key-pass', "env:$keyPassword")
+    $signingPasswords = @('--ks-pass', "env:$storePassword", '--key-pass', "env:$storePassword")
     $stem = if ($nightly) { "Blazer-nightly-$($commit.Substring(0, 12))-$sequence-android" }
         else { "Blazer-$releaseVersion-android" }
     $releaseApkName = "$stem.apk"
@@ -234,39 +298,21 @@ if ($channel) {
 }
 $package = Join-Path $repo 'src/platform/android/packaging'
 $absOutput = [IO.Path]::GetFullPath($OutputPath, $repo)
+if ([IO.Path]::GetExtension($absOutput) -ine '.apk') { throw 'Android output must be an .apk file.' }
 $work = Join-Path $repo 'target/android'
 $outputDirectory = Split-Path -Parent $absOutput
-$targets = @{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
+$targets = @{
+    'x86_64' = 'x86_64-linux-android'
+    'arm64-v8a' = 'aarch64-linux-android'
+    'armeabi-v7a' = 'armv7-linux-androideabi'
+}
+$nativeTargets = @($Abi | ForEach-Object { $targets[$_] })
+$nativeEnvironment = Get-AndroidNativeEnvironment $nativeTargets $ndk
 $manifest = Join-Path $package 'AndroidManifest.xml'
-$keystore = if ($channel) { $SigningKeyStore } else { Join-Path $work 'local-debug.keystore' }
-if ($absOutput -eq $keystore) { throw 'The APK output cannot replace the debug keystore.' }
-$blazeCoreHashes = $null
-if ($BlazeCoreLibraries) {
-    $BlazeCoreLibraries = (Resolve-Path -LiteralPath $BlazeCoreLibraries).Path
-    $provenance = Get-Content -Raw -LiteralPath (Join-Path $BlazeCoreLibraries 'manifest.json') | ConvertFrom-Json -AsHashtable
-    if ($provenance['schema_version'] -ne 1 -or
-        $provenance['revision'] -ne '10512be664e2100bb4a0ad3bb95f6c70a184ee2d' -or
-        $provenance['source_tree'] -ne 'ef9a083e67fe74e044e65735cff471c58e902f4b' -or
-        $provenance['version'] -ne '0.3.7' -or $provenance['capabilities_bits'] -ne 1) {
-        throw 'The Android BlazeCore bundle does not target the approved source tree, version and selector contract.'
-    }
-    $approvedHashes = @{
-        'x86_64' = '064DA9243AD53DEB60C1AC464EDF2724118EA6AF5E957E6CBE7B9611E85E170A'
-        'arm64-v8a' = '03470F1976B1286ECF7DFC4FB33BBF24272B29052965D8DEA5282FFFEE443298'
-    }
-    $blazeCoreHashes = @{}
-    foreach ($platform in $Abi) {
-        $artifact = @($provenance['artifacts'] | Where-Object { $_['abi'] -eq $platform })
-        if (-not $approvedHashes[$platform] -or $artifact.Count -ne 1 -or
-            $artifact[0]['target'] -ne $targets[$platform] -or
-            $artifact[0]['file'] -ne "$platform/libblazecore.so" -or
-            $artifact[0]['source_revision'] -ne $provenance['revision'] -or
-            $artifact[0]['jni_version'] -ne $provenance['version'] -or
-            $artifact[0]['sha256'].ToUpperInvariant() -ne $approvedHashes[$platform]) {
-            throw "The Android BlazeCore artifact for $platform does not match its approved pin."
-        }
-        $blazeCoreHashes[$platform] = $approvedHashes[$platform]
-    }
+$keystore = if ($development) { Join-Path $work 'local-debug.keystore' } else { $SigningKeyStore }
+if ($absOutput -eq $keystore) { throw 'The APK output cannot replace the signing keystore.' }
+$blazeCoreOutput = if (-not $development -or $Acceptance -or $WithBlazeCore) {
+    Build-AndroidBlazeCore $repo $work $nativeTargets $nativeEnvironment
 }
 
 $stage = $null
@@ -300,11 +346,15 @@ try {
         $manifest = Join-Path $stage 'AndroidManifest.xml'
         $acceptanceManifest.Save($manifest)
     }
-    if ($channel) {
+    if (-not $development) {
         $releaseManifest = Join-Path $stage 'AndroidManifest.xml'
-        Write-ReleaseManifest $manifest $releaseManifest
+        Write-BuildManifest $manifest $releaseManifest
         $manifest = $releaseManifest
         $linkVariant = @()
+        if ($nightly) {
+            $linkVariant = @('--rename-manifest-package', 'com.kobaproduction.blazer.nightly',
+                '--custom-package', 'com.kobaproduction.blazer')
+        }
     }
     $classes = Join-Path $stage 'classes'
     $generatedSources = Join-Path $stage 'generated'
@@ -314,32 +364,21 @@ try {
     $aligned = Join-Path $stage 'aligned.apk'
 
     $apkEntries = @('classes.dex')
-    foreach ($platform in $Abi | Select-Object -Unique) {
+    foreach ($platform in $Abi) {
         $target = $targets[$platform]
-        $envTarget = $target.Replace('-', '_')
-        $upperTarget = $envTarget.ToUpperInvariant()
-        Set-Item -Path "Env:CARGO_TARGET_${upperTarget}_LINKER" -Value $clang
-        Set-Item -Path "Env:CARGO_TARGET_${upperTarget}_RUSTFLAGS" -Value "-C link-arg=--target=${target}26 -C link-arg=-Wl,-z,max-page-size=16384"
-        Set-Item -Path "Env:CC_$envTarget" -Value $clang
-        Set-Item -Path "Env:AR_$envTarget" -Value $archiver
-        Set-Item -Path "Env:CFLAGS_$envTarget" -Value "--target=${target}26"
-
         $cargoBuild = @('build', '--locked', '-p', 'vpn-android', '--target', $target)
         $rustProfile = if ($Acceptance) { 'debug' } else { 'release' }
         if ($Acceptance) { $cargoBuild += @('--features', 'acceptance') } else { $cargoBuild += '--release' }
-        Invoke-Step cargo $cargoBuild
+        Invoke-Step cargo $cargoBuild $nativeEnvironment
         $entry = "lib/$platform/libblazer_android.so"
         $destination = Join-Path $stage $entry
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repo "target/$target/$rustProfile/libblazer_android.so") -Destination $destination
         Invoke-Step $strip @('--strip-debug', $destination)
         $apkEntries += $entry
-        if ($blazeCoreHashes) {
+        if ($blazeCoreOutput) {
             $engineEntry = "lib/$platform/libblazecore.so"
-            $engine = Resolve-Tool (Join-Path $BlazeCoreLibraries "$platform/libblazecore.so")
-            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $engine).Hash -ne $blazeCoreHashes[$platform]) {
-                throw "Android BlazeCore digest mismatch for $platform."
-            }
+            $engine = Resolve-Tool (Join-Path $blazeCoreOutput "$target/release/libblazecore.so")
             Copy-Item -LiteralPath $engine -Destination (Join-Path $stage $engineEntry)
             $apkEntries += $engineEntry
         }
@@ -364,7 +403,7 @@ try {
         Pop-Location
     }
     Invoke-Step $zipalign @('-P', '16', '-f', '4', $unsigned, $aligned)
-    if (-not $channel -and -not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
+    if ($development -and -not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
         $newKeystore = Join-Path $stage 'local-debug.keystore'
         Invoke-Step $keytool @('-genkeypair', '-keystore', $newKeystore, '-storepass', 'android',
             '-keypass', 'android', '-alias', 'androiddebugkey', '-keyalg', 'RSA', '-keysize', '2048',
@@ -381,7 +420,7 @@ try {
     $signingStage = New-BuildStage $outputDirectory '.blazer-sign-'
     $signed = Join-Path $signingStage 'signed.apk'
     Invoke-Step $java (@('-jar', $signer, 'sign', '--ks', $keystore, '--ks-key-alias', $keyAlias) +
-        $signingPasswords + @('--out', $signed, $aligned))
+        $signingPasswords + @('--out', $signed, $aligned)) $signerEnvironment
     $verify = @('-jar', $signer, 'verify', '--verbose')
     if (Test-Path -LiteralPath "$signed.idsig" -PathType Leaf) {
         $verify += @('--v4-signature-file', "$signed.idsig")

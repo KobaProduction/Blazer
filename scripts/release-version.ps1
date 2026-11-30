@@ -24,3 +24,13 @@ function Get-WorkspaceAppVersion {
         Pop-Location
     }
 }
+
+function Get-AndroidPackageVersionCode {
+    param([long]$Sequence, [bool]$Nightly)
+
+    $base = if ($env:BLAZER_ANDROID_VERSION_CODE_BASE) { $env:BLAZER_ANDROID_VERSION_CODE_BASE } else { '1000' }
+    if ($base -cnotmatch '^[0-9]{1,10}$') { throw 'BLAZER_ANDROID_VERSION_CODE_BASE must be a nonnegative integer.' }
+    $code = [long]$base + 2 * $Sequence + [int](-not $Nightly)
+    if ($code -lt 1 -or $code -gt 2100000000) { throw 'Android versionCode exceeds the supported bound.' }
+    [int]$code
+}

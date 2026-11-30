@@ -72,6 +72,12 @@ function Set-MockBuild {
     $archiveFile = Join-Path $localOutput $archive
     [IO.File]::WriteAllText($archiveFile, "archive-$Commit")
     if ($Published) { Add-MockAsset $archive ([IO.File]::ReadAllBytes($archiveFile)) | Out-Null }
+    if ($nightly) {
+        $core = "$prefix-linux-x86_64-blazecore.tar.gz"
+        $coreFile = Join-Path $localOutput $core
+        [IO.File]::WriteAllText($coreFile, "linux-core-$Commit")
+        if ($Published) { Add-MockAsset $core ([IO.File]::ReadAllBytes($coreFile)) | Out-Null }
+    }
     "$prefix-windows-x86_64"
 }
 
@@ -126,7 +132,8 @@ function gh {
             Assert-True ($fixture.events.Contains("get $($asset.name)")) 'Committed an unverified manifest.'
             $prefix = $name -creplace '-(windows-x86_64|linux-x86_64|android)-update\.json$', ''
             foreach ($suffix in '-windows-x86_64-setup.exe', '-windows-x86_64.zip', '-linux-x86_64.bin', '-android.apk',
-                '-windows-x86_64-update.json.pending', '-linux-x86_64-update.json.pending', '-android-update.json.pending') {
+                '-linux-x86_64-blazecore.tar.gz', '-windows-x86_64-update.json.pending',
+                '-linux-x86_64-update.json.pending', '-android-update.json.pending') {
                 Assert-True ($fixture.events.Contains("get $prefix$suffix")) "Committed before public GET of $suffix."
             }
             if ($fixture.failRename -ceq $name) { throw 'Simulated interrupted manifest rename.' }
@@ -371,7 +378,7 @@ try {
     [IO.File]::WriteAllText($androidManifest, $valid)
     & $publishScript -Stage Publish
     Assert-True ($fixture.releases[1].prerelease -and $fixture.tagHead -ceq ('f' * 40)) 'Initial rolling Nightly was not initialized.'
-    Assert-True (@($fixture.assets.Values | Where-Object { $fixture.owners[$_.id] -eq 1 }).Count -eq 7) 'Initial Nightly did not contain all three targets.'
+    Assert-True (@($fixture.assets.Values | Where-Object { $fixture.owners[$_.id] -eq 1 }).Count -eq 8) 'Initial Nightly did not contain all three targets and both core assets.'
     Write-Host 'Release fixture passed.'
 } finally {
     foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $oldEnvironment[$name], 'Process') }

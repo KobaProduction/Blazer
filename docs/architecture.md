@@ -567,9 +567,10 @@ Identity-bearing Setup требует чистого checkout. Stable собир
 на теге, а обычный `-Installer` собирает Nightly. `-DevelopmentInstaller` создаёт отдельный
 неустанавливаемый compile-check executable из текущих исходников; он не публикуется
 и не представляет dirty-байты как immutable release.
-Android берёт `versionName` из тега для прямого выпуска или debug APK с
-`-TaggedVersion`. Значение `versionCode` по умолчанию равно
-`1 + X × 1 000 000 + Y × 1 000` при `X ≤ 2099` и `Y ≤ 999`.
+Android берёт `versionName` из workspace для Nightly и из тега для `-Stable`
+или `-TaggedVersion`. Локальный Nightly использует `base + 2 × sequence`,
+как и публикуемый Nightly. Для отладочного APK значение `versionCode`
+по умолчанию равно `1 + X × 1 000 000 + Y × 1 000` при `X ≤ 2099` и `Y ≤ 999`.
 Параметр `-VersionCode` назначает отдельный номер сборки. Для одного Android
 application ID этот номер должен расти при каждой публикации, включая повторную
 сборку того же `versionName`. iOS записывает `X.Y.0` в `CFBundleShortVersionString`

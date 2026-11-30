@@ -15,17 +15,17 @@ record UpdateChannel(String name, String delivery, int sequence, String commit,
     private static final String PREFIX = "com.kobaproduction.blazer.";
     private static final String PLAY_PACKAGE = "com.android.vending";
 
-    static final String APP_ID = "com.kobaproduction.blazer";
     static final int MAX_VERSION_CODE = 2_100_000_000;
 
     static UpdateChannel installed(Context context) throws PackageManager.NameNotFoundException {
         PackageManager packages = context.getPackageManager();
-        PackageInfo info = packages.getPackageInfo(context.getPackageName(), PackageManager.GET_META_DATA);
+        String packageName = context.getPackageName();
+        PackageInfo info = packages.getPackageInfo(packageName, PackageManager.GET_META_DATA);
         UpdateChannel build = read(info);
         if (build == null) return null;
         String installer = Build.VERSION.SDK_INT >= 30
-            ? packages.getInstallSourceInfo(info.packageName).getInstallingPackageName()
-            : packages.getInstallerPackageName(info.packageName);
+            ? packages.getInstallSourceInfo(packageName).getInstallingPackageName()
+            : packages.getInstallerPackageName(packageName);
         if (!PLAY_PACKAGE.equals(installer)) return build;
         return new UpdateChannel(build.name, "google-play", build.sequence,
             build.commit, build.version, build.versionCode);
@@ -33,21 +33,29 @@ record UpdateChannel(String name, String delivery, int sequence, String commit,
 
     static UpdateChannel read(PackageInfo info) {
         Bundle metadata = info.applicationInfo == null ? null : info.applicationInfo.metaData;
-        if (!APP_ID.equals(info.packageName) || metadata == null) return null;
+        if (metadata == null) return null;
         String channel = metadata.getString(PREFIX + "release_channel", "");
+        if (!matchesPackage(channel, info.packageName)) return null;
         String delivery = metadata.getString(PREFIX + "update_delivery", "");
         String source = metadata.getString(PREFIX + "release_commit", "");
         String commit = source.startsWith("git:") ? source.substring(4) : "";
         int sequence = metadata.getInt(PREFIX + "release_sequence");
         long versionCode = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
-        if (!validIdentity(channel, delivery, sequence, commit)) return null;
+        if (!validIdentity(delivery, sequence, commit)) return null;
         if (!validVersion(info.versionName) || versionCode <= 0 || versionCode > MAX_VERSION_CODE) return null;
         return new UpdateChannel(channel, delivery, sequence, commit, info.versionName, versionCode);
     }
 
-    private static boolean validIdentity(String channel, String delivery, int sequence, String commit) {
-        return ("stable".equals(channel) || "nightly".equals(channel))
-            && ("github".equals(delivery) || "google-play".equals(delivery))
+    private static boolean matchesPackage(String channel, String packageName) {
+        return switch (channel) {
+            case "stable" -> "com.kobaproduction.blazer".equals(packageName);
+            case "nightly" -> "com.kobaproduction.blazer.nightly".equals(packageName);
+            default -> false;
+        };
+    }
+
+    private static boolean validIdentity(String delivery, int sequence, String commit) {
+        return ("github".equals(delivery) || "google-play".equals(delivery))
             && sequence > 0 && commit.matches("[a-f0-9]{40}");
     }
 

@@ -26,9 +26,9 @@
 
 Android использует тот же Rust-наблюдатель через JNI selector API одной сессии
 BlazeCore TUN. На Android 15 x86_64 проверены переключение leastPing при отказе,
-резервный выход, восстановление и сохранение открытого потока. В доверенном
-наборе закреплены библиотеки `x86_64` и `arm64-v8a`; сетевой прогон физического
-ARM64-устройства и Apple Packet Tunnel остаётся отдельной приёмкой.
+резервный выход, восстановление и сохранение открытого потока. Nightly собирает
+ядро для `x86_64`, `arm64-v8a` и `armeabi-v7a` из одного коммита BlazeCore.
+Для ARM-устройств и Apple Packet Tunnel требуется отдельная сетевая приёмка.
 
 ## Установка и запуск
 
@@ -139,28 +139,31 @@ cargo run --locked -p blazer -- --cli routing assign global $profileUuid enabled
 [Переменные среды Android SDK](https://developer.android.com/tools/variables) ·
 [Пакеты SDK и sdkmanager](https://developer.android.com/tools/sdkmanager)
 
-Установите Android targets для закреплённого Rust toolchain и соберите APK.
+Заполните `.env` по образцу `.env.example`. Нужны ключ Nightly в формате
+PKCS#12 и его пароль. Установите Android targets для клиента и соберите APK.
+Скрипт сам подготавливает Rust для BlazeCore и компилирует ядро из исходников.
 
 ```powershell
 cd C:\Users\Koba\VPN\Blazer
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 pwsh -NoProfile -File scripts/build-android.ps1
 ```
 
-Результат находится в `target/android/blazer-debug.apk`.
-Идентификатор приложения — `com.kobaproduction.blazer`. По умолчанию в APK
-входят `arm64-v8a` и `x86_64`. Можно выбрать один ABI через `-Abi`.
-Скрипт использует локальную debug-подпись. Для установки на тестовый
-эмулятор или подключённое устройство используйте `adb install -r`.
-Обычный запуск Blazer открывает общий адаптивный интерфейс.
+Скрипт без параметров собирает `target/android/Blazer-nightly-local.apk`
+с идентификатором `com.kobaproduction.blazer.nightly`. Можно собирать из рабочего
+дерева с незакоммиченными правками. Устанавливайте и обновляйте этот APK на
+тестовом эмуляторе или устройстве через `adb install -r`. В APK входят
+`x86_64`, `arm64-v8a` и `armeabi-v7a`. Параметр `-Abi` позволяет выбрать одну архитектуру.
 
-Для сборки с системным VPN передайте `-BlazeCoreLibraries <папка>`. Папка содержит
-`<ABI>/libblazecore.so` из доверенной локальной сборки форка и `manifest.json`
-с полями `revision`, `source_tree`, `version`, `capabilities_bits` и `artifacts`.
-Каждый элемент `artifacts` указывает ABI, target, файл и SHA-256. Скрипт сверяет
-исходный tree, версию, selector-контракт и закреплённый дайджест каждого ABI перед упаковкой. При запуске
-Android дополнительно проверяет версию загруженной библиотеки.
+Для сборки ядра скрипт берёт закреплённый Git-коммит из соседнего репозитория
+BlazeCore либо из GitHub. Исходники и кеш компиляции хранятся в `target/android`.
+Для проверки системного VPN в отладочном APK передайте `-DebugBuild -WithBlazeCore`.
+Режим `-Acceptance` включает ядро автоматически.
 Текущий статус функций описан в [платформенном контракте](docs/platforms.md).
+
+`-DebugBuild` создаёт `target/android/blazer-debug.apk` с локальной debug-подписью.
+GitHub Actions выбирает `-Release` для публикуемого Nightly и `-Stable`
+для выпуска по тегу `vX.Y`.
 
 ## Пакеты Windows
 
@@ -256,6 +259,6 @@ Android-библиотека собирается из `src/platform/android/and
 
 OTel wiring включена, network export выключен и не настраивается через
 OTEL env. Локальный ring ограничен 128 enum events без подписок/URL/IP/секретов.
-`.env` не загружается; DEV/TEST/production пока не имеют внешнего backend.
+Локальный `.env` читает упаковщик Android Nightly.
 Проверки Android не заменяют отдельную приёмку Linux, macOS, iOS или OpenWrt.
 Задачи и незавершённая работа ведутся в GitHub Issues, не в Markdown backlog.

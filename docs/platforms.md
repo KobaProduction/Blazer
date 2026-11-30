@@ -5,7 +5,7 @@
 | Windows x64, `x86_64-pc-windows-msvc` | Локальные проверки и сборка native GUI + headless |
 | Linux x64 | Общий egui/Glow, Secret Service, локальный прокси и управляемый TUN BlazeCore. Системный TUN требует отдельной сетевой приёмки |
 | macOS | Metal, общий egui, Keychain и Packet Tunnel для сборки `macos-tunnel`. Сборка, активация и сетевой прогон требуют Mac с Xcode |
-| Android 8.0 и новее (API 26), `arm64-v8a` и `x86_64` | APK и нативный интерфейс поверх общего клиентского контроллера. Сетевой runtime принимает отдельный платформенный тест |
+| Android 8.0 и новее (API 26), Nightly для `x86_64`, `arm64-v8a` и `armeabi-v7a` | APK и нативный интерфейс поверх общего клиентского контроллера. Сетевой runtime принимает отдельный платформенный тест |
 | iOS | Metal, общий egui и Keychain. Сборка для устройства включает Packet Tunnel Provider. Подпись и сетевой прогон выполняются на Apple |
 | OpenWrt / роутеры | Будущий демон на `client-core` с веб-интерфейсом управления; отдельно target/ABI/libc и ресурсный профиль |
 | Другие устройства | Поддержка определяется отдельным целевым контрактом |
@@ -14,22 +14,29 @@
 
 | Доставка | Версия и установка |
 | --- | --- |
-| Android, APK с GitHub | `-ReleaseChannel Nightly` собирает APK из текущего коммита, `-ReleaseChannel Stable` из тега `vX.Y`. При `-UpdateDelivery github` клиент проверяет и скачивает APK своего канала, сверяет подпись и передаёт установку Android для подтверждения. |
+| Android, APK с GitHub | Nightly собирается из текущего коммита, Stable — из тега `vX.Y` в GitHub Actions. Клиент скачивает APK своего канала, сверяет идентификатор приложения и подпись, затем передаёт установку Android для подтверждения. |
 | Android, Google Play | Установки с `com.android.vending` и сборки с метаданными `google-play` открывают карточку приложения в Google Play. Скачивание и установка идут через Play. Для выпуска через магазин требуются AAB, Play App Signing и настройка треков. |
 | iOS, App Store / TestFlight | App Store Connect получает `CFBundleShortVersionString` в формате `X.Y.0` и отдельный `CFBundleVersion`. Обновление выполняет App Store или TestFlight. |
 
-Android использует одно application ID `com.kobaproduction.blazer`. Для перехода
-между каналами с сохранением данных нужны совместимая подпись и возрастающий
-`versionCode`. Upload key Google Play и app signing key выполняют разные роли.
-Решение о совместимой подписи принимается до первой публикации. Установки
-из Google Play используют обновление магазина. [Как Android обновляет приложения](https://developer.android.com/google/play/app-updates) · [Play App Signing](https://developer.android.com/studio/publish/app-signing) · [Правила обновлений Google Play](https://support.google.com/googleplay/android-developer/answer/16559646)
+В списке приложений Stable отображается как Blazer (`com.kobaproduction.blazer`),
+а Nightly — как Blazer Nightly (`com.kobaproduction.blazer.nightly`). У каждого
+приложения свой ключ подписи и каталог данных. При обновлении Android проверяет
+сертификат подписи, а Blazer требует возрастающий `versionCode`. Установки из Google Play
+обновляет магазин. Upload key и app signing key Google Play выполняют разные
+роли. [Как Android обновляет приложения](https://developer.android.com/google/play/app-updates) · [Play App Signing](https://developer.android.com/studio/publish/app-signing) · [Правила обновлений Google Play](https://support.google.com/googleplay/android-developer/answer/16559646)
 
-Для прямого APK укажите `-SigningKeyStore`, `-SigningKeyAlias` и передайте
-пароль через `BLAZER_ANDROID_STORE_PASSWORD`. Если пароль ключа отличается,
-передайте его через `BLAZER_ANDROID_KEY_PASSWORD`. Отладочный APK использует
-локальный debug-ключ. Релиз требует явного `-VersionCode`. Workflow назначает
-`base + 2 × sequence` для Nightly и добавляет 1 для Stable из того же коммита.
-После начала публикаций база должна сохранять порядок кодов уже выпущенных APK.
+По умолчанию сборщик создаёт локальный Nightly. Он читает путь к ключу PKCS#12
+и пароль `BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD` из `.env`, а BlazeCore
+компилирует из закреплённого Git-коммита.
+Имя приложения, идентификатор и ключ совпадают с Nightly из GitHub. Локальный
+APK обновляется вручную. Для выпуска с флагом `-Stable` GitHub Actions передаёт
+отдельный production PKCS#12 и пароль через `BLAZER_ANDROID_STABLE_STORE_PASSWORD`.
+Сборщик по умолчанию выбирает ключ `blazer` и использует один пароль для ключа
+и хранилища. При локальной сборке имя ключа можно задать через `-SigningKeyAlias`.
+Отладочный `-DebugBuild` использует локальный debug-ключ. Релиз требует явного
+`-VersionCode`. Workflow назначает `base + 2 × sequence` для Nightly и добавляет 1
+для Stable из того же коммита. После начала публикаций база должна сохранять
+порядок кодов уже выпущенных APK.
 [apksigner](https://developer.android.com/tools/apksigner) · [Версионирование Android](https://developer.android.com/studio/publish/versioning)
 
 `build-apple.sh ios-simulator --tagged-version` и
@@ -84,7 +91,8 @@ rustup run 1.95.0 cargo build --locked --target x86_64-unknown-linux-gnu -p blaz
 Исполняемый файл находится в `target/x86_64-unknown-linux-gnu/debug`.
 Встроенная установка доступна из пользовательского каталога
 `$HOME/.local/lib/blazer/<nightly|stable>/blazer-linux`. Каталог и исполняемый
-файл принадлежат пользователю и имеют права `0700`. Клиент проверяет пакет
+файл принадлежат пользователю и имеют права `0700`. В Nightly соответствующий
+`blazecore` с лицензиями доступен в `*-linux-x86_64-blazecore.tar.gz`. Клиент проверяет пакет
 `linux-x86_64` своего канала, скачивает бинарник, проверяет размер и SHA-256
 и заменяет файл при перезапуске. Соседний `blazecore` и каталог профилей
 сохраняются. При смене закреплённого ядра понадобится соответствующий
@@ -273,8 +281,9 @@ Android TUN. Стенд получил VLESS-заголовок в `Sec-WebSocke
 с ядром из исходного commit `10512be`: A → B → fallback C → A, сохранение
 открытого потока, остановка и отклонение устаревшего handle после перезапуска.
 Клиент использует общий Rust-наблюдатель, а не отдельную Android-политику.
-Доверенный набор содержит закреплённые `x86_64` и `arm64-v8a` библиотеки JNI 0.3.7;
-ARM64 проверен сборкой и ELF/экспортами, не сетевым запуском на устройстве.
+Nightly включает библиотеки JNI 0.3.7 для `x86_64`, `arm64-v8a` и `armeabi-v7a`,
+собранные из одного коммита. Для обеих архитектур ARM проверены сборка и ELF-экспорты.
+Сетевой запуск на ARM-устройстве относится к отдельной приёмке.
 Прежние Android-запреты расширенного XHTTP и Native-профилей удалены: применяется
 общий строгий валидатор, а leastPing дополнительно требует selector capability.
 Тесты подтверждают сохранение XHTTP metadata/packet wire и Native VLESS/WireGuard

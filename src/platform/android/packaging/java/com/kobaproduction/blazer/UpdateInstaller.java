@@ -20,9 +20,13 @@ final class UpdateInstaller {
         PackageManager manager = context.getPackageManager();
         int flags = PackageManager.GET_META_DATA | PackageManager.GET_SIGNATURES;
         if (Build.VERSION.SDK_INT >= 28) flags |= PackageManager.GET_SIGNING_CERTIFICATES;
-        PackageInfo current = manager.getPackageInfo(context.getPackageName(), flags);
+        String packageName = context.getPackageName();
+        PackageInfo current = manager.getPackageInfo(packageName, flags);
         PackageInfo archive = manager.getPackageArchiveInfo(file.getAbsolutePath(), flags);
         if (archive == null) throw new IOException("UpdateApk: invalid package archive");
+        if (!packageName.equals(archive.packageName)) {
+            throw new IOException("UpdateApk: package differs from installed Blazer");
+        }
         UpdateChannel installed = UpdateChannel.installed(context);
         UpdateChannel candidate = UpdateChannel.read(archive);
         if (installed == null || !installed.github() || !release.newerThan(installed)
@@ -56,7 +60,7 @@ final class UpdateInstaller {
         validate(context, apk, release);
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         var params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-        params.setAppPackageName(UpdateChannel.APP_ID);
+        params.setAppPackageName(context.getPackageName());
         params.setSize(release.apk().size());
         if (Build.VERSION.SDK_INT >= 31) {
             params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);

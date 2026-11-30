@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
+. (Join-Path $PSScriptRoot 'blazecore-source.ps1')
 
 function Invoke-Gh {
     param([string[]]$Arguments)
@@ -222,7 +223,8 @@ function Get-NightlyBuilds {
         Sort-Object -Unique
     foreach ($prefix in $prefixes) {
         $identity = [regex]::Match($prefix, $nightlyIdentityPattern)
-        $complete = $true
+        $coreName = "$prefix-linux-x86_64-blazecore.tar.gz"
+        $complete = $byName.ContainsKey($coreName) -and $byName[$coreName].state -ceq 'uploaded' -and $byName[$coreName].size -gt 0
         $publicationTime = [datetimeoffset]::MinValue
         foreach ($target in $targets.Keys) {
             $manifestName = "$(Get-PlatformStem $target $prefix)-update.json"
@@ -251,11 +253,7 @@ function Get-NightlySeed {
 }
 
 function Get-AndroidVersionCode {
-    $base = if ($env:BLAZER_ANDROID_VERSION_CODE_BASE) { $env:BLAZER_ANDROID_VERSION_CODE_BASE } else { '1000' }
-    if ($base -cnotmatch '^[0-9]{1,10}$') { throw 'BLAZER_ANDROID_VERSION_CODE_BASE must be a nonnegative integer.' }
-    $code = [long]$base + 2 * [long]$sequence + [int](-not $nightly)
-    if ($code -lt 1 -or $code -gt 2100000000) { throw 'Android versionCode exceeds the supported bound.' }
-    [int]$code
+    Get-AndroidPackageVersionCode $sequence $nightly
 }
 
 function Assert-ManifestPackage {
@@ -326,7 +324,12 @@ function Read-NightlyBuild {
     }
     $seed = Get-NightlySeed $Assets $Build.prefix
     if (-not $seed) { throw "Missing Windows core seed for $($Build.prefix)." }
-    if ($VerifyPayload) { Read-PublicAsset $seed 'nightly' }
+    $linuxCore = Get-AssetFromList $Assets "$($Build.prefix)-linux-x86_64-blazecore.tar.gz"
+    if (-not $linuxCore) { throw "Missing Linux BlazeCore for $($Build.prefix)." }
+    if ($VerifyPayload) {
+        Read-PublicAsset $seed 'nightly'
+        Read-PublicAsset $linuxCore 'nightly'
+    }
     [pscustomobject]@{ commit = $commit; version = $buildVersion; version_code = $versionCode }
 }
 
@@ -454,12 +457,13 @@ function Publish-Nightly {
     if (-not (Test-MainHead)) { return }
     $packages = @(Get-CandidatePackages)
     $seedFile = Get-LocalAsset $archivePath
+    $linuxCore = Get-LocalAsset $linuxCoreArchivePath
     $previous = $builds | Where-Object complete | Select-Object -First 1
     if ($previous -and (Read-NightlyBuild $assets $previous).version_code -ge (Get-AndroidVersionCode)) {
         throw 'Nightly Android versionCode must increase.'
     }
     if (-not $release) { $release = Open-NightlyRelease }
-    foreach ($file in (@($packages.package) + $seedFile)) {
+    foreach ($file in (@($packages.package) + $seedFile + $linuxCore)) {
         $uploaded = Send-ReleaseAsset $release $file
         Read-PublicAsset $uploaded 'nightly'
     }
@@ -603,8 +607,7 @@ function Build-WindowsRelease {
     Write-PackageMetadata 'windows-x86_64'
 }
 
-function Build-LinuxRelease {
-    if (-not $IsLinux) { throw 'The Linux release must build on a Linux runner.' }
+function Set-StableLinuxCoreIdentity {
     if ($env:BLAZER_LINUX_CORE_SHA256 -cnotmatch '^[a-f0-9]{64}$' -or
         $env:BLAZER_LINUX_CORE_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
         throw 'Set the pinned Linux BlazeCore SHA-256 and exact version before building a release.'
@@ -614,13 +617,43 @@ function Build-LinuxRelease {
     if ((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:BLAZER_LINUX_CORE_SHA256) {
         throw 'The Linux BlazeCore binary does not match its approved SHA-256.'
     }
+}
+
+function Build-NightlyLinuxCore {
+    param([string]$Target)
+
+    $work = Join-Path $env:RUNNER_TEMP 'blazer-linux-core'
+    $source = Get-BlazeCoreSource $repo $work
+    $outputDirectory = Join-Path $work 'build'
+    rustup toolchain install 1.99.1 --profile minimal
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install the Linux BlazeCore toolchain.' }
+    Push-Location -LiteralPath $source
+    try {
+        cargo +1.99.1 build --locked --release --target $Target --target-dir $outputDirectory --bin blazecore
+        if ($LASTEXITCODE -ne 0) { throw 'The Linux BlazeCore build failed.' }
+    } finally { Pop-Location }
+
+    $core = Join-Path $outputDirectory "$Target/release/blazecore"
+    $identity = & $core -V
+    if ($LASTEXITCODE -ne 0 -or $identity -cnotmatch '^BlazeCore (?<version>[0-9]+\.[0-9]+\.[0-9]+)(\+[a-zA-Z0-9.-]+)?$') {
+        throw 'Unexpected Linux BlazeCore version.'
+    }
+    $env:BLAZER_LINUX_CORE_VERSION = $Matches.version
+    $env:BLAZER_LINUX_CORE_SHA256 = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
+    tar -czf $linuxCoreArchivePath -C (Split-Path -Parent $core) blazecore -C $source LICENSE THIRD_PARTY_NOTICES.md licenses
+    if ($LASTEXITCODE -ne 0) { throw 'Could not package the Linux BlazeCore binary and licenses.' }
+}
+
+function Build-LinuxRelease {
+    if (-not $IsLinux) { throw 'The Linux release must build on a Linux runner.' }
+    $rustTarget = 'x86_64-unknown-linux-gnu'
+    if ($nightly) { Build-NightlyLinuxCore $rustTarget } else { Set-StableLinuxCoreIdentity }
 
     $env:BLAZER_RELEASE_VERSION = $version
     $env:BLAZER_RELEASE_USER_AGENT = "Blazer/$version"
     $env:BLAZER_RELEASE_COMMIT = $head
     $env:BLAZER_RELEASE_SEQUENCE = [string]$sequence
     $env:BLAZER_NIGHTLY_BUILD = if ($nightly) { '1' } else { $null }
-    $rustTarget = 'x86_64-unknown-linux-gnu'
     $cargoOutput = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     $targetRoot = [IO.Path]::GetFullPath($cargoOutput, $repo)
     cargo build --locked --release --target $rustTarget --target-dir $targetRoot -p blazer-linux
@@ -630,50 +663,32 @@ function Build-LinuxRelease {
     Write-PackageMetadata 'linux-x86_64'
 }
 
-function Expand-AndroidCore {
-    param([string]$Archive, [string]$Destination)
-    $files = @('manifest.json', 'x86_64/libblazecore.so', 'arm64-v8a/libblazecore.so')
-    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
-    try {
-        foreach ($file in $files) {
-            $entry = $zip.GetEntry($file)
-            if (-not $entry) { throw "The Android BlazeCore archive is missing $file." }
-            $path = Join-Path $Destination $file
-            [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path, $true)
-        }
-    } finally {
-        $zip.Dispose()
-    }
-}
-
 function Build-AndroidRelease {
     if (-not $IsWindows) { throw 'The Android packaging script requires a Windows runner.' }
-    if (-not $env:BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64 -or -not $env:BLAZER_ANDROID_SIGNING_KEY_ALIAS -or
-        -not $env:BLAZER_ANDROID_STORE_PASSWORD) {
-        throw 'Configure the Android release key store, key alias and store password for GitHub distribution.'
+    $signingPrefix = if ($nightly) { 'BLAZER_ANDROID_NIGHTLY' } else { 'BLAZER_ANDROID_STABLE' }
+    $keyVariable = "${signingPrefix}_SIGNING_KEY"
+    $passwordVariable = "${signingPrefix}_STORE_PASSWORD"
+    $signingKey = [Environment]::GetEnvironmentVariable($keyVariable, 'Process')
+    if (-not $signingKey -or -not [Environment]::GetEnvironmentVariable($passwordVariable, 'Process')) {
+        throw "Configure $keyVariable and $passwordVariable for GitHub distribution."
     }
-    $cache = Join-Path $env:RUNNER_TEMP 'blazer-engine-android'
-    [IO.Directory]::CreateDirectory($cache) | Out-Null
-    $engineArchive = Join-Path $cache 'engine.zip'
-    Save-PublicAsset (Get-ConfiguredDownload 'BLAZER_ANDROID_ENGINE_ARCHIVE_URL') $engineArchive
-    $engine = Join-Path $cache 'engine'
-    Expand-AndroidCore $engineArchive $engine
     $keyStore = Join-Path $env:RUNNER_TEMP "blazer-release-$([guid]::NewGuid().ToString('N')).keystore"
     try {
-        [IO.File]::WriteAllBytes($keyStore, [Convert]::FromBase64String($env:BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64))
-        $env:BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64 = $null
+        [IO.File]::WriteAllBytes($keyStore, [Convert]::FromBase64String($signingKey))
+        [Environment]::SetEnvironmentVariable($keyVariable, $null, 'Process')
+        $signingKey = $null
         $options = @{
-            ReleaseChannel = if ($nightly) { 'Nightly' } else { 'Stable' }
+            Release = $nightly
+            Stable = -not $nightly
             UpdateDelivery = 'github'
             VersionCode = Get-AndroidVersionCode
             SigningKeyStore = $keyStore
-            SigningKeyAlias = $env:BLAZER_ANDROID_SIGNING_KEY_ALIAS
-            BlazeCoreLibraries = $engine
             OutputPath = Join-Path $output (Get-PackageName 'android')
         }
         & "$PSScriptRoot/build-android.ps1" @options
     } finally {
+        [Environment]::SetEnvironmentVariable($keyVariable, $null, 'Process')
+        [Environment]::SetEnvironmentVariable($passwordVariable, $null, 'Process')
         [IO.File]::Delete($keyStore)
     }
 }
@@ -703,7 +718,7 @@ $readHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Blazer
 $nightlyIdentity = '(?<prefix>Blazer-nightly-(?<commit>[a-f0-9]{12})-(?<sequence>[1-9][0-9]{0,9}))'
 $nightlyIdentityPattern = "^$nightlyIdentity$"
 $nightlyManifestPattern = "^$nightlyIdentity-(windows-x86_64|linux-x86_64|android)-update\.json$"
-$nightlyManagedPattern = "^$nightlyIdentity-((windows-x86_64|linux-x86_64|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64\.bin|android\.apk)$"
+$nightlyManagedPattern = "^$nightlyIdentity-((windows-x86_64|linux-x86_64|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64(\.bin|-blazecore\.tar\.gz)|android\.apk)$"
 $targets = [ordered]@{
     'windows-x86_64' = '-setup.exe'
     'linux-x86_64' = '.bin'
@@ -712,6 +727,7 @@ $targets = [ordered]@{
 $output = Join-Path $env:RUNNER_TEMP 'blazer-release-output'
 $releasePrefix = if ($nightly) { "Blazer-nightly-$short-$sequence" } else { "Blazer-$version" }
 $archivePath = Join-Path $output "$releasePrefix-windows-x86_64.zip"
+$linuxCoreArchivePath = Join-Path $output "$releasePrefix-linux-x86_64-blazecore.tar.gz"
 
 if ($Stage -eq 'Build') {
     [IO.Directory]::CreateDirectory($output) | Out-Null

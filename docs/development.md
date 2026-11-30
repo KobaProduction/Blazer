@@ -33,16 +33,57 @@ Immutable Setup требует чистого checkout; стабильный в�
 `build-windows.ps1 -Configuration Release -DevelopmentInstaller`: артефакт
 с текущим клиентом блокирует установку до UAC/SCM и не является релизом.
 
-Для первого общего выпуска задайте в GitHub Actions источники закреплённого
-BlazeCore для Windows, Linux и Android. Workflow читает
-`BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`, `BLAZER_LINUX_CORE_URL`,
-`BLAZER_LINUX_CORE_SHA256`, `BLAZER_LINUX_CORE_VERSION` и
-`BLAZER_ANDROID_ENGINE_ARCHIVE_URL`. Android использует alias
-`BLAZER_ANDROID_SIGNING_KEY_ALIAS` и секреты
-`BLAZER_ANDROID_SIGNING_KEYSTORE_BASE64`, `BLAZER_ANDROID_STORE_PASSWORD`
-и при отдельном пароле ключа `BLAZER_ANDROID_KEY_PASSWORD`. Пароль и ключ
-задаются в секретах GitHub Actions. Обычная локальная сборка APK использует
-debug-ключ.
+Для первого Nightly укажите Windows-пакет BlazeCore через
+`BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`. Следующие Nightly могут брать его из предыдущего
+выпуска. Для Android и Linux Nightly сборщик компилирует BlazeCore из коммита,
+указанного в [`scripts/blazecore-source.ps1`](../scripts/blazecore-source.ps1).
+Для Linux Stable предусмотрены `BLAZER_LINUX_CORE_URL`, `BLAZER_LINUX_CORE_SHA256`
+и `BLAZER_LINUX_CORE_VERSION`.
+Отдельные ключи Android Stable и Nightly задаются четырьмя секретами GitHub Actions:
+
+| Секрет | Значение |
+| --- | --- |
+| `BLAZER_ANDROID_STABLE_SIGNING_KEY` | PKCS#12-файл Stable в Base64 |
+| `BLAZER_ANDROID_STABLE_STORE_PASSWORD` | Общий пароль файла и ключа Stable |
+| `BLAZER_ANDROID_NIGHTLY_SIGNING_KEY` | PKCS#12-файл Nightly в Base64 |
+| `BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD` | Общий пароль файла и ключа Nightly |
+
+В обоих файлах alias ключа по умолчанию — `blazer`. Production-подпись Stable
+выполняется только в GitHub Actions на теге `vX.Y`. Сборка из `main` получает
+только секреты Nightly. Скрипт `scripts/build-android.ps1` без параметров собирает
+локальный Nightly из рабочего дерева. Этот режим читает `.env` по образцу
+`.env.example` и передаёт пароль только процессу `apksigner`. Android принимает
+обновление Nightly поверх уже установленного APK с тем же ключом, если код
+версии нового APK не меньше установленного. Локальный Nightly использует формулу
+кода версии APK из GitHub или заданный вручную `-VersionCode`.
+
+При переходе со старых общих имён владелец должен заново добавить сохранённые
+файлы и пароли под указанными именами: GitHub не позволяет прочитать значения
+существующих секретов. Для Stable сохраните действующий production-ключ,
+для Nightly используйте отдельный ключ. Прежние общие имена больше не читаются;
+workflow требует отдельные значения для каждого канала. Ключ Nightly и `.env`
+храните в локальных файлах, исключённых из Git. Для Stable используйте хранилище
+секретов GitHub Actions и защищённую резервную копию.
+
+## CI для ветки `stable`
+
+После включения отдельный workflow будет собирать кандидат Android Stable
+при каждом пуше в ветку `stable`.
+
+```yaml
+on:
+  push:
+    branches: [stable]
+```
+
+Сборка кандидата использует коммит из события push, версию из workspace и
+закреплённый BlazeCore. Пакет без production-подписи сохраняется в артефактах
+GitHub Actions по SHA коммита. Production-подпись и публикация остаются этапами
+выпуска по тегу `vX.Y`, поставленному на выбранный коммит ветки `stable`.
+
+Текущий `-Stable` требует точного тега. При подключении CI нужно добавить путь
+упаковки кандидата из ветки и сохранить проверку тега в выпуске. Триггер выше
+пока документирован и в действующем workflow не включён.
 
 ## Команды и gate
 

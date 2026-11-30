@@ -3,6 +3,8 @@ package com.kobaproduction.blazer;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.os.Bundle;
@@ -43,6 +45,7 @@ final class UpdateAcceptance {
     static void run(Context context) throws Exception {
         checkSelection();
         checkManifest();
+        checkPackageIdentity();
         checkDestinationsAndBytes();
         File source = new File(context.getApplicationInfo().sourceDir);
         UpdateChannel installed = new UpdateChannel("nightly", "github", 10, PREVIOUS_COMMIT, "0.1", 1002);
@@ -292,6 +295,27 @@ final class UpdateAcceptance {
         Signature[] installed = {new Signature(new byte[] {1})};
         require(UpdateInstaller.sameSigners(installed, installed.clone()));
         require(!UpdateInstaller.sameSigners(installed, new Signature[] {new Signature(new byte[] {2})}));
+    }
+
+    private static void checkPackageIdentity() {
+        var info = new PackageInfo();
+        info.applicationInfo = new ApplicationInfo();
+        var metadata = new Bundle();
+        info.applicationInfo.metaData = metadata;
+        metadata.putString("com.kobaproduction.blazer.update_delivery", "github");
+        metadata.putString("com.kobaproduction.blazer.release_commit", "git:" + COMMIT);
+        metadata.putInt("com.kobaproduction.blazer.release_sequence", 11);
+        info.versionName = "0.1";
+        info.versionCode = 1003;
+        info.packageName = "com.kobaproduction.blazer";
+        metadata.putString("com.kobaproduction.blazer.release_channel", "stable");
+        require(UpdateChannel.read(info) != null);
+        metadata.putString("com.kobaproduction.blazer.release_channel", "nightly");
+        require(UpdateChannel.read(info) == null);
+        info.packageName = "com.kobaproduction.blazer.nightly";
+        require(UpdateChannel.read(info) != null);
+        metadata.putString("com.kobaproduction.blazer.release_channel", "stable");
+        require(UpdateChannel.read(info) == null);
     }
 
     private static ByteArrayInputStream input(String text) {
