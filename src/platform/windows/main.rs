@@ -54,12 +54,14 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
 
 #[cfg(windows)]
 fn print_version(title: &str) {
-    use vpn_application::{APP_NIGHTLY, APP_VERSION, updates::nightly_version_label};
+    use vpn_application::{
+        APP_NIGHTLY, APP_VERSION,
+        updates::{compiled_nightly_revision, nightly_version_label},
+    };
 
-    let sequence = option_env!("BLAZER_RELEASE_SEQUENCE").and_then(|value| value.parse().ok());
-    match (APP_NIGHTLY, sequence) {
-        (true, Some(sequence)) => {
-            println!("{title} {}", nightly_version_label(APP_VERSION, sequence))
+    match (APP_NIGHTLY, compiled_nightly_revision()) {
+        (true, Some(revision)) => {
+            println!("{title} {}", nightly_version_label(APP_VERSION, revision))
         }
         _ => println!("{title} {APP_VERSION}"),
     }

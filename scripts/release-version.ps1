@@ -34,3 +34,24 @@ function Get-AndroidPackageVersionCode {
     if ($code -lt 1 -or $code -gt 2100000000) { throw 'Android versionCode exceeds the supported bound.' }
     [int]$code
 }
+
+function Get-NightlyRevision {
+    param([string]$Repository, [string]$Version)
+
+    $pattern = '^version[[:space:]]*=[[:space:]]*"' + [regex]::Escape($Version) + '\.[0-9]+"[[:space:]]*$'
+    $start = git -C $Repository log --first-parent -1 --format=%H --pickaxe-regex "-S$pattern" HEAD -- Cargo.toml
+    if ($LASTEXITCODE -ne 0 -or $start -cnotmatch '^[a-f0-9]{40}$') {
+        throw "Could not locate the first Git commit for Nightly $Version."
+    }
+    $commits = git -C $Repository rev-list --first-parent --count "$start..HEAD"
+    if ($LASTEXITCODE -ne 0 -or $commits -cnotmatch '^(0|[1-9][0-9]{0,9})$' -or [long]$commits -ge [int]::MaxValue) {
+        throw "Could not count Nightly builds for $Version."
+    }
+    [int]$commits + 1
+}
+
+function Get-NightlyPackagePrefix {
+    param([string]$Version, [ValidateRange(1,2147483647)][int]$Revision)
+
+    "Blazer-nightly-$Version.$Revision"
+}

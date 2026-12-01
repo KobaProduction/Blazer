@@ -6,7 +6,7 @@ import java.lang.ref.WeakReference;
 final class EguiNative {
     private static volatile WeakReference<EguiSurface> surface = new WeakReference<>(null);
 
-    static native long create(int updateSequence, boolean githubUpdates);
+    static native long create(int updateRevision, boolean githubUpdates);
     static native void destroy(long handle);
     static native void surfaceReset(long handle);
     static native byte[] render(long handle, int width, int height, float density, long nowNanos);

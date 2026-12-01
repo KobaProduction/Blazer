@@ -160,12 +160,14 @@ function Build-Package {
     $previousNightly = $env:BLAZER_NIGHTLY_BUILD
     $previousCommit = $env:BLAZER_RELEASE_COMMIT
     $previousSequence = $env:BLAZER_RELEASE_SEQUENCE
+    $previousRevision = $env:BLAZER_NIGHTLY_REVISION
     try {
         $env:BLAZER_RELEASE_VERSION = $releaseVersion
         $env:BLAZER_RELEASE_USER_AGENT = if ($releaseVersion) { "Blazer/$releaseVersion" } else { $null }
         $env:BLAZER_NIGHTLY_BUILD = if ($buildInstaller -and $installerChannel -eq 'nightly') { '1' } else { $null }
         $env:BLAZER_RELEASE_COMMIT = $releaseCommit
         $env:BLAZER_RELEASE_SEQUENCE = if ($releaseSequence) { $releaseSequence.ToString([Globalization.CultureInfo]::InvariantCulture) } else { $null }
+        $env:BLAZER_NIGHTLY_REVISION = if ($releaseRevision) { [string]$releaseRevision } else { $null }
         & cargo build --locked --target $target --target-dir $targetDirectory -p blazer --bin blazer @profileArguments
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed for Blazer (exit $LASTEXITCODE)." }
     } finally {
@@ -174,6 +176,7 @@ function Build-Package {
         $env:BLAZER_NIGHTLY_BUILD = $previousNightly
         $env:BLAZER_RELEASE_COMMIT = $previousCommit
         $env:BLAZER_RELEASE_SEQUENCE = $previousSequence
+        $env:BLAZER_NIGHTLY_REVISION = $previousRevision
     }
 
     $directory = Join-Path $output 'client'
@@ -215,6 +218,7 @@ function Build-Package {
             Commit = $releaseCommit; Sequence = $releaseSequence; Files = $files
         }
         if ($NsisCompiler) { $installerOptions.NsisCompiler = $NsisCompiler }
+        if ($releaseRevision) { $installerOptions.Revision = $releaseRevision }
         if ($DevelopmentInstaller) { $installerOptions.Development = $true }
         & (Join-Path $PSScriptRoot 'installer/build-setup.ps1') @installerOptions
     }
@@ -260,6 +264,7 @@ $releaseVersion = if ($StableInstaller) { Get-ReleaseVersion $repo }
 $identity = if ($buildInstaller) { Get-PackageBuildIdentity } else { $null }
 $releaseCommit = if ($identity) { $identity.Commit } else { $null }
 $releaseSequence = if ($identity) { $identity.Sequence } else { $null }
+$releaseRevision = if ($Installer) { Get-NightlyRevision $repo $releaseVersion }
 $target = 'x86_64-pc-windows-msvc'
 $targetDirectory = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $repo) }
     else { Join-Path $repo 'target' }

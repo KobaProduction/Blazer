@@ -2,7 +2,7 @@ use client_ui::{AppBuildChannel, UpdateRelease};
 pub(super) use vpn_infrastructure::app_updates::{CheckResult, ReleaseAsset, download_response};
 use vpn_infrastructure::app_updates::{Installed, Platform, check as check_platform};
 
-use vpn_application::APP_NIGHTLY;
+use vpn_application::{APP_NIGHTLY, updates::compiled_nightly_revision};
 
 fn compiled_build() -> Result<Installed, String> {
     Installed::compiled(
@@ -13,9 +13,10 @@ fn compiled_build() -> Result<Installed, String> {
 
 pub(super) fn build_channel() -> AppBuildChannel {
     match compiled_build().ok().and_then(|installed| installed.build) {
-        Some(build) if APP_NIGHTLY => AppBuildChannel::Nightly {
-            sequence: build.sequence,
-        },
+        Some(_) if APP_NIGHTLY => compiled_nightly_revision()
+            .map_or(AppBuildChannel::Local, |revision| {
+                AppBuildChannel::Nightly { revision }
+            }),
         Some(_) => AppBuildChannel::Stable,
         None => AppBuildChannel::Local,
     }

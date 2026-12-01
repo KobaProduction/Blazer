@@ -113,8 +113,8 @@ impl ViewFrame<'_> {
             .as_ref()
             .map(|updates| updates.build_channel)
         {
-            Some(AppBuildChannel::Nightly { sequence }) => {
-                nightly_version_label(APP_VERSION, sequence).into()
+            Some(AppBuildChannel::Nightly { revision }) => {
+                nightly_version_label(APP_VERSION, revision).into()
             }
             _ => APP_VERSION.into(),
         }

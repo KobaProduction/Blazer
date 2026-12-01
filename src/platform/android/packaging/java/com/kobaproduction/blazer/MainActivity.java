@@ -78,8 +78,8 @@ public final class MainActivity extends Activity {
         }
         if (surface == null) {
             UpdateChannel build = updates.build();
-            int sequence = build == null ? -1 : build.nightly() ? build.sequence() : 0;
-            long handle = EguiNative.create(sequence, build != null && build.github());
+            int revision = build == null ? -1 : build.revision();
+            long handle = EguiNative.create(revision, build != null && build.github());
             if (handle == 0) {
                 showFailure("Blazer renderer could not be opened");
                 return;

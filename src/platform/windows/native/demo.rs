@@ -145,7 +145,7 @@ fn update_controls(context: &egui::Context) -> AppUpdates {
     let install = action(AppUpdateStatus::Installing, AppUpdateStatus::Current, 1100);
     let context = context.clone();
     AppUpdates {
-        build_channel: AppBuildChannel::Nightly { sequence: 100 },
+        build_channel: AppBuildChannel::Nightly { revision: 100 },
         check,
         download: Some(download),
         install,

@@ -103,7 +103,7 @@ Stable под тегом `vX.Y` сначала загружается в чер�
 новая версия `X.Y`.
 
 Файлы: `Blazer-X.Y-windows-x86_64-setup.exe` либо
-`Blazer-nightly-COMMIT12-SEQUENCE-windows-x86_64-setup.exe` и общий манифест `release-manifest.json`.
+`Blazer-nightly-X.Y.N-windows-x86_64-setup.exe` и общий манифест `release-manifest.json`.
 Updater проверяет [метаданные схемы 3](architecture.md#версионирование-и-выпуски)
 и сверяет JSON и Setup с digest и размером из GitHub API,
 проверяет статус загрузки файлов, ограничивает размер и точный URL репозитория,

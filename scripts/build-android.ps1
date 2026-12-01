@@ -155,6 +155,7 @@ function Add-ReleaseIdentity {
         update_delivery = $delivery
         release_commit = "git:$commit"
         release_sequence = [string]$sequence
+        release_revision = [string]$revision
     }
     foreach ($field in $identity.GetEnumerator()) {
         $node = $Manifest.CreateElement('meta-data')
@@ -278,6 +279,7 @@ if ($channel) {
         throw 'Could not read the bounded Git first-parent build sequence.'
     }
     $sequence = [int]$sequenceText
+    $revision = if ($nightly) { Get-NightlyRevision $repo $releaseVersion } else { 0 }
     if (-not $VersionCode) { throw 'A public APK needs an explicit monotonically increasing VersionCode.' }
     $storePassword = if ($nightly) { 'BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD' }
         else { 'BLAZER_ANDROID_STABLE_STORE_PASSWORD' }
@@ -288,7 +290,7 @@ if ($channel) {
     $SigningKeyStore = (Resolve-Path -LiteralPath $SigningKeyStore).Path
     $keyAlias = $SigningKeyAlias
     $signingPasswords = @('--ks-pass', "env:$storePassword", '--key-pass', "env:$storePassword")
-    $stem = if ($nightly) { "Blazer-nightly-$($commit.Substring(0, 12))-$sequence-android" }
+    $stem = if ($nightly) { "$(Get-NightlyPackagePrefix $releaseVersion $revision)-android" }
         else { "Blazer-$releaseVersion-android" }
     $releaseApkName = "$stem.apk"
     if (-not $PSBoundParameters.ContainsKey('OutputPath')) { $OutputPath = "target/android/$releaseApkName" }

@@ -35,15 +35,26 @@ function Find-EngineInstaller {
     }
     if ($response.StatusCode -eq 200) {
         $release = $response.Content | ConvertFrom-Json
-        $candidate = $release.assets | Where-Object {
-            $_.state -ceq 'uploaded' -and $_.name -cmatch '^Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}-windows-x86_64-setup\.exe$'
-        } | Sort-Object { [long]($_.name.Split('-')[3]) } -Descending | Select-Object -First 1
-        if ($candidate) {
-            $url = "$githubUrl/releases/download/nightly/$($candidate.name)"
-            if ($candidate.browser_download_url -ceq $url) { return $url }
-        }
+        $manifestAsset = Get-AssetFromList $release.assets $manifestName
+        if ($manifestAsset) { return Get-EngineInstallerUrl $release.assets $manifestAsset }
     }
     throw 'Set BLAZER_WINDOWS_CORE_SETUP_URL to an approved installer to initialize the first release.'
+}
+
+function Get-EngineInstallerUrl {
+    param($Assets, $ManifestAsset)
+
+    $manifest = Read-ReleaseManifest $ManifestAsset 'nightly'
+    $setup = $manifest['packages']['windows-x86_64']
+    if (-not $setup -or $setup['name'] -cnotmatch '^Blazer-nightly-[a-z0-9.-]+-windows-x86_64-setup\.exe$' -or
+        $setup['sha256'] -cnotmatch '^[a-f0-9]{64}$') {
+        throw 'The published manifest does not describe a Windows installer.'
+    }
+    $asset = Get-AssetFromList $Assets $setup['name']
+    Assert-AssetMatch $asset @{ name = $setup['name']; size = $setup['size']; digest = "sha256:$($setup['sha256'])" }
+    $url = "$githubUrl/releases/download/nightly/$($asset.name)"
+    if ($asset.browser_download_url -cne $url) { throw 'Unexpected Windows core source URL.' }
+    $url
 }
 
 function Expand-EngineFiles {
@@ -606,6 +617,7 @@ function Build-LinuxRelease {
     $env:BLAZER_RELEASE_USER_AGENT = "Blazer/$version"
     $env:BLAZER_RELEASE_COMMIT = $head
     $env:BLAZER_RELEASE_SEQUENCE = [string]$sequence
+    $env:BLAZER_NIGHTLY_REVISION = if ($nightly) { [string]$revision } else { $null }
     $env:BLAZER_NIGHTLY_BUILD = if ($nightly) { '1' } else { $null }
     $cargoOutput = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     $targetRoot = [IO.Path]::GetFullPath($cargoOutput, $repo)
@@ -656,7 +668,6 @@ if ($repository -cne 'KobaProduction/Blazer' -or -not $env:RUNNER_TEMP) { throw 
 if ($Stage -eq 'Publish' -and -not $env:GH_TOKEN) { throw 'Publish requires the release workflow token.' }
 $head = git -C $repo rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[a-f0-9]{40}$') { throw 'Could not read the build commit.' }
-$short = $head.Substring(0, 12)
 $sequenceText = git -C $repo rev-list --first-parent --count HEAD
 if ($LASTEXITCODE -ne 0 -or $sequenceText -notmatch '^[1-9][0-9]*$' -or [long]$sequenceText -gt [int]::MaxValue) {
     throw 'Could not read the bounded Git first-parent build sequence.'
@@ -666,7 +677,8 @@ $changes = git -C $repo status --porcelain --untracked-files=normal
 if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Release automation requires a clean source checkout.' }
 $nightly = $env:GITHUB_REF -ceq 'refs/heads/main'
 $version = if ($nightly) { Get-WorkspaceAppVersion $repo 'blazer' } else { Get-ReleaseVersion $repo }
-$nightlyTitle = "Nightly $version.$sequence"
+$revision = if ($nightly) { Get-NightlyRevision $repo $version }
+$nightlyTitle = "Nightly $version.$revision"
 if (-not $nightly -and $env:GITHUB_REF -cne "refs/tags/v$version") { throw 'The stable release must run on its vX.Y tag.' }
 $channel = if ($nightly) { 'nightly' } else { 'stable' }
 $api = "https://api.github.com/repos/$repository"
@@ -675,7 +687,8 @@ $readHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Blazer
 $manifestName = 'release-manifest.json'
 $manifestBackupName = "$manifestName.previous"
 $manifestStem = [IO.Path]::GetFileNameWithoutExtension($manifestName)
-$nightlyManagedPattern = "^(Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}-((windows-x86_64|linux-x86_64(-rpm)?|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64(\.bin|\.deb|\.rpm|-blazecore\.tar\.gz)|android\.apk)|$([regex]::Escape($manifestStem))-Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}\.json\.pending)$"
+$nightlyAssetIdentity = '(?:[0-9]+\.[0-9]+\.[1-9][0-9]{0,9}|[a-f0-9]{12}-[1-9][0-9]{0,9})'
+$nightlyManagedPattern = "^(Blazer-nightly-$nightlyAssetIdentity-((windows-x86_64|linux-x86_64(-rpm)?|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64(\.bin|\.deb|\.rpm|-blazecore\.tar\.gz)|android\.apk)|$([regex]::Escape($manifestStem))-Blazer-nightly-$nightlyAssetIdentity\.json\.pending)$"
 $targets = [ordered]@{
     'windows-x86_64' = '-setup.exe'
     'linux-x86_64' = '.deb'
@@ -683,7 +696,7 @@ $targets = [ordered]@{
     'android' = '.apk'
 }
 $output = Join-Path $env:RUNNER_TEMP 'blazer-release-output'
-$releasePrefix = if ($nightly) { "Blazer-nightly-$short-$sequence" } else { "Blazer-$version" }
+$releasePrefix = if ($nightly) { Get-NightlyPackagePrefix $version $revision } else { "Blazer-$version" }
 if ($Stage -eq 'Build') {
     [IO.Directory]::CreateDirectory($output) | Out-Null
     switch ($Platform) {

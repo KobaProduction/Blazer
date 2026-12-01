@@ -580,16 +580,16 @@ application ID этот номер должен расти при каждой �
 `vpn-infrastructure` проверяет выпуски GitHub для Windows и Linux, платформенные
 адаптеры отвечают за установку, а `client-ui` показывает состояния.
 Stable отображается как `X.Y`, Nightly — как `Nightly X.Y.N` в GitHub и клиенте.
-В манифесте `version` хранит `X.Y`, а `sequence` — `N`.
-Идентичность сборки содержит полный коммит и положительный bounded sequence
-из `git rev-list --first-parent --count HEAD`. Stable читает `/releases/latest`,
+`N` отсчитывается с 1 от коммита, задающего текущий `X.Y` в `Cargo.toml`.
+Манифест хранит базовую `version`, полный SHA в `commit` и сквозной `sequence`
+из `git rev-list --first-parent --count HEAD` для сравнения сборок. Stable читает `/releases/latest`,
 а Nightly читает `/releases/tags/nightly`. Встроенное обновление проверяет пакет
 своего канала и платформы. Новая Nightly с тем же `X.Y` требует другого коммита и
 большего sequence. HTTPS override `BLAZER_RELEASE_FEED_URL` сохраняет тот же
 строгий контракт метаданных.
 
 Stable использует основу имени `Blazer-X.Y-PLATFORM`, Nightly —
-`Blazer-nightly-COMMIT12-SEQUENCE-PLATFORM`. Каждый выпуск содержит Windows Setup,
+`Blazer-nightly-X.Y.N-PLATFORM`. Каждый выпуск содержит Windows Setup,
 универсальный APK, пакеты Linux x86-64 `.deb` и `.rpm` и общий манифест `release-manifest.json`.
 У реестра схема 3 с полями `version`, `channel`, `sequence`, `commit` и
 `packages`. Записи `windows-x86_64`, `android`, `linux-x86_64` и

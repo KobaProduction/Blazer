@@ -8,11 +8,11 @@ use serde_json::Value;
 use super::{JavaUi, Surface};
 
 pub(super) fn controls(surface: &Surface) -> Option<AppUpdates> {
-    let sequence = u32::try_from(surface.update_sequence).ok()?;
-    let build_channel = if sequence == 0 {
+    let revision = u32::try_from(surface.update_revision).ok()?;
+    let build_channel = if revision == 0 {
         AppBuildChannel::Stable
     } else {
-        AppBuildChannel::Nightly { sequence }
+        AppBuildChannel::Nightly { revision }
     };
     let check = Arc::clone(&surface.java);
     let download = Arc::clone(&surface.java);

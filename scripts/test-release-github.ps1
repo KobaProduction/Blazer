@@ -37,10 +37,11 @@ function Find-MockAsset {
 function Set-MockBuild {
     param([int]$Sequence, [string]$Commit, [switch]$Published)
     $fixture.sequence = $Sequence
+    $fixture.revision = $Sequence - 10
     $fixture.head = $Commit
     $fixture.main = $Commit
     $nightly = $env:GITHUB_REF -ceq 'refs/heads/main'
-    $prefix = if ($nightly) { "Blazer-nightly-$($Commit.Substring(0,12))-$Sequence" } else { 'Blazer-0.2' }
+    $prefix = if ($nightly) { "Blazer-nightly-0.2.$($fixture.revision)" } else { 'Blazer-0.2' }
     $channel = if ($nightly) { 'nightly' } else { 'stable' }
     $index = [ordered]@{
         schema = 3; channel = $channel; version = '0.2'; sequence = $Sequence; commit = $Commit; packages = [ordered]@{}
@@ -82,10 +83,16 @@ function git {
     $global:LASTEXITCODE = 0
     switch ($args[2]) {
         'rev-parse' { $fixture.head }
-        'rev-list' { [string]$fixture.sequence }
+        'rev-list' {
+            if ($args[-1] -like '*..HEAD') { [string]($fixture.revision - 1) }
+            else { [string]$fixture.sequence }
+        }
         'status' { }
         'tag' { 'v0.2' }
-        'log' { "- fixture change $($args[-1])" }
+        'log' {
+            if ($args[-1] -ceq "Cargo.toml") { "a" * 40 }
+            else { "- fixture change $($args[-1])" }
+        }
         default { throw "Unexpected git command: $args" }
     }
 }
@@ -273,6 +280,7 @@ try {
     Add-MockAsset "$older-windows-x86_64.zip" ([byte[]](1,2,3)) | Out-Null
     Add-MockAsset "$older-linux-x86_64.bin" ([byte[]](1,2,3)) | Out-Null
     Add-MockAsset 'updates.json' ([byte[]](1,2,3)) | Out-Null
+    Add-MockAsset 'Blazer-nightly-bbbbbbbbbbbb-11-android.apk' ([byte[]](1,2,3)) | Out-Null
     $fixture.oldManifest = 'release-manifest.json'
     $candidate = Set-MockBuild 12 ('c' * 40)
     $fixture.failName = "$candidate-android.apk"
@@ -299,8 +307,8 @@ try {
     $fixture.main = 'f' * 40
     & $publishScript -Stage Publish
     Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $pending) 'Repair replaced the published manifest.'
-    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.12') 'Nightly title did not use the three-component display version.'
-    Assert-True ($fixture.notes.StartsWith('Установщик Blazer Nightly 0.2.12 из ветки main.')) 'Nightly notes did not use the same display version.'
+    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.2') 'Nightly title did not use the three-component display version.'
+    Assert-True ($fixture.notes.StartsWith('Установщик Blazer Nightly 0.2.2 из ветки main.')) 'Nightly notes did not use the same display version.'
     Assert-True ($fixture.notes.Contains(('/compare/' + ('b' * 40) + '...' + ('c' * 40)))) 'Notes lost the previous Nightly baseline.'
     Assert-True (-not (Find-MockAsset 'updates.json')) 'Nightly retained the obsolete public manifest filename.'
     Assert-True ($fixture.assets.Count -eq 5) 'The Nightly release retained technical or obsolete files.'
@@ -351,7 +359,7 @@ try {
     [IO.File]::WriteAllBytes($firstRpm, $rpmBytes)
     & $publishScript -Stage Publish
     Assert-True ($fixture.releases[1].prerelease -and $fixture.tagHead -ceq ('f' * 40)) 'Initial Nightly was not initialized.'
-    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.15') 'Initial Nightly title used the wrong display version.'
+    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.5') 'Initial Nightly title used the wrong display version.'
     Assert-True (@($fixture.assets.Values | Where-Object { $fixture.owners[$_.id] -eq 1 }).Count -eq 5) 'The Nightly release did not contain exactly five assets.'
     Write-Host 'Release fixture passed.'
 } finally {

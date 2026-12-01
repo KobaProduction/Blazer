@@ -17,8 +17,14 @@ pub enum ReleaseChannel {
     Nightly,
 }
 
-pub fn nightly_version_label(version: &str, sequence: u32) -> String {
-    format!("Nightly {version}.{sequence}")
+pub fn nightly_version_label(version: &str, revision: u32) -> String {
+    format!("Nightly {version}.{revision}")
+}
+
+pub fn compiled_nightly_revision() -> Option<u32> {
+    option_env!("BLAZER_NIGHTLY_REVISION")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|revision| *revision > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

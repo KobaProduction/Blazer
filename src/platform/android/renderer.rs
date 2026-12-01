@@ -24,7 +24,7 @@ static NEXT_SURFACE: AtomicI64 = AtomicI64::new(1);
 
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    static extern fn create(update_sequence: jint, github_updates: jboolean) -> jlong,
+    static extern fn create(update_revision: jint, github_updates: jboolean) -> jlong,
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -76,7 +76,7 @@ struct Surface {
     dirty: Arc<AtomicBool>,
     input: Mutex<InputQueue>,
     renderer: Mutex<Option<Renderer>>,
-    update_sequence: jint,
+    update_revision: jint,
     github_updates: bool,
 }
 
@@ -253,7 +253,7 @@ impl Renderer {
 fn create(
     env: &mut Env<'_>,
     class: JClass<'_>,
-    update_sequence: jint,
+    update_revision: jint,
     github_updates: jboolean,
 ) -> jni::errors::Result<jlong> {
     let Some(client) = bridge::attach_client() else {
@@ -274,7 +274,7 @@ fn create(
         dirty: Arc::new(AtomicBool::new(true)),
         input: Mutex::new(InputQueue::default()),
         renderer: Mutex::new(None),
-        update_sequence,
+        update_revision,
         github_updates,
     }));
     Ok(handle)

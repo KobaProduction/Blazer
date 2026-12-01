@@ -286,26 +286,33 @@ fn named_asset<'a>(
     Ok(Some(asset))
 }
 
-fn matching_package<'a>(
-    release: &'a Release,
+fn package_revision(
     manifest: &Manifest,
     package: &Package,
     platform: Platform,
     channel: ReleaseChannel,
-) -> Result<&'a Asset, String> {
-    let platform_key = platform.key();
-    let stem = if channel == ReleaseChannel::Nightly {
-        format!(
-            "Blazer-nightly-{}-{}-{platform_key}",
-            &manifest.commit[..12],
-            manifest.sequence
-        )
-    } else {
-        format!("Blazer-{}-{platform_key}", manifest.version)
-    };
-    if package.name != format!("{stem}{}", platform.package_suffix()) {
-        return Err("UpdateManifest: build and asset names differ".into());
+) -> Result<Option<u32>, String> {
+    let suffix = format!("-{}{}", platform.key(), platform.package_suffix());
+    let invalid_name = "UpdateManifest: build and asset names differ";
+    if channel == ReleaseChannel::Stable {
+        return (package.name == format!("Blazer-{}{suffix}", manifest.version))
+            .then_some(None)
+            .ok_or_else(|| invalid_name.into());
     }
+    let prefix = format!("Blazer-nightly-{}.", manifest.version);
+    package
+        .name
+        .strip_prefix(&prefix)
+        .and_then(|name| name.strip_suffix(&suffix))
+        .and_then(|revision| {
+            let number: u32 = revision.parse().ok()?;
+            (number > 0 && number <= manifest.sequence && revision == number.to_string())
+                .then_some(Some(number))
+        })
+        .ok_or_else(|| invalid_name.into())
+}
+
+fn matching_package<'a>(release: &'a Release, package: &Package) -> Result<&'a Asset, String> {
     let asset = named_asset(release, &package.name, MAX_PACKAGE_BYTES)?
         .ok_or("UpdateManifest: matching package is absent")?;
     if asset.size != package.size
@@ -330,7 +337,8 @@ fn evaluate(
     let Some(package) = package else {
         return Ok(CheckResult::Unpublished);
     };
-    let asset = matching_package(release, &manifest, package, platform, identity.channel)?;
+    let revision = package_revision(&manifest, package, platform, identity.channel)?;
+    let asset = matching_package(release, package)?;
     if !identity.is_update_for(
         installed.version,
         installed.channel,
@@ -338,29 +346,30 @@ fn evaluate(
     ) {
         return Ok(CheckResult::Current);
     }
-    let display = if identity.channel == ReleaseChannel::Nightly {
-        nightly_version_label(&manifest.version, manifest.sequence)
-    } else {
-        format!("{} · Stable", manifest.version)
-    };
+    let display = revision.map_or_else(
+        || format!("{} · Stable", manifest.version),
+        |number| nightly_version_label(&manifest.version, number),
+    );
+    let notes = notes_for_build(release, &display, &manifest.commit, revision);
     Ok(CheckResult::Available(ReleaseAsset {
         version: display,
         release_url: format!("{REPOSITORY}/releases/tag/{}", release.tag_name),
-        notes: release_notes(notes_for_build(release, &manifest)),
+        notes: release_notes(notes),
         name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size: asset.size,
         sha256: package.sha256.clone(),
     }))
 }
-fn notes_for_build<'a>(release: &'a Release, manifest: &Manifest) -> Option<&'a str> {
+fn notes_for_build<'a>(
+    release: &'a Release,
+    display: &str,
+    commit: &str,
+    revision: Option<u32>,
+) -> Option<&'a str> {
     let body = release.body.as_deref()?;
-    if release.tag_name == "nightly" {
-        let heading = format!(
-            "Установщик Blazer {} из ветки main. Коммит {},",
-            nightly_version_label(&manifest.version, manifest.sequence),
-            manifest.commit
-        );
+    if revision.is_some() {
+        let heading = format!("Установщик Blazer {display} из ветки main. Коммит {commit},");
         return body.starts_with(&heading).then_some(body);
     }
     Some(body)
@@ -541,9 +550,9 @@ mod tests {
     fn fixture(preview: bool) -> (Release, Manifest, Installed) {
         let channel = if preview { "nightly" } else { "stable" };
         let stem = if preview {
-            format!("Blazer-nightly-{}-11-windows-x86_64", "b".repeat(12))
+            "Blazer-nightly-0.1.2-windows-x86_64"
         } else {
-            "Blazer-0.1-windows-x86_64".into()
+            "Blazer-0.1-windows-x86_64"
         };
         let tag = if preview { "nightly" } else { "v0.1" };
         let name = format!("{stem}-setup.exe");
@@ -555,7 +564,7 @@ mod tests {
             prerelease: preview,
             body: preview.then(|| {
                 format!(
-                    "Установщик Blazer Nightly 0.1.11 из ветки main. Коммит {commit},\r\n\r\n- Improved updating"
+                    "Установщик Blazer Nightly 0.1.2 из ветки main. Коммит {commit},\r\n\r\n- Improved updating"
                 )
             }),
             assets: vec![
@@ -613,7 +622,7 @@ mod tests {
     #[test]
     fn one_registry_selects_only_the_requested_platform() {
         let (mut release, mut manifest, installed) = fixture(true);
-        let name = "Blazer-nightly-bbbbbbbbbbbb-11-linux-x86_64.deb".to_owned();
+        let name = "Blazer-nightly-0.1.2-linux-x86_64.deb".to_owned();
         let digest = "d".repeat(64);
         release
             .assets
@@ -655,7 +664,7 @@ mod tests {
         let (mut release, manifest, installed) = fixture(true);
         let other_commit = format!("{}{}", &manifest.commit[..12], "c".repeat(28));
         release.body = Some(format!(
-            "Установщик Blazer Nightly 0.1.11 из ветки main. Коммит {other_commit}, другое описание."
+            "Установщик Blazer Nightly 0.1.2 из ветки main. Коммит {other_commit}, другое описание."
         ));
         let CheckResult::Available(update) =
             evaluate_fixture(&release, manifest, &installed).unwrap()
@@ -673,7 +682,7 @@ mod tests {
         else {
             panic!("expected nightly update");
         };
-        assert_eq!(preview.version, "Nightly 0.1.11");
+        assert_eq!(preview.version, "Nightly 0.1.2");
         assert!(preview.notes.ends_with(",\n\n- Improved updating"));
         let (release, manifest, installed) = fixture(false);
         assert!(matches!(

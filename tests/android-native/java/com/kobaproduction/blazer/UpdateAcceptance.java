@@ -37,7 +37,7 @@ final class UpdateAcceptance {
     private static final String ROOT = "https://github.com/KobaProduction/Blazer/releases/download/";
     private static final String COMMIT = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     private static final String DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    private static final String NIGHTLY = "Blazer-nightly-bbbbbbbbbbbb-11-android";
+    private static final String NIGHTLY = "Blazer-nightly-0.1.2-android";
     private static final String PREVIOUS_COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private static final String RELEASES = "https://api.github.com/repos/KobaProduction/Blazer/releases/";
     private static final URI CDN = URI.create("https://release-assets.githubusercontent.com/fixture.apk");
@@ -48,8 +48,8 @@ final class UpdateAcceptance {
         checkPackageIdentity();
         checkDestinationsAndBytes();
         File source = new File(context.getApplicationInfo().sourceDir);
-        UpdateChannel installed = new UpdateChannel("nightly", "github", 10, PREVIOUS_COMMIT, "0.1", 1002);
-        UpdateChannel next = new UpdateChannel("nightly", "github", 11, COMMIT, "0.1", 1003);
+        UpdateChannel installed = new UpdateChannel("nightly", "github", 10, 1, PREVIOUS_COMMIT, "0.1", 1002);
+        UpdateChannel next = new UpdateChannel("nightly", "github", 11, 2, COMMIT, "0.1", 1003);
         Download result = checkDownload(context, source, installed, next);
         require(result.apk.delete());
     }
@@ -93,7 +93,7 @@ final class UpdateAcceptance {
         byte[] bytes = Files.readAllBytes(source.toPath());
         String tag = next.nightly() ? "nightly" : "v" + next.version();
         String identity = next.nightly()
-            ? "nightly-" + next.commit().substring(0, 12) + "-" + next.sequence()
+            ? "nightly-" + next.version() + "." + next.revision()
             : next.version();
         String stem = "Blazer-" + identity + "-android";
         JSONObject apk = asset(stem + ".apk", tag, bytes);
@@ -122,7 +122,7 @@ final class UpdateAcceptance {
         UpdateFeed.Release release = UpdateFeed.check(installed, connector).update();
         require(release != null && release.versionCode() == next.versionCode() && release.commit().equals(next.commit()));
         require(release.display().equals(next.nightly()
-            ? "Nightly " + next.version() + "." + next.sequence()
+            ? "Nightly " + next.version() + "." + next.revision()
             : next.version() + " · Stable"));
         File downloaded = File.createTempFile("updater-network-", ".apk", context.getCacheDir());
         try {
@@ -273,9 +273,9 @@ final class UpdateAcceptance {
             """, COMMIT, NIGHTLY, DIGEST);
         UpdateFeed.Release release = UpdateFeed.readManifest(UpdateFeed.parseManifest(json), assets, "nightly", "nightly");
         String old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        require(release.newerThan(new UpdateChannel("nightly", "github", 10, old, "0.1", 1002)));
-        require(!release.newerThan(new UpdateChannel("nightly", "github", 10, old, "0.1", 1004)));
-        require(!release.newerThan(new UpdateChannel("stable", "github", 10, old, "0.1", 1002)));
+        require(release.newerThan(new UpdateChannel("nightly", "github", 10, 1, old, "0.1", 1002)));
+        require(!release.newerThan(new UpdateChannel("nightly", "github", 10, 1, old, "0.1", 1004)));
+        require(!release.newerThan(new UpdateChannel("stable", "github", 10, 0, old, "0.1", 1002)));
         reject(() -> UpdateFeed.parseManifest(json.replace("\"schema\":3", "\"schema\":3,\"schema\":3")));
         reject(() -> UpdateFeed.readManifest(UpdateFeed.parseManifest(json.replace("\"android\"", "\"windows\"")),
             assets, "nightly", "nightly"));
@@ -312,6 +312,8 @@ final class UpdateAcceptance {
         metadata.putString("com.kobaproduction.blazer.release_channel", "nightly");
         require(UpdateChannel.read(info) == null);
         info.packageName = "com.kobaproduction.blazer.nightly";
+        require(UpdateChannel.read(info) == null);
+        metadata.putInt("com.kobaproduction.blazer.release_revision", 2);
         require(UpdateChannel.read(info) != null);
         metadata.putString("com.kobaproduction.blazer.release_channel", "stable");
         require(UpdateChannel.read(info) == null);

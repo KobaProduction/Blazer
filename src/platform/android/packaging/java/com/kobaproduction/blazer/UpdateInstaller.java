@@ -40,7 +40,8 @@ final class UpdateInstaller {
 
     private static boolean matchesRelease(UpdateChannel build, UpdateFeed.Release release) {
         return build != null && build.github() && build.name().equals(release.channel())
-            && build.sequence() == release.sequence() && build.commit().equals(release.commit())
+            && build.sequence() == release.sequence() && build.revision() == release.revision()
+            && build.commit().equals(release.commit())
             && build.version().equals(release.version()) && build.versionCode() == release.versionCode();
     }
 

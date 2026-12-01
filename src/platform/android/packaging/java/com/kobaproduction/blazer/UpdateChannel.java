@@ -10,7 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 
-record UpdateChannel(String name, String delivery, int sequence, String commit,
+record UpdateChannel(String name, String delivery, int sequence, int revision, String commit,
                      String version, long versionCode) {
     private static final String PREFIX = "com.kobaproduction.blazer.";
     private static final String PLAY_PACKAGE = "com.android.vending";
@@ -27,7 +27,7 @@ record UpdateChannel(String name, String delivery, int sequence, String commit,
             ? packages.getInstallSourceInfo(packageName).getInstallingPackageName()
             : packages.getInstallerPackageName(packageName);
         if (!PLAY_PACKAGE.equals(installer)) return build;
-        return new UpdateChannel(build.name, "google-play", build.sequence,
+        return new UpdateChannel(build.name, "google-play", build.sequence, build.revision,
             build.commit, build.version, build.versionCode);
     }
 
@@ -40,10 +40,12 @@ record UpdateChannel(String name, String delivery, int sequence, String commit,
         String source = metadata.getString(PREFIX + "release_commit", "");
         String commit = source.startsWith("git:") ? source.substring(4) : "";
         int sequence = metadata.getInt(PREFIX + "release_sequence");
+        int revision = metadata.getInt(PREFIX + "release_revision");
         long versionCode = Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
         if (!validIdentity(delivery, sequence, commit)) return null;
         if (!validVersion(info.versionName) || versionCode <= 0 || versionCode > MAX_VERSION_CODE) return null;
-        return new UpdateChannel(channel, delivery, sequence, commit, info.versionName, versionCode);
+        if ("nightly".equals(channel) ? revision <= 0 || revision > sequence : revision != 0) return null;
+        return new UpdateChannel(channel, delivery, sequence, revision, commit, info.versionName, versionCode);
     }
 
     private static boolean matchesPackage(String channel, String packageName) {

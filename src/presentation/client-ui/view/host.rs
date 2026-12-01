@@ -11,7 +11,7 @@ pub type OpenUpdates = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone, Copy)]
 pub enum AppBuildChannel {
     Local,
-    Nightly { sequence: u32 },
+    Nightly { revision: u32 },
     Stable,
 }
 

@@ -40,10 +40,10 @@ final class UpdateFeed {
     }
 
     record Asset(String name, URI url, long size, String sha256) {}
-    record Release(String version, String channel, int sequence, String commit,
+    record Release(String version, String channel, int sequence, int revision, String commit,
                    int versionCode, Asset apk, String url) {
         String display() {
-            return "nightly".equals(channel) ? "Nightly " + version + "." + sequence : version + " · Stable";
+            return "nightly".equals(channel) ? "Nightly " + version + "." + revision : version + " · Stable";
         }
 
         boolean newerThan(UpdateChannel installed) {
@@ -138,18 +138,33 @@ final class UpdateFeed {
         long sequence = number(data, "sequence");
         long code = number(apkMetadata, "version_code");
         validateIdentity(version, commit, sequence, code);
-        String stem = channel.equals("nightly")
-            ? "Blazer-nightly-" + commit.substring(0, 12) + "-" + sequence + "-android"
-            : "Blazer-" + version + "-android";
-        if (channel.equals("stable") && !tag.equals("v" + version)) {
-            throw new IOException("UpdateManifest: build identity differs from release");
-        }
-        Asset apk = findAsset(assets, tag, stem + ".apk", MAX_APK);
+        String apkName = string(apkMetadata, "name");
+        int revision = packageRevision(apkName, channel, version, tag, sequence);
+        Asset apk = findAsset(assets, tag, apkName, MAX_APK);
         if (apk == null) throw new IOException("UpdateManifest: matching APK is absent");
         validatePackage(apkMetadata, apk);
-        return new Release(version, channel, (int) sequence, commit, (int) code, apk,
+        return new Release(version, channel, (int) sequence, revision, commit, (int) code, apk,
             REPOSITORY + "/releases/tag/" + tag);
     }
+
+    private static int packageRevision(String name, String channel, String version, String tag, long sequence)
+        throws IOException {
+        String suffix = "-android.apk";
+        if ("stable".equals(channel) && tag.equals("v" + version) && name.equals("Blazer-" + version + suffix)) {
+            return 0;
+        }
+        String prefix = "Blazer-nightly-" + version + ".";
+        if ("nightly".equals(channel) && name.startsWith(prefix) && name.endsWith(suffix)
+            && name.length() > prefix.length() + suffix.length()) {
+            String revision = name.substring(prefix.length(), name.length() - suffix.length());
+            if (revision.matches("[1-9][0-9]{0,9}")) {
+                long number = Long.parseLong(revision);
+                if (number <= sequence) return (int) number;
+            }
+        }
+        throw new IOException("UpdateManifest: build identity differs from package name");
+    }
+
     private static void validateIdentity(String version, String commit, long sequence, long code) throws IOException {
         if (!UpdateChannel.validVersion(version) || !commit.matches("[a-f0-9]{40}")
             || sequence <= 0 || sequence > Integer.MAX_VALUE || code <= 0 || code > UpdateChannel.MAX_VERSION_CODE) {

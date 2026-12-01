@@ -12,7 +12,7 @@ SetCompressor /SOLID zlib
 
 !define PRODUCT_KEY "Software\KobaProduction\Blazer"
 !define PRODUCT_ID "KobaProduction.Blazer.Windows"
-Name "Blazer ${APP_VERSION} ${APP_CHANNEL_LABEL}"
+Name "${APP_SETUP_TITLE}"
 OutFile "${SETUP_OUTPUT}"
 InstallDir "$PROGRAMFILES64\Blazer"
 Icon "${APP_ICON}"

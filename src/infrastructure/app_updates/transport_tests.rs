@@ -15,7 +15,7 @@ struct Publication<'a> {
 impl<'a> Publication<'a> {
     fn new(platform: Platform, channel: ReleaseChannel, package: &'a [u8]) -> Self {
         let prefix = match channel {
-            ReleaseChannel::Nightly => "Blazer-nightly-bbbbbbbbbbbb-18",
+            ReleaseChannel::Nightly => "Blazer-nightly-0.2.3",
             ReleaseChannel::Stable => "Blazer-0.2",
         };
         let name = format!("{prefix}-{}{}", platform.key(), platform.package_suffix());
