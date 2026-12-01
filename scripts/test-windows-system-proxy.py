@@ -49,7 +49,7 @@ def snapshot():
     return result
 
 
-def emergency_restore(saved):
+def write_proxy_values(saved):
     for (suffix, name), value in saved.items():
         with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS + suffix, access=winreg.KEY_SET_VALUE
@@ -59,6 +59,10 @@ def emergency_restore(saved):
                     winreg.DeleteValue(key, name)
             else:
                 winreg.SetValueEx(key, name, 0, value[1], value[0])
+
+
+def emergency_restore(saved):
+    write_proxy_values(saved)
     wininet = ctypes.WinDLL("wininet", use_last_error=True)
     for option in (39, 37):  # INTERNET_OPTION_SETTINGS_CHANGED, REFRESH
         wininet.InternetSetOptionW(None, option, None, 0)
@@ -74,7 +78,12 @@ def wait_for(predicate, description, timeout=15):
 
 
 def assert_restored(saved):
-    wait_for(lambda: snapshot() == saved, "original Windows proxy settings were not restored")
+    try:
+        wait_for(lambda: snapshot() == saved, "original Windows proxy settings were not restored")
+    except AssertionError as error:
+        current = snapshot()
+        changed = [key[1] for key, value in saved.items() if current[key] != value]
+        raise AssertionError(f"{error}: {', '.join(changed)}") from error
 
 
 def read_exact(stream, count):
@@ -353,6 +362,120 @@ def apply_external_change():
     return snapshot()
 
 
+def assert_external_handoff(external, address):
+    def preserved():
+        final = snapshot()
+        for key in external:
+            if key[0] == "" and final[key] != external[key]:
+                return False
+            if key[0] and final[key]:
+                _, fields, _ = connection_options(final[key])
+                if fields[0] == address.encode():
+                    return False
+        return True
+
+    wait_for(preserved, "external proxy settings or removal of the BlazeCore address not verified")
+
+
+def connection_options(value):
+    blob = value[0]
+    flags = int.from_bytes(blob[8:12], "little")
+    offset = 12
+    fields = []
+    for _ in range(3):
+        size = int.from_bytes(blob[offset:offset + 4], "little")
+        offset += 4
+        fields.append(blob[offset:offset + size])
+        offset += size
+    return flags, fields, offset
+
+
+def external_connection(value, *, server=None, automatic=False):
+    flags, fields, tail = connection_options(value)
+    if server is not None:
+        fields[0] = server
+        if not server:
+            flags &= ~2
+    if automatic:
+        flags |= 12
+        fields[1:] = [b"new-bypass.invalid", b"https://new-proxy.invalid/settings.pac"]
+    blob = value[0]
+    packed_fields = b"".join(len(field).to_bytes(4, "little") + field for field in fields)
+    return (blob[:8] + flags.to_bytes(4, "little") + packed_fields + blob[tail:],
+            winreg.REG_BINARY)
+
+
+def verify_conflicting_writers(executable, environment, processes):
+    baseline = snapshot()
+    for scenario in ("crash-after-takeover", "external-removal", "external-pac",
+                     "external-wininet", "external-wininet-direct"):
+        process, lines = launch_connection(executable, environment)
+        processes.append(process)
+        await_connected(process, lines)
+        active = snapshot()
+        address = active[("", "ProxyServer")][0]
+        external = active.copy()
+        if scenario == "crash-after-takeover":
+            external[("", "ProxyServer")] = ("new-proxy.invalid:3128", winreg.REG_SZ)
+        elif scenario == "external-removal":
+            external[("", "ProxyServer")] = None
+            external[("", "ProxyEnable")] = (0, winreg.REG_DWORD)
+        elif scenario == "external-pac":
+            external[("", "AutoConfigURL")] = ("https://new-proxy.invalid/settings.pac",
+                                               winreg.REG_SZ)
+            external[("", "ProxyOverride")] = ("new-bypass.invalid", winreg.REG_SZ)
+            external[("", "AutoDetect")] = (1, winreg.REG_DWORD)
+            for name in VALUES[r"\Connections"]:
+                key = (r"\Connections", name)
+                if active[key]:
+                    external[key] = external_connection(active[key], automatic=True)
+        else:
+            server = b"" if scenario == "external-wininet-direct" else b"new-proxy.invalid:3128"
+            for name in VALUES[r"\Connections"]:
+                key = (r"\Connections", name)
+                if active[key]:
+                    external[key] = external_connection(active[key], server=server)
+            assert any(external[key] != active[key] for key in external if key[0])
+
+        write_proxy_values({key: value for key, value in external.items() if active[key] != value})
+        if scenario == "crash-after-takeover":
+            guardian_pid = child_process_id(process.pid, executable.name)
+            kill_process_tree_without_cleanup(process, guardian_pid)
+            cli(executable, environment, "status")
+        else:
+            stop(process)
+        final = snapshot()
+        for key in external:
+            if active[key] == external[key]:
+                continue
+            if key[0]:
+                flags, fields, _ = connection_options(final[key])
+                expected_flags, expected_fields, _ = connection_options(external[key])
+                if scenario == "external-pac":
+                    assert flags & 12 == 12, f"{scenario} discarded automatic configuration"
+                    assert fields[1:] == expected_fields[1:], f"{scenario} discarded PAC or bypass"
+                    assert fields[0] != address.encode(), f"{scenario} kept the stopped proxy"
+                else:
+                    assert (flags, fields) == (expected_flags, expected_fields)
+            elif key[1] == "AutoDetect":
+                # WinINet can remove the convenience value and retain the flag in the blob.
+                assert final[key] in (external[key], None)
+            else:
+                assert final[key] == external[key], f"{scenario} discarded {key[1]}"
+        if scenario in ("crash-after-takeover", "external-removal"):
+            assert_external_handoff(external, address)
+        elif scenario == "external-wininet":
+            assert final[("", "ProxyServer")] == ("new-proxy.invalid:3128", winreg.REG_SZ)
+        elif scenario == "external-wininet-direct":
+            assert final[("", "ProxyServer")] is None
+            assert final[("", "ProxyEnable")] == (0, winreg.REG_DWORD)
+        else:
+            assert final[("", "ProxyServer")] == baseline[("", "ProxyServer")]
+        emergency_restore(baseline)
+        assert_restored(baseline)
+        print(f"PASS {scenario}: external changes preserved", flush=True)
+
+
 def verify_traffic(upstream):
     previous = len(upstream.connections)
     for protocol in ("http", "https"):
@@ -362,6 +485,38 @@ def verify_traffic(upstream):
     assert sorted(upstream.connections[previous:]) == [80, 443], (
         "HTTP and HTTPS did not both traverse the selected SOCKS upstream"
     )
+
+
+def verify_cleanup_after_windows_disables_proxy(executable, environment, processes):
+    baseline = snapshot()
+    baseline[("", "ProxyEnable")] = (0, winreg.REG_DWORD)
+    baseline[("", "ProxyServer")] = None
+    baseline[("", "ProxyOverride")] = None
+    for name in VALUES[r"\Connections"]:
+        key = (r"\Connections", name)
+        if baseline[key]:
+            baseline[key] = external_connection(baseline[key], server=b"")
+    emergency_restore(baseline)
+    baseline = snapshot()
+    assert baseline[("", "ProxyServer")] is None, "test requires an absent proxy address"
+    for interrupted in (False, True):
+        process, lines = launch_connection(executable, environment)
+        processes.append(process)
+        await_connected(process, lines)
+        configured = snapshot()[("", "ProxyServer")]
+        assert configured is not None, "Blazer proxy was not set"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS,
+                            access=winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+        if interrupted:
+            guardian_pid = child_process_id(process.pid, executable.name)
+            kill_process_tree_without_cleanup(process, guardian_pid)
+            cli(executable, environment, "status")
+        else:
+            stop(process)
+        assert_external_handoff(baseline, configured[0])
+        operation = "crash recovery" if interrupted else "disconnect"
+        print(f"PASS {operation} after Windows disabled the proxy: address removed", flush=True)
 
 
 def acceptance(executable):
@@ -405,15 +560,19 @@ def acceptance(executable):
                 assert snapshot() == active, "crash simulation unexpectedly cleaned settings"
                 cli(executable, environment, "status")
             elif scenario == "external-change":
+                address = snapshot()[("", "ProxyServer")][0]
                 external = apply_external_change()
                 stop(process)
-                assert snapshot() == external, "disconnect overwrote the user's newer settings"
+                assert_external_handoff(external, address)
                 emergency_restore(saved)
             else:
                 stop(process, force=scenario == "parent-kill")
             assert_restored(saved)
             print(f"PASS {scenario}: native HTTP + HTTPS; exact proxy/PAC/bypass restoration",
                   flush=True)
+        verify_conflicting_writers(executable, environment, processes)
+        verify_cleanup_after_windows_disables_proxy(executable, environment, processes)
+        emergency_restore(saved)
     finally:
         for process in processes:
             with contextlib.suppress(Exception):
