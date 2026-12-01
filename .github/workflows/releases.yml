@@ -32,10 +32,10 @@ jobs:
       - name: Install project toolchain
         shell: pwsh
         run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
-      - name: Build Windows installer and core seed
+      - name: Build Windows installer
         shell: pwsh
         env:
-          BLAZER_WINDOWS_ENGINE_ARCHIVE_URL: ${{ vars.BLAZER_WINDOWS_ENGINE_ARCHIVE_URL }}
+          BLAZER_WINDOWS_CORE_SETUP_URL: ${{ vars.BLAZER_WINDOWS_CORE_SETUP_URL }}
         run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
       - name: Preserve Windows release bytes for retry
         id: package
@@ -43,7 +43,6 @@ jobs:
         with:
           name: blazer-windows-release-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64.zip
             ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-setup.exe
             ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-update.json
           if-no-files-found: error
@@ -68,12 +67,12 @@ jobs:
           persist-credentials: false
       - name: Install project toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Build Linux client with the approved core identity
+      - name: Install native package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev rpm
+      - name: Build Linux client and native installers
         shell: pwsh
-        env:
-          BLAZER_LINUX_CORE_URL: ${{ vars.BLAZER_LINUX_CORE_URL }}
-          BLAZER_LINUX_CORE_SHA256: ${{ vars.BLAZER_LINUX_CORE_SHA256 }}
-          BLAZER_LINUX_CORE_VERSION: ${{ vars.BLAZER_LINUX_CORE_VERSION }}
         run: ./scripts/release-github.ps1 -Stage Build -Platform linux-x86_64
       - name: Preserve Linux release bytes for retry
         id: package
@@ -81,9 +80,10 @@ jobs:
         with:
           name: blazer-linux-release-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64.bin
-            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-blazecore.tar.gz
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64.deb
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64.rpm
             ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-update.json
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-rpm-update.json
           if-no-files-found: error
           retention-days: 2
           compression-level: 0

@@ -206,11 +206,12 @@ Nightly и Stable как каналы выпуска и выбирает GitHub 
 установки. iOS использует версию тега и отдельный
 номер сборки, а обновления поставляются через App Store или TestFlight.
 
-`-Configuration Release -ReleaseArchive` собирает Windows Setup из чистого checkout
+`-Configuration Release -StableInstaller` собирает Windows Setup из чистого checkout
 тега для [GitHub Releases](https://github.com/KobaProduction/Blazer/releases).
 Пуш в `main` обновляет единый выпуск [Nightly](https://github.com/KobaProduction/Blazer/releases/tag/nightly).
-Stable публикуется по тегу `vX.Y`. У каждого выпуска свой комплект Windows, Linux и
-Android из одного коммита. Номер Nightly — количество коммитов
+Stable публикуется по тегу `vX.Y`. В каждом выпуске четыре пакета из одного
+коммита и общий `updates.json`. Для Ubuntu и совместимых систем скачайте
+`.deb`, для Fedora и совместимых систем — `.rpm`. Номер Nightly — количество коммитов
 по первым родителям Git. Полный SHA отличает сборки с одинаковым `X.Y`.
 Встроенное обновление использует канал установленного клиента. Чтобы перейти
 между Nightly и Stable, вручную запустите Setup нужного канала с той же или

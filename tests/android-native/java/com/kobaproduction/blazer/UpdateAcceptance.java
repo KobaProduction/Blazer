@@ -98,7 +98,7 @@ final class UpdateAcceptance {
         String stem = "Blazer-" + identity + "-android";
         JSONObject apk = asset(stem + ".apk", tag, bytes);
         byte[] manifest = manifest(next, apk);
-        JSONObject metadata = asset(stem + "-update.json", tag, manifest);
+        JSONObject metadata = asset("updates.json", tag, manifest);
         byte[] listing = new JSONObject().put("tag_name", tag).put("draft", false).put("prerelease", next.nightly())
             .put("assets", new JSONArray().put(apk).put(metadata)).toString().getBytes(StandardCharsets.UTF_8);
         URI endpoint = URI.create(RELEASES + (next.nightly() ? "tags/nightly" : "latest"));
@@ -139,10 +139,11 @@ final class UpdateAcceptance {
 
     private static byte[] manifest(UpdateChannel build, JSONObject apk) throws Exception {
         JSONObject packageMetadata = new JSONObject().put("name", apk.getString("name"))
-            .put("size", apk.getLong("size")).put("sha256", apk.getString("digest").substring(7));
-        return new JSONObject().put("schema", 2).put("channel", build.name()).put("platform", "android")
+            .put("size", apk.getLong("size")).put("sha256", apk.getString("digest").substring(7))
+            .put("version_code", build.versionCode());
+        return new JSONObject().put("schema", 3).put("channel", build.name())
             .put("sequence", build.sequence()).put("version", build.version()).put("commit", build.commit())
-            .put("version_code", build.versionCode()).put("package", packageMetadata)
+            .put("packages", new JSONObject().put("android", packageMetadata))
             .toString().getBytes(StandardCharsets.UTF_8);
     }
 
@@ -253,34 +254,29 @@ final class UpdateAcceptance {
 
     private static void checkSelection() throws Exception {
         var assets = new JSONArray()
-            .put(asset(NIGHTLY + "-update.json", "uploaded"))
-            .put(asset(NIGHTLY + ".apk", "uploaded"))
-            .put(asset("Blazer-nightly-cccccccccccc-12-android-update.json", "uploaded"))
-            .put(asset("Blazer-nightly-cccccccccccc-12-android.apk", "starter"));
-        require(UpdateFeed.select(assets, "nightly", true).apk().name().equals(NIGHTLY + ".apk"));
-        assets.put(asset("Blazer-nightly-dddddddddddd-12-android-update.json", "uploaded"));
-        reject(() -> UpdateFeed.select(assets, "nightly", true));
+            .put(asset("updates.json", "uploaded"))
+            .put(asset("updates.json.pending", "uploaded"))
+            .put(asset(NIGHTLY + ".apk", "uploaded"));
+        require(UpdateFeed.select(assets, "nightly").name().equals("updates.json"));
+        assets.put(asset("updates.json", "uploaded"));
+        reject(() -> UpdateFeed.select(assets, "nightly"));
     }
 
     private static void checkManifest() throws Exception {
-        var assets = new JSONArray().put(asset(NIGHTLY + "-update.json", "uploaded"))
-            .put(asset(NIGHTLY + ".apk", "uploaded"));
-        UpdateFeed.Pair pair = UpdateFeed.select(assets, "nightly", true);
+        var assets = new JSONArray().put(asset(NIGHTLY + ".apk", "uploaded"));
         String json = String.format(java.util.Locale.ROOT, """
-            {"schema":2,"channel":"nightly","sequence":11,"version":"0.1","commit":"%s",
-             "platform":"android","version_code":1003,
-             "package":{"name":"%s.apk","size":3,"sha256":"%s"}}
+            {"schema":3,"channel":"nightly","sequence":11,"version":"0.1","commit":"%s",
+             "packages":{"android":{"name":"%s.apk","size":3,"sha256":"%s","version_code":1003}}}
             """, COMMIT, NIGHTLY, DIGEST);
-        UpdateFeed.Release release = UpdateFeed.readManifest(UpdateFeed.parseManifest(json), pair, "nightly", "nightly");
+        UpdateFeed.Release release = UpdateFeed.readManifest(UpdateFeed.parseManifest(json), assets, "nightly", "nightly");
         String old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         require(release.newerThan(new UpdateChannel("nightly", "github", 10, old, "0.1", 1002)));
         require(!release.newerThan(new UpdateChannel("nightly", "github", 10, old, "0.1", 1004)));
         require(!release.newerThan(new UpdateChannel("stable", "github", 10, old, "0.1", 1002)));
-        reject(() -> UpdateFeed.parseManifest(json.replace("\"schema\":2", "\"schema\":2,\"schema\":2")));
+        reject(() -> UpdateFeed.parseManifest(json.replace("\"schema\":3", "\"schema\":3,\"schema\":3")));
         reject(() -> UpdateFeed.readManifest(UpdateFeed.parseManifest(json.replace("\"android\"", "\"windows\"")),
-            pair, "nightly", "nightly"));
+            assets, "nightly", "nightly"));
     }
-
     private static void checkDestinationsAndBytes() throws Exception {
         URI url = URI.create(ROOT + "nightly/" + NIGHTLY + ".apk");
         require(UpdateFeed.redirect(url, "https://release-assets.githubusercontent.com/file").getScheme().equals("https"));

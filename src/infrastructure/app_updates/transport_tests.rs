@@ -7,45 +7,60 @@ const COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Publication<'a> {
-    manifest_url: String,
+    platform: Platform,
     package_url: String,
-    manifest: Vec<u8>,
     package: &'a [u8],
 }
 
 impl<'a> Publication<'a> {
     fn new(platform: Platform, channel: ReleaseChannel, package: &'a [u8]) -> Self {
-        let (key, suffix) = match platform {
-            Platform::WindowsX86_64 => ("windows-x86_64", "-setup.exe"),
-            Platform::LinuxX86_64 => ("linux-x86_64", ".bin"),
+        let prefix = match channel {
+            ReleaseChannel::Nightly => "Blazer-nightly-bbbbbbbbbbbb-18",
+            ReleaseChannel::Stable => "Blazer-0.2",
         };
-        let (channel_name, prefix) = match channel {
-            ReleaseChannel::Nightly => ("nightly", "Blazer-nightly-bbbbbbbbbbbb-18"),
-            ReleaseChannel::Stable => ("stable", "Blazer-0.2"),
-        };
-        let name = format!("{prefix}-{key}{suffix}");
+        let name = format!("{prefix}-{}{}", platform.key(), platform.package_suffix());
         let base = format!("{REPOSITORY}/releases/download/{}", tag(channel));
-        let manifest = json!({
-            "schema": 2, "version": "0.2", "channel": channel_name, "sequence": 18,
-            "commit": COMMIT, "platform": key,
-            "package": {"name": name, "size": package.len(), "sha256": sha256(package)},
-        });
         Self {
-            manifest_url: format!("{base}/{prefix}-{key}-update.json"),
+            platform,
             package_url: format!("{base}/{name}"),
-            manifest: serde_json::to_vec(&manifest).unwrap(),
             package,
         }
     }
-
-    fn assets(&self) -> [Value; 2] {
-        [
-            asset(&self.manifest_url, &self.manifest),
-            asset(&self.package_url, self.package),
-        ]
-    }
 }
 
+struct Registry {
+    url: String,
+    bytes: Vec<u8>,
+}
+
+impl Registry {
+    fn new(publications: &[&Publication<'_>], channel: ReleaseChannel) -> Self {
+        let packages: serde_json::Map<String, Value> = publications
+            .iter()
+            .map(|publication| {
+                let name = publication.package_url.rsplit('/').next().unwrap();
+                (publication.platform.key().to_owned(), json!({
+                    "name": name, "size": publication.package.len(), "sha256": sha256(publication.package),
+                }))
+            })
+            .collect();
+        let channel_name = match channel {
+            ReleaseChannel::Nightly => "nightly",
+            ReleaseChannel::Stable => "stable",
+        };
+        let manifest = json!({
+            "schema": 3, "version": "0.2", "channel": channel_name,
+            "sequence": 18, "commit": COMMIT, "packages": packages,
+        });
+        Self {
+            url: format!(
+                "{REPOSITORY}/releases/download/{}/updates.json",
+                tag(channel)
+            ),
+            bytes: serde_json::to_vec(&manifest).unwrap(),
+        }
+    }
+}
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -76,18 +91,23 @@ fn expected_endpoint(channel: ReleaseChannel) -> &'static str {
     }
 }
 
-fn release(publications: &[&Publication<'_>], channel: ReleaseChannel) -> Vec<u8> {
-    let assets: Vec<_> = publications
-        .iter()
-        .flat_map(|publication| publication.assets())
-        .collect();
+fn release(
+    publications: &[&Publication<'_>],
+    channel: ReleaseChannel,
+    registry: &Registry,
+) -> Vec<u8> {
+    let mut assets = vec![asset(&registry.url, &registry.bytes)];
+    assets.extend(
+        publications
+            .iter()
+            .map(|item| asset(&item.package_url, item.package)),
+    );
     serde_json::to_vec(&json!({
         "tag_name": tag(channel), "draft": false,
         "prerelease": channel == ReleaseChannel::Nightly, "assets": assets,
     }))
     .unwrap()
 }
-
 struct HttpFixture {
     address: SocketAddr,
     client: Client,
@@ -199,11 +219,12 @@ pub fn with_update_fixture<T>(
         ReleaseChannel::Stable
     };
     let publication = Publication::new(platform, channel, expected_bytes);
-    let feed = release(&[&publication], channel);
+    let registry = Registry::new(&[&publication], channel);
+    let feed = release(&[&publication], channel, &registry);
     HttpFixture::run(
         &[
             (expected_endpoint(channel), &feed),
-            (&publication.manifest_url, &publication.manifest),
+            (&registry.url, &registry.bytes),
             (&publication.package_url, served_bytes),
         ],
         |http| {
@@ -221,8 +242,9 @@ pub fn with_update_fixture<T>(
 fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_http() {
     for channel in [ReleaseChannel::Nightly, ReleaseChannel::Stable] {
         let windows = Publication::new(Platform::WindowsX86_64, channel, b"MZ Windows fixture");
-        let linux = Publication::new(Platform::LinuxX86_64, channel, b"\x7fELF Linux fixture");
-        let feed = release(&[&windows, &linux], channel);
+        let linux = Publication::new(Platform::LinuxX86_64, channel, b"!<arch> Linux fixture");
+        let registry = Registry::new(&[&windows, &linux], channel);
+        let feed = release(&[&windows, &linux], channel, &registry);
         let endpoint = expected_endpoint(channel);
         for (platform, publication) in [
             (Platform::WindowsX86_64, &windows),
@@ -231,7 +253,7 @@ fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_h
             HttpFixture::run(
                 &[
                     (endpoint, &feed),
-                    (&publication.manifest_url, &publication.manifest),
+                    (&registry.url, &registry.bytes),
                     (&publication.package_url, publication.package),
                 ],
                 |http| {
@@ -253,39 +275,46 @@ fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_h
 }
 
 #[test]
-fn wrong_platform_or_channel_stops_after_the_feed_get() {
+fn wrong_platform_is_not_available_and_wrong_channel_stops_before_the_registry() {
     let nightly = ReleaseChannel::Nightly;
-    let linux = Publication::new(Platform::LinuxX86_64, nightly, b"\x7fELF Linux fixture");
-    let feed = release(&[&linux], nightly);
-    for (platform, channel) in [
-        (Platform::WindowsX86_64, nightly),
-        (Platform::LinuxX86_64, ReleaseChannel::Stable),
-    ] {
-        let endpoint = expected_endpoint(channel);
-        HttpFixture::run(&[(endpoint, &feed)], |http| {
+    let linux = Publication::new(Platform::LinuxX86_64, nightly, b"!<arch> Linux fixture");
+    let registry = Registry::new(&[&linux], nightly);
+    let feed = release(&[&linux], nightly, &registry);
+    HttpFixture::run(
+        &[
+            (expected_endpoint(nightly), &feed),
+            (&registry.url, &registry.bytes),
+        ],
+        |http| {
             assert!(matches!(
-                http.check(platform, channel),
+                http.check(Platform::WindowsX86_64, nightly),
                 Ok(CheckResult::Unpublished)
             ));
-        });
-    }
+        },
+    );
+    HttpFixture::run(
+        &[(expected_endpoint(ReleaseChannel::Stable), &feed)],
+        |http| {
+            assert!(matches!(
+                http.check(Platform::LinuxX86_64, ReleaseChannel::Stable),
+                Ok(CheckResult::Unpublished)
+            ));
+        },
+    );
 }
-
 #[test]
 fn corrupt_manifest_bytes_stop_before_the_package_get() {
     let channel = ReleaseChannel::Nightly;
     let platform = Platform::WindowsX86_64;
     let publication = Publication::new(platform, channel, b"MZ Windows fixture");
-    let feed = release(&[&publication], channel);
-    let mut corrupt = publication.manifest.clone();
+    let registry = Registry::new(&[&publication], channel);
+    let feed = release(&[&publication], channel, &registry);
+    let mut corrupt = registry.bytes.clone();
     corrupt[0] = b'!';
     let endpoint = expected_endpoint(channel);
-    HttpFixture::run(
-        &[(endpoint, &feed), (&publication.manifest_url, &corrupt)],
-        |http| {
-            assert!(
-                matches!(http.check(platform, channel), Err(error) if error == "UpdateManifest: SHA-256 or size mismatch")
-            );
-        },
-    );
+    HttpFixture::run(&[(endpoint, &feed), (&registry.url, &corrupt)], |http| {
+        assert!(
+            matches!(http.check(platform, channel), Err(error) if error == "UpdateManifest: SHA-256 or size mismatch")
+        );
+    });
 }

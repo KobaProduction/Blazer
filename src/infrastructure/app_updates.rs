@@ -38,7 +38,7 @@ impl Platform {
     const fn package_suffix(self) -> &'static str {
         match self {
             Self::WindowsX86_64 => "-setup.exe",
-            Self::LinuxX86_64 => ".bin",
+            Self::LinuxX86_64 => ".deb",
         }
     }
 }
@@ -78,11 +78,6 @@ struct Asset {
     digest: Option<String>,
 }
 
-struct Candidate<'a> {
-    metadata: &'a Asset,
-    package: &'a Asset,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -91,8 +86,33 @@ struct Manifest {
     channel: String,
     sequence: u32,
     commit: String,
-    platform: String,
-    package: Package,
+    packages: Packages,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packages {
+    #[serde(rename = "windows-x86_64")]
+    windows: Option<Package>,
+    #[serde(rename = "linux-x86_64")]
+    linux: Option<Package>,
+    #[serde(rename = "linux-x86_64-rpm")]
+    _linux_rpm: Option<Package>,
+    #[serde(rename = "android")]
+    _android: Option<AndroidPackage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AndroidPackage {
+    #[serde(rename = "name")]
+    _name: String,
+    #[serde(rename = "size")]
+    _size: u64,
+    #[serde(rename = "sha256")]
+    _sha256: String,
+    #[serde(rename = "version_code")]
+    _version_code: u32,
 }
 
 #[derive(Deserialize)]
@@ -179,20 +199,20 @@ fn check_with_transport(
         let Some(release) = read_release(get_release(url.clone())?)? else {
             return Ok(CheckResult::Unpublished);
         };
-        let Some(candidate) = select_candidate(&release, installed.channel, platform)? else {
+        let Some(metadata) = select_metadata(&release, installed.channel)? else {
             return Ok(CheckResult::Unpublished);
         };
-        let response = get_asset(&candidate.metadata.browser_download_url, CHECK_TIMEOUT)?;
+        let response = get_asset(&metadata.browser_download_url, CHECK_TIMEOUT)?;
         if response.status() == StatusCode::NOT_FOUND && retry_manifest {
             retry_manifest = false;
             std::thread::sleep(PROPAGATION_DELAY);
             continue;
         }
         let bytes = read_response(response, MAX_MANIFEST_BYTES)?;
-        verify_metadata(candidate.metadata, &bytes)?;
+        verify_metadata(metadata, &bytes)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| "UpdateManifest: invalid JSON")?;
-        return evaluate(&release, manifest, candidate, installed, platform);
+        return evaluate(&release, manifest, installed, platform);
     }
 }
 
@@ -237,120 +257,77 @@ fn release_channel(release: &Release) -> Result<ReleaseChannel, String> {
     }
 }
 
-fn select_candidate(
-    release: &Release,
-    channel: ReleaseChannel,
-    platform: Platform,
-) -> Result<Option<Candidate<'_>>, String> {
+fn select_metadata(release: &Release, channel: ReleaseChannel) -> Result<Option<&Asset>, String> {
     if release_channel(release)? != channel {
         return Ok(None);
     }
-    let mut candidates: Vec<_> = release
+    named_asset(release, "updates.json", MAX_MANIFEST_BYTES)
+}
+
+fn named_asset<'a>(
+    release: &'a Release,
+    name: &str,
+    limit: u64,
+) -> Result<Option<&'a Asset>, String> {
+    let mut assets = release
         .assets
         .iter()
-        .filter(|asset| asset.state != "starter")
-        .filter_map(|asset| {
-            metadata_order(&asset.name, release, platform).map(|sequence| (sequence, asset))
-        })
-        .collect();
-    candidates.sort_unstable_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
-    let mut candidates = candidates.into_iter().peekable();
-    while let Some((sequence, metadata)) = candidates.next() {
-        if candidates
-            .peek()
-            .is_some_and(|candidate| candidate.0 == sequence)
-        {
-            return Err("UpdateFeed: ambiguous manifest sequence".into());
-        }
-        validate_asset(metadata, &release.tag_name, MAX_MANIFEST_BYTES)?;
-        if let Some(package) = matching_package(release, metadata, platform)? {
-            return Ok(Some(Candidate { metadata, package }));
-        }
-        if channel == ReleaseChannel::Stable {
-            return Err("UpdateManifest: expected one uploaded package asset".into());
-        }
+        .filter(|asset| asset.name == name && asset.state != "starter");
+    let Some(asset) = assets.next() else {
+        return Ok(None);
+    };
+    if assets.next().is_some() {
+        return Err("UpdateFeed: duplicate release asset".into());
     }
-    Ok(None)
+    validate_asset(asset, &release.tag_name, limit)?;
+    Ok(Some(asset))
 }
 
 fn matching_package<'a>(
     release: &'a Release,
-    metadata: &Asset,
+    manifest: &Manifest,
+    package: &Package,
     platform: Platform,
-) -> Result<Option<&'a Asset>, String> {
-    let stem = metadata
-        .name
-        .strip_suffix("-update.json")
-        .ok_or("UpdateManifest: invalid manifest asset name")?;
-    let name = format!("{stem}{}", platform.package_suffix());
-    let mut matches = release
-        .assets
-        .iter()
-        .filter(|asset| asset.name == name && asset.state != "starter");
-    let Some(asset) = matches.next() else {
-        return Ok(None);
+    channel: ReleaseChannel,
+) -> Result<&'a Asset, String> {
+    let platform_key = platform.key();
+    let stem = if channel == ReleaseChannel::Nightly {
+        format!(
+            "Blazer-nightly-{}-{}-{platform_key}",
+            &manifest.commit[..12],
+            manifest.sequence
+        )
+    } else {
+        format!("Blazer-{}-{platform_key}", manifest.version)
     };
-    if matches.next().is_some() {
-        return Err("UpdateManifest: ambiguous package asset".into());
+    if package.name != format!("{stem}{}", platform.package_suffix()) {
+        return Err("UpdateManifest: build and asset names differ".into());
     }
-    validate_asset(asset, &release.tag_name, MAX_PACKAGE_BYTES)?;
-    Ok(Some(asset))
-}
-
-fn metadata_order(name: &str, release: &Release, platform: Platform) -> Option<u32> {
-    let platform = platform.key();
-    if release.tag_name != "nightly" {
-        let version = release.tag_name.strip_prefix('v')?;
-        ReleaseVersion::parse(version)?;
-        return (name == format!("Blazer-{version}-{platform}-update.json")).then_some(1);
-    }
-    let identity = name
-        .strip_prefix("Blazer-nightly-")?
-        .strip_suffix(&format!("-{platform}-update.json"))?;
-    let (commit, sequence) = identity.split_once('-')?;
-    if commit.len() != 12
-        || !commit
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    let asset = named_asset(release, &package.name, MAX_PACKAGE_BYTES)?
+        .ok_or("UpdateManifest: matching package is absent")?;
+    if asset.size != package.size
+        || asset.digest.as_deref() != Some(&format!("sha256:{}", package.sha256))
     {
-        return None;
+        return Err("UpdateManifest: package digest or size differs from GitHub".into());
     }
-    let parsed: u32 = sequence.parse().ok()?;
-    (parsed > 0 && parsed <= i32::MAX as u32 && parsed.to_string() == sequence).then_some(parsed)
+    Ok(asset)
 }
 
 fn evaluate(
     release: &Release,
     manifest: Manifest,
-    candidate: Candidate<'_>,
     installed: &Installed,
     platform: Platform,
 ) -> Result<CheckResult, String> {
     let identity = manifest_identity(&manifest, release)?;
-    let platform = platform.key();
-    if manifest.platform != platform {
-        return Err("UpdateManifest: platform mismatch".into());
-    }
-    let stem = if identity.channel == ReleaseChannel::Nightly {
-        format!(
-            "Blazer-nightly-{}-{}-{platform}",
-            &manifest.commit[..12],
-            manifest.sequence
-        )
-    } else {
-        format!("Blazer-{}-{platform}", manifest.version)
+    let package = match platform {
+        Platform::WindowsX86_64 => manifest.packages.windows.as_ref(),
+        Platform::LinuxX86_64 => manifest.packages.linux.as_ref(),
     };
-    let asset = candidate.package;
-    if candidate.metadata.name != format!("{stem}-update.json")
-        || manifest.package.name != asset.name
-    {
-        return Err("UpdateManifest: build and asset names differ".into());
-    }
-    if asset.size != manifest.package.size
-        || asset.digest.as_deref() != Some(&format!("sha256:{}", manifest.package.sha256))
-    {
-        return Err("UpdateManifest: package digest or size differs from GitHub".into());
-    }
+    let Some(package) = package else {
+        return Ok(CheckResult::Unpublished);
+    };
+    let asset = matching_package(release, &manifest, package, platform, identity.channel)?;
     if !identity.is_update_for(
         installed.version,
         installed.channel,
@@ -370,10 +347,9 @@ fn evaluate(
         name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size: asset.size,
-        sha256: manifest.package.sha256,
+        sha256: package.sha256.clone(),
     }))
 }
-
 fn notes_for_build<'a>(release: &'a Release, manifest: &Manifest) -> Option<&'a str> {
     let body = release.body.as_deref()?;
     if release.tag_name == "nightly" {
@@ -404,7 +380,7 @@ fn manifest_identity(manifest: &Manifest, release: &Release) -> Result<ReleaseId
         }
         _ => return Err("UpdateManifest: channel mismatch".into()),
     };
-    if manifest.schema != 2 {
+    if manifest.schema != 3 {
         return Err("UpdateManifest: unsupported schema".into());
     }
     Ok(ReleaseIdentity {
@@ -580,20 +556,22 @@ mod tests {
             }),
             assets: vec![
                 uploaded_asset(tag, name.clone(), &digest),
-                uploaded_asset(tag, format!("{stem}-update.json"), &digest),
+                uploaded_asset(tag, "updates.json".into(), &digest),
             ],
         };
         let manifest = Manifest {
-            schema: 2,
+            schema: 3,
             version: "0.1".into(),
             channel: channel.into(),
             sequence: 11,
             commit,
-            platform: "windows-x86_64".into(),
-            package: Package {
-                name,
-                size: 100,
-                sha256: digest,
+            packages: Packages {
+                windows: Some(Package {
+                    name,
+                    size: 100,
+                    sha256: digest,
+                }),
+                ..Packages::default()
             },
         };
         let installed = Installed {
@@ -619,174 +597,53 @@ mod tests {
         manifest: Manifest,
         installed: &Installed,
     ) -> Result<CheckResult, String> {
-        let channel = if manifest.channel == "nightly" {
-            ReleaseChannel::Nightly
-        } else {
-            ReleaseChannel::Stable
-        };
-        let candidate =
-            windows_candidate(release, channel)?.ok_or("test fixture missing assets")?;
-        evaluate(
-            release,
-            manifest,
-            candidate,
-            installed,
-            Platform::WindowsX86_64,
-        )
+        evaluate(release, manifest, installed, Platform::WindowsX86_64)
     }
 
     fn windows_candidate(
         release: &Release,
         channel: ReleaseChannel,
-    ) -> Result<Option<Candidate<'_>>, String> {
-        select_candidate(release, channel, Platform::WindowsX86_64)
+    ) -> Result<Option<&Asset>, String> {
+        select_metadata(release, channel)
     }
-
     #[test]
-    fn mixed_release_selects_only_the_requested_platform() {
+    fn one_registry_selects_only_the_requested_platform() {
         let (mut release, mut manifest, installed) = fixture(true);
-        let linux = manifest
-            .package
-            .name
-            .replace("-windows-x86_64-setup.exe", "-linux-x86_64.bin");
-        let apk = linux.replace("-linux-x86_64.bin", "-android.apk");
-        for (payload, suffix) in [(&linux, ".bin"), (&apk, ".apk")] {
-            let stem = payload.strip_suffix(suffix).unwrap();
-            release.assets.extend([
-                uploaded_asset("nightly", payload.to_string(), &manifest.package.sha256),
-                uploaded_asset(
-                    "nightly",
-                    format!("{stem}-update.json"),
-                    &manifest.package.sha256,
-                ),
-            ]);
-        }
-        let channel = ReleaseChannel::Nightly;
-        let selected = windows_candidate(&release, channel).unwrap().unwrap();
-        assert_eq!(selected.package.name, manifest.package.name);
-        let selected = select_candidate(&release, channel, Platform::LinuxX86_64)
-            .unwrap()
-            .unwrap();
-        assert_eq!(selected.package.name, linux);
-        assert_eq!(
-            evaluate(
-                &release,
-                fixture(true).1,
-                selected,
-                &installed,
-                Platform::LinuxX86_64
-            )
-            .err()
-            .as_deref(),
-            Some("UpdateManifest: platform mismatch")
-        );
-        manifest.platform = "linux-x86_64".into();
-        manifest.package.name = linux.clone();
-        let selected = select_candidate(&release, channel, Platform::LinuxX86_64)
-            .unwrap()
-            .unwrap();
-        let CheckResult::Available(update) = evaluate(
-            &release,
-            manifest,
-            selected,
-            &installed,
-            Platform::LinuxX86_64,
-        )
-        .unwrap() else {
-            panic!("expected Linux Nightly update");
-        };
-        assert_eq!(update.name, linux);
-    }
-
-    fn nightly_assets(short_commit: char, sequence: u32) -> [Asset; 2] {
-        let commit: String = std::iter::repeat_n(short_commit, 12).collect();
-        let stem = format!("Blazer-nightly-{commit}-{sequence}-windows-x86_64");
-        let digest = "c".repeat(64);
-        [
-            uploaded_asset("nightly", format!("{stem}-setup.exe"), &digest),
-            uploaded_asset("nightly", format!("{stem}-update.json"), &digest),
-        ]
-    }
-
-    fn mark_starter(asset: &mut Asset) {
-        asset.state = "starter".into();
-        asset.size = 0;
-        asset.digest = None;
+        let name = "Blazer-nightly-bbbbbbbbbbbb-11-linux-x86_64.deb".to_owned();
+        let digest = "d".repeat(64);
+        release
+            .assets
+            .push(uploaded_asset("nightly", name.clone(), &digest));
+        manifest.packages.linux = Some(Package {
+            name: name.clone(),
+            size: 100,
+            sha256: digest,
+        });
+        let result = evaluate(&release, manifest, &installed, Platform::LinuxX86_64).unwrap();
+        assert!(matches!(result, CheckResult::Available(asset) if asset.name == name));
     }
 
     #[test]
-    fn nightly_keeps_previous_complete_pair_until_successor_is_uploaded() {
-        let (mut release, manifest, installed) = fixture(true);
-        let [setup, metadata] = nightly_assets('c', 12);
-        release.assets.push(metadata);
-        let channel = ReleaseChannel::Nightly;
-        assert_eq!(
-            windows_candidate(&release, channel)
-                .unwrap()
-                .unwrap()
-                .package
-                .name,
-            manifest.package.name
-        );
-        release.assets.insert(0, setup);
-        mark_starter(&mut release.assets[0]);
-        assert_eq!(
-            windows_candidate(&release, channel)
-                .unwrap()
-                .unwrap()
-                .package
-                .name,
-            manifest.package.name
-        );
-        let [setup, mut metadata] = nightly_assets('c', 12);
-        release.assets[0] = setup;
-        mark_starter(&mut metadata);
-        *release.assets.last_mut().unwrap() = metadata;
-        let mut installed = installed;
-        installed.build = BuildIdentity::parse(&manifest.commit, manifest.sequence);
-        assert!(matches!(
-            evaluate_fixture(&release, manifest, &installed),
-            Ok(CheckResult::Current)
-        ));
-
-        let [_, metadata] = nightly_assets('c', 12);
-        *release.assets.last_mut().unwrap() = metadata;
-        release.assets.reverse();
-        let selected = windows_candidate(&release, channel).unwrap().unwrap();
-        assert!(selected.package.name.contains("-12-windows-"));
-        assert!(selected.metadata.name.contains("-12-windows-"));
-    }
-
-    #[test]
-    fn nightly_rejects_conflicting_uploaded_pairs() {
-        for same_sequence_commit in ['b', 'c'] {
-            let (mut release, _, _) = fixture(true);
-            let [_, duplicate] = nightly_assets(same_sequence_commit, 11);
-            release.assets.push(duplicate);
-            assert!(windows_candidate(&release, ReleaseChannel::Nightly).is_err());
-        }
+    fn nightly_ignores_staged_registries_and_rejects_duplicate_final_registry() {
         let (mut release, _, _) = fixture(true);
-        let [duplicate, mut starter] = nightly_assets('b', 11);
-        mark_starter(&mut starter);
-        release.assets.push(starter);
-        assert!(
+        let digest = "a".repeat(64);
+        release.assets.push(uploaded_asset(
+            "nightly",
+            "updates.json.pending".into(),
+            &digest,
+        ));
+        assert_eq!(
             windows_candidate(&release, ReleaseChannel::Nightly)
                 .unwrap()
-                .is_some()
+                .unwrap()
+                .name,
+            "updates.json"
         );
-        release.assets.push(duplicate);
+        release
+            .assets
+            .push(uploaded_asset("nightly", "updates.json".into(), &digest));
         assert!(windows_candidate(&release, ReleaseChannel::Nightly).is_err());
     }
-
-    #[test]
-    fn nightly_does_not_fall_back_from_invalid_uploaded_metadata() {
-        let (mut release, _, _) = fixture(true);
-        let [setup, mut metadata] = nightly_assets('c', 12);
-        metadata.digest = None;
-        release.assets.extend([setup, metadata]);
-        assert!(windows_candidate(&release, ReleaseChannel::Nightly).is_err());
-    }
-
     #[test]
     fn nightly_notes_match_the_selected_full_commit_and_sequence() {
         let (mut release, manifest, installed) = fixture(true);
@@ -865,7 +722,7 @@ mod tests {
         release.assets[0].browser_download_url = "https://example.invalid/setup.exe".into();
         assert!(evaluate_fixture(&release, manifest, &installed).is_err());
         let (release, mut manifest, installed) = fixture(true);
-        manifest.package.sha256 = "c".repeat(64);
+        manifest.packages.windows.as_mut().unwrap().sha256 = "c".repeat(64);
         assert!(evaluate_fixture(&release, manifest, &installed).is_err());
         let (release, mut manifest, installed) = fixture(true);
         manifest.commit = "B".repeat(40);
@@ -874,10 +731,10 @@ mod tests {
         release.tag_name = "v0.1".into();
         assert!(evaluate_fixture(&release, manifest, &installed).is_err());
         let (release, mut manifest, installed) = fixture(true);
-        manifest.package.name = "../setup.exe".into();
+        manifest.packages.windows.as_mut().unwrap().name = "../setup.exe".into();
         assert!(evaluate_fixture(&release, manifest, &installed).is_err());
         let (release, mut manifest, installed) = fixture(true);
-        manifest.package.size += 1;
+        manifest.packages.windows.as_mut().unwrap().size += 1;
         assert!(evaluate_fixture(&release, manifest, &installed).is_err());
     }
 

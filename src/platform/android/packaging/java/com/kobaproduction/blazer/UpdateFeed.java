@@ -15,8 +15,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.Locale;
 import java.util.function.LongConsumer;
 import java.util.regex.Pattern;
@@ -33,8 +31,6 @@ final class UpdateFeed {
     private static final long MAX_MANIFEST = 16 * 1024;
     private static final long MAX_APK = 256L * 1024 * 1024;
     private static final Pattern DIGEST = Pattern.compile("[a-f0-9]{64}");
-    private static final Pattern NIGHTLY_MANIFEST = Pattern.compile(
-        "Blazer-nightly-[a-f0-9]{12}-([1-9][0-9]{0,9})-android-update\\.json");
     private static final OpenConnection GITHUB = url -> (HttpsURLConnection) url.toURL().openConnection();
 
     @FunctionalInterface
@@ -57,9 +53,6 @@ final class UpdateFeed {
         }
     }
     record Check(Release update, boolean unpublished) {}
-    private record NamedManifest(JSONObject entry, int sequence) {}
-    record Pair(Asset manifest, Asset apk) {}
-
     static Check check(UpdateChannel installed) throws IOException, JSONException, InterruptedException {
         return check(installed, GITHUB);
     }
@@ -87,10 +80,11 @@ final class UpdateFeed {
         }
         String tag = string(listing, "tag_name");
         validateRelease(listing, tag, installed.nightly());
-        Pair pair = select(listing.getJSONArray("assets"), tag, installed.nightly());
-        if (pair == null) return new Check(null, true);
-        JSONObject manifest = readJson(pair.manifest.url, pair.manifest, deadline, connection);
-        Release release = readManifest(manifest, pair, tag, installed.name());
+        JSONArray assets = listing.getJSONArray("assets");
+        Asset registry = select(assets, tag);
+        if (registry == null) return new Check(null, true);
+        JSONObject manifest = readJson(registry.url, registry, deadline, connection);
+        Release release = readManifest(manifest, assets, tag, installed.name());
         return new Check(release.newerThan(installed) ? release : null, false);
     }
 
@@ -103,54 +97,21 @@ final class UpdateFeed {
         }
     }
 
-    static Pair select(JSONArray assets, String tag, boolean nightly) throws IOException, JSONException {
-        var candidates = candidates(assets, tag, nightly);
-        for (int i = 0; i < candidates.size(); i++) {
-            NamedManifest current = candidates.get(i);
-            if (i + 1 < candidates.size() && current.sequence == candidates.get(i + 1).sequence) {
-                throw new IOException("UpdateFeed: ambiguous manifest sequence");
-            }
-            Asset manifest = asset(current.entry, tag, MAX_MANIFEST);
-            String apkName = manifest.name.substring(0, manifest.name.length() - "-update.json".length()) + ".apk";
-            Asset apk = findApk(assets, tag, apkName);
-            if (apk != null) return new Pair(manifest, apk);
-            if (!nightly) throw new IOException("UpdateFeed: matching APK is absent");
-        }
-        return null;
+    static Asset select(JSONArray assets, String tag) throws IOException, JSONException {
+        return findAsset(assets, tag, "updates.json", MAX_MANIFEST);
     }
 
-    private static ArrayList<NamedManifest> candidates(JSONArray assets, String tag, boolean nightly)
+    private static Asset findAsset(JSONArray assets, String tag, String name, long maximum)
         throws IOException, JSONException {
-        var result = new ArrayList<NamedManifest>();
+        Asset match = null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject entry = assets.getJSONObject(i);
-            if ("starter".equals(entry.optString("state"))) continue;
-            int sequence = manifestSequence(string(entry, "name"), tag, nightly);
-            if (sequence > 0) result.add(new NamedManifest(entry, sequence));
+            if (!name.equals(entry.optString("name")) || "starter".equals(entry.optString("state"))) continue;
+            if (match != null) throw new IOException("UpdateFeed: duplicate release asset");
+            match = asset(entry, tag, maximum);
         }
-        result.sort(Comparator.comparingInt(NamedManifest::sequence).reversed());
-        return result;
+        return match;
     }
-
-    private static int manifestSequence(String name, String tag, boolean nightly) {
-        if (!nightly) return name.equals("Blazer-" + tag.substring(1) + "-android-update.json") ? 1 : 0;
-        var match = NIGHTLY_MANIFEST.matcher(name);
-        if (!match.matches()) return 0;
-        long sequence = Long.parseLong(match.group(1));
-        return sequence <= Integer.MAX_VALUE ? (int) sequence : 0;
-    }
-
-    private static Asset findApk(JSONArray assets, String tag, String apkName) throws IOException, JSONException {
-        Asset apk = null;
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject entry = assets.getJSONObject(i);
-            if (!apkName.equals(entry.optString("name")) || "starter".equals(entry.optString("state"))) continue;
-            if (apk != null) throw new IOException("UpdateFeed: duplicate APK");
-            apk = asset(entry, tag, MAX_APK);
-        }
-        return apk;
-    }
-
     private static Asset asset(JSONObject entry, String tag, long maximum) throws IOException, JSONException {
         String name = string(entry, "name");
         String url = string(entry, "browser_download_url");
@@ -165,29 +126,29 @@ final class UpdateFeed {
         return new Asset(name, URI.create(url), size, digest.substring(7));
     }
 
-    static Release readManifest(JSONObject data, Pair pair, String tag, String channel)
+    static Release readManifest(JSONObject data, JSONArray assets, String tag, String channel)
         throws IOException, JSONException {
-        if (data.length() != 8 || number(data, "schema") != 2
-            || !"android".equals(string(data, "platform")) || !channel.equals(string(data, "channel"))) {
-            throw new IOException("UpdateManifest: schema, platform or channel mismatch");
+        if (data.length() != 6 || number(data, "schema") != 3 || !channel.equals(string(data, "channel"))) {
+            throw new IOException("UpdateManifest: schema or channel mismatch");
         }
+        JSONObject apkMetadata = data.getJSONObject("packages").getJSONObject("android");
         String version = string(data, "version");
         String commit = string(data, "commit");
         long sequence = number(data, "sequence");
-        long code = number(data, "version_code");
+        long code = number(apkMetadata, "version_code");
         validateIdentity(version, commit, sequence, code);
         String stem = channel.equals("nightly")
             ? "Blazer-nightly-" + commit.substring(0, 12) + "-" + sequence + "-android"
             : "Blazer-" + version + "-android";
-        if (!pair.manifest.name.equals(stem + "-update.json") || !pair.apk.name.equals(stem + ".apk")
-            || (channel.equals("stable") && !tag.equals("v" + version))) {
+        if (channel.equals("stable") && !tag.equals("v" + version)) {
             throw new IOException("UpdateManifest: build identity differs from release");
         }
-        validatePackage(data.getJSONObject("package"), pair.apk);
-        return new Release(version, channel, (int) sequence, commit, (int) code, pair.apk,
+        Asset apk = findAsset(assets, tag, stem + ".apk", MAX_APK);
+        if (apk == null) throw new IOException("UpdateManifest: matching APK is absent");
+        validatePackage(apkMetadata, apk);
+        return new Release(version, channel, (int) sequence, commit, (int) code, apk,
             REPOSITORY + "/releases/tag/" + tag);
     }
-
     private static void validateIdentity(String version, String commit, long sequence, long code) throws IOException {
         if (!UpdateChannel.validVersion(version) || !commit.matches("[a-f0-9]{40}")
             || sequence <= 0 || sequence > Integer.MAX_VALUE || code <= 0 || code > UpdateChannel.MAX_VERSION_CODE) {
@@ -196,7 +157,7 @@ final class UpdateFeed {
     }
 
     private static void validatePackage(JSONObject metadata, Asset apk) throws IOException, JSONException {
-        if (metadata.length() != 3 || !apk.name.equals(string(metadata, "name"))
+        if (metadata.length() != 4 || !apk.name.equals(string(metadata, "name"))
             || apk.size != number(metadata, "size") || !apk.sha256.equals(string(metadata, "sha256"))) {
             throw new IOException("UpdateManifest: APK identity, size or digest differs from GitHub");
         }
@@ -232,13 +193,13 @@ final class UpdateFeed {
 
     static JSONObject parseManifest(String text) throws IOException, JSONException {
         try (var reader = new JsonReader(new StringReader(text))) {
-            JSONObject result = readManifestObject(reader, true);
+            JSONObject result = readManifestObject(reader, 0);
             if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("UpdateManifest: extra JSON");
             return result;
         }
     }
 
-    private static JSONObject readManifestObject(JsonReader reader, boolean root) throws IOException, JSONException {
+    private static JSONObject readManifestObject(JsonReader reader, int depth) throws IOException, JSONException {
         var data = new JSONObject();
         reader.beginObject();
         while (reader.hasNext()) {
@@ -246,8 +207,10 @@ final class UpdateFeed {
             if (data.has(name)) throw new IOException("UpdateManifest: duplicate JSON key");
             Object value = switch (reader.peek()) {
                 case BEGIN_OBJECT -> {
-                    if (!root || !"package".equals(name)) throw new IOException("UpdateManifest: unexpected JSON object");
-                    yield readManifestObject(reader, false);
+                    if (depth > 1 || (depth == 0 && !"packages".equals(name))) {
+                        throw new IOException("UpdateManifest: unexpected JSON object");
+                    }
+                    yield readManifestObject(reader, depth + 1);
                 }
                 case STRING -> reader.nextString();
                 case NUMBER -> Long.parseLong(reader.nextString());

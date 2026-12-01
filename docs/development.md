@@ -23,8 +23,7 @@ unsafe внутри third-party GUI/SDK dependencies.
 Проверки выполняются локально, включая обязательный pre-push.
 GitHub Actions собирает релизные пакеты Windows, Linux и Android. Пуш в `main`
 обновляет prerelease `nightly`, пуш тега `vX.Y` выпускает Stable.
-Издатель проверяет комплекты всех платформ перед публикацией. Внутренний Windows ZIP
-сохраняется как источник закреплённого ядра следующей сборки, не как updater.
+Издатель проверяет пакеты всех платформ и формирует один `updates.json` для выпуска.
 Compiler NSIS 3.13 загружается только по закреплённому SHA-256;
 локально переиспользуется существующая установка. Контракт и приёмка:
 [Windows installation](windows-installation.md).
@@ -33,12 +32,13 @@ Immutable Setup требует чистого checkout; стабильный в�
 `build-windows.ps1 -Configuration Release -DevelopmentInstaller`: артефакт
 с текущим клиентом блокирует установку до UAC/SCM и не является релизом.
 
-Для первого Nightly укажите Windows-пакет BlazeCore через
-`BLAZER_WINDOWS_ENGINE_ARCHIVE_URL`. Следующие Nightly могут брать его из предыдущего
-выпуска. Для Android и Linux Nightly сборщик компилирует BlazeCore из коммита,
+Для первого выпуска или смены закреплённого ядра Windows задайте URL установщика
+с нужным ядром через `BLAZER_WINDOWS_CORE_SETUP_URL`. Последующие сборки извлекают
+ядро и лицензии из опубликованного Windows Setup. Для Android и Linux сборщик компилирует BlazeCore из коммита,
 указанного в [`scripts/blazecore-source.ps1`](../scripts/blazecore-source.ps1).
-Для Linux Stable предусмотрены `BLAZER_LINUX_CORE_URL`, `BLAZER_LINUX_CORE_SHA256`
-и `BLAZER_LINUX_CORE_VERSION`.
+Упаковщик Linux [`scripts/build-linux-packages.sh`](../scripts/build-linux-packages.sh)
+собирает `.deb` и `.rpm` для x86-64. Оба пакета содержат клиент, закреплённый
+BlazeCore, лицензии и пункт меню.
 Отдельные ключи Android Stable и Nightly задаются четырьмя секретами GitHub Actions:
 
 | Секрет | Значение |

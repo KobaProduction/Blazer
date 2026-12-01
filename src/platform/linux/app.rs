@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use client_core::{ClientHandle, SubscriptionRefreshMode};
 use client_ui::{BlazerView, UiHost};
 use eframe::egui;
+use vpn_application::APP_NIGHTLY;
 use vpn_infrastructure::client_engine::{BlazeCoreProcess, TrustedEngineSpec};
 use vpn_presentation::Controller;
 use vpn_presentation::localization::{self, Key, Locale};
@@ -14,26 +15,30 @@ use vpn_presentation::model::error_key;
 use vpn_presentation::session::ClientError;
 
 use crate::catalog::LinuxCatalogProtection;
-use crate::updates::{self, Restart};
+use crate::updates;
 
 #[cfg(test)]
 mod tests;
 
+const APP_ID: &str = if APP_NIGHTLY {
+    "blazer-nightly"
+} else {
+    "blazer"
+};
+
 pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let restart = Restart::default();
-    let update_restart = restart.clone();
     let icon = eframe::icon_data::from_png_bytes(client_ui::BLAZER_ICON_PNG)
         .expect("Blazer window icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("blazer")
+            .with_app_id(APP_ID)
             .with_inner_size([1014.0, 880.0])
             .with_min_inner_size([360.0, 420.0])
             .with_icon(icon),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         localization::text(Locale::Russian, Key::AppName),
         options,
         Box::new(move |creation| {
@@ -43,7 +48,7 @@ pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             })?;
             let host = UiHost {
                 device_info: Some(format!("Linux ({})", std::env::consts::ARCH)),
-                app_updates: updates::controls(context, update_restart),
+                app_updates: updates::controls(context),
                 ..Default::default()
             };
             let mut view = BlazerView::new(context, controller, host);
@@ -52,9 +57,7 @@ pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(Box::new(NativeView(view)))
         }),
-    );
-    restart.finish(result.is_ok())?;
-    result?;
+    )?;
     Ok(())
 }
 
@@ -99,7 +102,7 @@ fn data_directory() -> Result<PathBuf, ClientError> {
         .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))
         .ok_or(unavailable)?;
     fs::create_dir_all(&base).map_err(|_| unavailable)?;
-    let directory = base.join("blazer");
+    let directory = base.join(APP_ID);
     match DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

@@ -15,17 +15,14 @@ client-ui.workspace = true
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 getrandom = "=0.4.3"
 nix = { version = "=0.31.4", default-features = false, features = ["process"] }
-rustix = { version = "=1.1.6", features = ["fs", "process"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-tokio-crypto-rust"] }
 sha2.workspace = true
 tokio.workspace = true
 client-core.workspace = true
+vpn-application.workspace = true
 vpn-infrastructure.workspace = true
 vpn-presentation.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-vpn-infrastructure = { workspace = true, features = ["update-test-support"] }
 
 [lints]
 workspace = true
