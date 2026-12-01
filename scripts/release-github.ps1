@@ -307,7 +307,7 @@ function Test-MainHead {
 
 function Write-NightlyNotes {
     param([string]$PreviousCommit)
-    $notes = @("Установщик Blazer $version Nightly $sequence из ветки main. Коммит $head, последовательность $sequence.",
+    $notes = @("Установщик Blazer $nightlyTitle из ветки main. Коммит $head, последовательность $sequence.",
         '', "[Исходный коммит]($githubUrl/commit/$head).",
         'Windows Setup, Linux x86_64 и подписанный Android APK.')
     if ($PreviousCommit) {
@@ -336,14 +336,14 @@ function Complete-Nightly {
 
     $notes = Write-NightlyNotes $PreviousCommit
     Invoke-Gh @('api', '--method', 'PATCH', "repos/$repository/git/refs/tags/nightly", '-f', "sha=$head", '-F', 'force=true') | Out-Null
-    Invoke-Gh @('release', 'edit', 'nightly', '--title', "Blazer $version Nightly $sequence", '--notes', $notes,
+    Invoke-Gh @('release', 'edit', 'nightly', '--title', $nightlyTitle, '--notes', $notes,
         '--prerelease', '--latest=false', '--repo', $repository)
     try { Clear-OldNightlyAssets $Release $Packages }
     catch { Write-Warning "Nightly published. Asset cleanup can be retried: $_" }
 }
 function Open-NightlyRelease {
     Invoke-Gh @('release', 'create', 'nightly', '--target', $head, '--prerelease', '--latest=false',
-        '--title', 'Blazer Nightly', '--notes', 'Сборки появятся после проверки.', '--repo', $repository) | Out-Null
+        '--title', 'Nightly', '--notes', 'Сборки появятся после проверки.', '--repo', $repository) | Out-Null
     $release = Get-NightlyRelease
     if (-not $release) { throw 'Could not initialize the rolling Nightly prerelease.' }
     $release
@@ -415,7 +415,7 @@ function Publish-Nightly {
         $packages = @(Read-CommittedNightlyPackages $release $previous)
         $backup = Get-NamedAsset $release $manifestBackupName
         $previousCommit = if ($backup) { (Read-ReleaseManifest $backup 'nightly')['commit'] } else { '' }
-        if ($backup -or -not $release.name -or $release.name -cne "Blazer $version Nightly $sequence") {
+        if ($backup -or $release.name -cne $nightlyTitle) {
             Complete-Nightly $release $packages $previousCommit
         } else {
             Clear-OldNightlyAssets $release $packages
@@ -666,6 +666,7 @@ $changes = git -C $repo status --porcelain --untracked-files=normal
 if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Release automation requires a clean source checkout.' }
 $nightly = $env:GITHUB_REF -ceq 'refs/heads/main'
 $version = if ($nightly) { Get-WorkspaceAppVersion $repo 'blazer' } else { Get-ReleaseVersion $repo }
+$nightlyTitle = "Nightly $version.$sequence"
 if (-not $nightly -and $env:GITHUB_REF -cne "refs/tags/v$version") { throw 'The stable release must run on its vX.Y tag.' }
 $channel = if ($nightly) { 'nightly' } else { 'stable' }
 $api = "https://api.github.com/repos/$repository"

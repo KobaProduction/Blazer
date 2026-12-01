@@ -17,6 +17,10 @@ pub enum ReleaseChannel {
     Nightly,
 }
 
+pub fn nightly_version_label(version: &str, sequence: u32) -> String {
+    format!("Nightly {version}.{sequence}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildIdentity {
     pub commit: String,

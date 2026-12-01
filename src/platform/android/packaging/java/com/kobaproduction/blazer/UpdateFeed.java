@@ -43,7 +43,7 @@ final class UpdateFeed {
     record Release(String version, String channel, int sequence, String commit,
                    int versionCode, Asset apk, String url) {
         String display() {
-            return version + ("nightly".equals(channel) ? " · Nightly " + sequence : " · Stable");
+            return "nightly".equals(channel) ? "Nightly " + version + "." + sequence : version + " · Stable";
         }
 
         boolean newerThan(UpdateChannel installed) {

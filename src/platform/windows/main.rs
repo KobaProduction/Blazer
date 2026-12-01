@@ -25,7 +25,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         Some(argument) if argument == "--version" && arguments.len() == 0 => {
             attach_parent_console();
-            println!("{title} {}", vpn_application::APP_VERSION);
+            print_version(title);
         }
         Some(argument) if argument == "--cli" => {
             attach_parent_console();
@@ -50,6 +50,19 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(windows)]
+fn print_version(title: &str) {
+    use vpn_application::{APP_NIGHTLY, APP_VERSION, updates::nightly_version_label};
+
+    let sequence = option_env!("BLAZER_RELEASE_SEQUENCE").and_then(|value| value.parse().ok());
+    match (APP_NIGHTLY, sequence) {
+        (true, Some(sequence)) => {
+            println!("{title} {}", nightly_version_label(APP_VERSION, sequence))
+        }
+        _ => println!("{title} {APP_VERSION}"),
+    }
 }
 
 #[cfg(windows)]

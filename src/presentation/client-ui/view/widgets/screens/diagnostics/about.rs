@@ -1,13 +1,14 @@
 #[path = "release_notes.rs"]
 mod release_notes;
 
-use super::{
-    APP_VERSION, AppUpdateStatus, ConnectionStatus, Key, ViewFrame, divider, group, setting_row,
-};
+use std::borrow::Cow;
+
+use super::{AppUpdateStatus, ConnectionStatus, Key, ViewFrame, divider, group, setting_row};
 use crate::view::widgets::connection_controls::CONNECTION_CONTROL_WIDTH;
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, action_button};
 use crate::view::widgets::layout::modal_content_width;
 use crate::{AppBuildChannel, AppUpdates, UpdateRelease};
+use vpn_presentation::{APP_VERSION, nightly_version_label};
 
 const REPOSITORY_URL: &str = "https://github.com/KobaProduction/Blazer";
 const RELEASES_URL: &str = "https://github.com/KobaProduction/Blazer/releases";
@@ -84,22 +85,38 @@ impl ViewFrame<'_> {
     }
 
     fn about_version(&self, ui: &mut egui::Ui) {
+        let version = self.version_label();
         setting_row(ui, self.tr(Key::AboutVersion), |ui| {
-            ui.add(egui::Label::new(APP_VERSION).truncate())
-                .on_hover_text(APP_VERSION);
+            ui.add(egui::Label::new(version.as_ref()).truncate())
+                .on_hover_text(version.as_ref());
         });
         divider(ui);
         if let Some(updates) = &self.view.host.app_updates {
             let channel = match updates.build_channel {
-                AppBuildChannel::Local => self.tr(Key::AboutLocalBuild).to_owned(),
-                AppBuildChannel::Nightly { sequence } => format!("Nightly {sequence}"),
-                AppBuildChannel::Stable => "Stable".to_owned(),
+                AppBuildChannel::Local => self.tr(Key::AboutLocalBuild),
+                AppBuildChannel::Nightly { .. } => "Nightly",
+                AppBuildChannel::Stable => "Stable",
             };
             setting_row(ui, self.tr(Key::AboutBuildChannel), |ui| {
-                ui.add(egui::Label::new(&channel).truncate())
-                    .on_hover_text(&channel);
+                ui.add(egui::Label::new(channel).truncate())
+                    .on_hover_text(channel);
             });
             divider(ui);
+        }
+    }
+
+    pub(super) fn version_label(&self) -> Cow<'static, str> {
+        match self
+            .view
+            .host
+            .app_updates
+            .as_ref()
+            .map(|updates| updates.build_channel)
+        {
+            Some(AppBuildChannel::Nightly { sequence }) => {
+                nightly_version_label(APP_VERSION, sequence).into()
+            }
+            _ => APP_VERSION.into(),
         }
     }
 
@@ -341,7 +358,7 @@ impl ViewFrame<'_> {
         }
         divider(ui);
         update_details(ui, |ui| {
-            ui.label(self.message(Key::AboutUpdateTitle, &[("version", "0.2 · Nightly 101")]));
+            ui.label(self.message(Key::AboutUpdateTitle, &[("version", "Nightly 0.2.101")]));
             ui.label(self.tr(Key::AboutUpdatePreview));
             self.preview_update_buttons(ui, id);
         });

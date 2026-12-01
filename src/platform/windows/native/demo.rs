@@ -98,7 +98,7 @@ impl DemoUpdate {
 
 fn update_controls(context: &egui::Context) -> AppUpdates {
     let release = UpdateRelease {
-        version: "0.2 · Nightly 101".to_owned(),
+        version: "Nightly 0.2.101".to_owned(),
         release_url: "https://github.com/KobaProduction/Blazer/releases/tag/nightly".to_owned(),
         notes: Arc::from(
             "## Обновления приложения\n\n\

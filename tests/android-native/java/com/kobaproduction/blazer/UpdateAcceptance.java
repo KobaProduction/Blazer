@@ -121,6 +121,9 @@ final class UpdateAcceptance {
         UpdateFeed.OpenConnection connector = url -> new LoopbackConnection(url, port);
         UpdateFeed.Release release = UpdateFeed.check(installed, connector).update();
         require(release != null && release.versionCode() == next.versionCode() && release.commit().equals(next.commit()));
+        require(release.display().equals(next.nightly()
+            ? "Nightly " + next.version() + "." + next.sequence()
+            : next.version() + " · Stable"));
         File downloaded = File.createTempFile("updater-network-", ".apk", context.getCacheDir());
         try {
             long[] progress = {0};

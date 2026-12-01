@@ -579,8 +579,9 @@ application ID этот номер должен расти при каждой �
 Пакет `vpn-application` владеет политикой версии и идентичности сборки.
 `vpn-infrastructure` проверяет выпуски GitHub для Windows и Linux, платформенные
 адаптеры отвечают за установку, а `client-ui` показывает состояния.
-Маркетинговая версия остаётся `X.Y`,
-идентичность сборки содержит полный коммит и положительный bounded sequence
+Stable отображается как `X.Y`, Nightly — как `Nightly X.Y.N` в GitHub и клиенте.
+В манифесте `version` хранит `X.Y`, а `sequence` — `N`.
+Идентичность сборки содержит полный коммит и положительный bounded sequence
 из `git rev-list --first-parent --count HEAD`. Stable читает `/releases/latest`,
 а Nightly читает `/releases/tags/nightly`. Встроенное обновление проверяет пакет
 своего канала и платформы. Новая Nightly с тем же `X.Y` требует другого коммита и

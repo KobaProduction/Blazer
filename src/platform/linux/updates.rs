@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use client_ui::{AppBuildChannel, AppUpdateStatus, AppUpdates, UpdateRelease};
 use eframe::egui;
 use vpn_infrastructure::app_updates::{CheckResult, Installed, Platform, check};
-use vpn_presentation::APP_VERSION;
+use vpn_presentation::{APP_VERSION, nightly_version_label};
 
 fn installed() -> Result<Installed, String> {
     Installed::compiled(
@@ -14,14 +14,14 @@ fn installed() -> Result<Installed, String> {
 
 pub(super) fn version_line() -> Result<String, String> {
     let installed = installed()?;
-    let channel = if installed.is_nightly() {
-        "Nightly"
-    } else {
-        "Stable"
-    };
-    Ok(match installed.build {
+    Ok(match &installed.build {
+        Some(build) if installed.is_nightly() => format!(
+            "Blazer {} {}",
+            nightly_version_label(APP_VERSION, build.sequence),
+            build.commit
+        ),
         Some(build) => format!(
-            "Blazer {APP_VERSION} {channel} {} {}",
+            "Blazer {APP_VERSION} Stable {} {}",
             build.sequence, build.commit
         ),
         None => format!("Blazer {APP_VERSION} Local"),

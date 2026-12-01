@@ -9,7 +9,9 @@ use reqwest::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use vpn_application::updates::{BuildIdentity, ReleaseChannel, ReleaseIdentity, ReleaseVersion};
+use vpn_application::updates::{
+    BuildIdentity, ReleaseChannel, ReleaseIdentity, ReleaseVersion, nightly_version_label,
+};
 use vpn_application::{APP_NIGHTLY, APP_VERSION};
 
 const REPOSITORY: &str = "https://github.com/KobaProduction/Blazer";
@@ -337,7 +339,7 @@ fn evaluate(
         return Ok(CheckResult::Current);
     }
     let display = if identity.channel == ReleaseChannel::Nightly {
-        format!("{} · Nightly {}", manifest.version, manifest.sequence)
+        nightly_version_label(&manifest.version, manifest.sequence)
     } else {
         format!("{} · Stable", manifest.version)
     };
@@ -355,8 +357,9 @@ fn notes_for_build<'a>(release: &'a Release, manifest: &Manifest) -> Option<&'a 
     let body = release.body.as_deref()?;
     if release.tag_name == "nightly" {
         let heading = format!(
-            "Установщик Blazer {} Nightly {} из ветки main. Коммит {},",
-            manifest.version, manifest.sequence, manifest.commit
+            "Установщик Blazer {} из ветки main. Коммит {},",
+            nightly_version_label(&manifest.version, manifest.sequence),
+            manifest.commit
         );
         return body.starts_with(&heading).then_some(body);
     }
@@ -552,7 +555,7 @@ mod tests {
             prerelease: preview,
             body: preview.then(|| {
                 format!(
-                    "Установщик Blazer 0.1 Nightly 11 из ветки main. Коммит {commit},\r\n\r\n- Improved updating"
+                    "Установщик Blazer Nightly 0.1.11 из ветки main. Коммит {commit},\r\n\r\n- Improved updating"
                 )
             }),
             assets: vec![
@@ -652,7 +655,7 @@ mod tests {
         let (mut release, manifest, installed) = fixture(true);
         let other_commit = format!("{}{}", &manifest.commit[..12], "c".repeat(28));
         release.body = Some(format!(
-            "Установщик Blazer 0.1 Nightly 11 из ветки main. Коммит {other_commit}, другое описание."
+            "Установщик Blazer Nightly 0.1.11 из ветки main. Коммит {other_commit}, другое описание."
         ));
         let CheckResult::Available(update) =
             evaluate_fixture(&release, manifest, &installed).unwrap()
@@ -670,6 +673,7 @@ mod tests {
         else {
             panic!("expected nightly update");
         };
+        assert_eq!(preview.version, "Nightly 0.1.11");
         assert!(preview.notes.ends_with(",\n\n- Improved updating"));
         let (release, manifest, installed) = fixture(false);
         assert!(matches!(

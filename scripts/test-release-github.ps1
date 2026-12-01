@@ -299,6 +299,8 @@ try {
     $fixture.main = 'f' * 40
     & $publishScript -Stage Publish
     Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $pending) 'Repair replaced the published manifest.'
+    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.12') 'Nightly title did not use the three-component display version.'
+    Assert-True ($fixture.notes.StartsWith('Установщик Blazer Nightly 0.2.12 из ветки main.')) 'Nightly notes did not use the same display version.'
     Assert-True ($fixture.notes.Contains(('/compare/' + ('b' * 40) + '...' + ('c' * 40)))) 'Notes lost the previous Nightly baseline.'
     Assert-True (-not (Find-MockAsset 'updates.json')) 'Nightly retained the obsolete public manifest filename.'
     Assert-True ($fixture.assets.Count -eq 5) 'The Nightly release retained technical or obsolete files.'
@@ -349,6 +351,7 @@ try {
     [IO.File]::WriteAllBytes($firstRpm, $rpmBytes)
     & $publishScript -Stage Publish
     Assert-True ($fixture.releases[1].prerelease -and $fixture.tagHead -ceq ('f' * 40)) 'Initial Nightly was not initialized.'
+    Assert-True ($fixture.releases[1].name -ceq 'Nightly 0.2.15') 'Initial Nightly title used the wrong display version.'
     Assert-True (@($fixture.assets.Values | Where-Object { $fixture.owners[$_.id] -eq 1 }).Count -eq 5) 'The Nightly release did not contain exactly five assets.'
     Write-Host 'Release fixture passed.'
 } finally {

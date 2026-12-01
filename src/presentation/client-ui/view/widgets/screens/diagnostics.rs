@@ -2,7 +2,6 @@ mod about;
 
 use std::fmt::Write as _;
 
-use vpn_presentation::APP_VERSION;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{ErrorNotice, error_key, state_key};
 use vpn_presentation::session::{ClientError, ClientEventKind, ConnectionStatus};
@@ -260,7 +259,7 @@ impl ViewFrame<'_> {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.heading(self.tr(Key::LogReport));
                 ui.weak(self.tr(Key::DiagnosticsPrivacy));
-                let version = self.message(Key::Version, &[("version", APP_VERSION)]);
+                let version = self.message(Key::Version, &[("version", &self.version_label())]);
                 let count = self.message(
                     Key::DiagnosticsCount,
                     &[
