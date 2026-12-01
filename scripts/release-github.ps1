@@ -254,7 +254,7 @@ function Get-CandidatePackages {
     }
 }
 
-function New-ReleaseRegistry {
+function New-ReleaseManifest {
     param($Packages)
 
     $entries = [ordered]@{}
@@ -272,29 +272,29 @@ function New-ReleaseRegistry {
         commit = $head
         packages = $entries
     }
-    $path = Join-Path $output 'updates.json'
+    $path = Join-Path $output $manifestName
     [IO.File]::WriteAllText($path, ($data | ConvertTo-Json -Depth 4 -Compress))
     Get-LocalAsset $path
 }
 
-function Read-ReleaseRegistry {
+function Read-ReleaseManifest {
     param($Asset, [string]$Tag)
 
-    if ($Asset.size -gt 16KB) { throw 'Published update registry exceeds its size limit.' }
+    if ($Asset.size -gt 16KB) { throw 'Published release manifest exceeds its size limit.' }
     $data = Read-PublicAsset $Asset $Tag -Json
     if ($data['schema'] -ne 3 -or $data['commit'] -cnotmatch '^[a-f0-9]{40}$' -or
         $data['version'] -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
         $data['sequence'] -isnot [long] -or $data['sequence'] -lt 1 -or $data['sequence'] -gt [int]::MaxValue) {
-        throw 'Published update registry has an invalid build identity.'
+        throw 'Published release manifest has an invalid build identity.'
     }
     $expectedChannel = if ($Tag -ceq 'nightly') { 'nightly' } else { 'stable' }
     if ($data['channel'] -cne $expectedChannel -or $data['packages'] -isnot [System.Collections.IDictionary]) {
-        throw 'Published update registry has an invalid channel or package list.'
+        throw 'Published release manifest has an invalid channel or package list.'
     }
     $android = $data['packages']['android']
     if ($android -isnot [System.Collections.IDictionary] -or $android['version_code'] -isnot [long] -or
         $android['version_code'] -lt 1 -or $android['version_code'] -gt 2100000000) {
-        throw 'Published update registry has an invalid Android version code.'
+        throw 'Published release manifest has an invalid Android version code.'
     }
     $data
 }
@@ -322,10 +322,10 @@ function Write-NightlyNotes {
 function Clear-OldNightlyAssets {
     param($Release, $Packages)
 
-    $keep = @('updates.json') + @($Packages.package.name)
+    $keep = @($manifestName) + @($Packages.package.name)
     foreach ($asset in @(Get-ReleaseAssets $Release)) {
         if ($asset.name -cin $keep) { continue }
-        if ($asset.name -cmatch $nightlyManagedPattern -or $asset.name -ceq 'updates.json.previous') {
+        if ($asset.name -cmatch $nightlyManagedPattern -or $asset.name -cin @($manifestBackupName, 'updates.json')) {
             Remove-ReleaseAsset $asset
         }
     }
@@ -355,44 +355,44 @@ function Rename-ReleaseAsset {
         Out-Null
 }
 
-function Promote-NightlyRegistry {
+function Promote-NightlyManifest {
     param($Release, $Pending, $Current)
 
     if ($Current) {
-        $backup = Get-NamedAsset $Release 'updates.json.previous'
+        $backup = Get-NamedAsset $Release $manifestBackupName
         if ($backup) { Remove-ReleaseAsset $backup }
-        Rename-ReleaseAsset $Current 'updates.json.previous'
+        Rename-ReleaseAsset $Current $manifestBackupName
     }
-    try { Rename-ReleaseAsset $Pending 'updates.json' }
+    try { Rename-ReleaseAsset $Pending $manifestName }
     catch {
-        if ($Current -and -not (Get-NamedAsset $Release 'updates.json')) {
-            Rename-ReleaseAsset $Current 'updates.json'
+        if ($Current -and -not (Get-NamedAsset $Release $manifestName)) {
+            Rename-ReleaseAsset $Current $manifestName
         }
         throw
     }
 }
 
-function Get-ActiveNightlyRegistry {
+function Get-ActiveNightlyManifest {
     param($Release)
     if (-not $Release) { return }
-    $active = Get-NamedAsset $Release 'updates.json'
+    $active = Get-NamedAsset $Release $manifestName
     if ($active) { return $active }
-    $backup = Get-NamedAsset $Release 'updates.json.previous'
+    $backup = Get-NamedAsset $Release $manifestBackupName
     if ($backup) {
-        Rename-ReleaseAsset $backup 'updates.json'
-        Get-NamedAsset $Release 'updates.json'
+        Rename-ReleaseAsset $backup $manifestName
+        Get-NamedAsset $Release $manifestName
     }
 }
 
 function Read-CommittedNightlyPackages {
-    param($Release, $Registry)
+    param($Release, $Manifest)
 
-    if ($Registry['commit'] -cne $head -or $Registry['version'] -cne $version -or
-        $Registry['packages'].Count -ne $targets.Count) {
-        throw 'Published Nightly registry does not match the candidate identity.'
+    if ($Manifest['commit'] -cne $head -or $Manifest['version'] -cne $version -or
+        $Manifest['packages'].Count -ne $targets.Count) {
+        throw 'Published Nightly manifest does not match the candidate identity.'
     }
     foreach ($target in $targets.Keys) {
-        $package = $Registry['packages'][$target]
+        $package = $Manifest['packages'][$target]
         $name = Get-PackageName $target
         if (-not $package -or $package['name'] -cne $name) { throw "Invalid published Nightly package for $target." }
         $asset = Get-NamedAsset $Release $name
@@ -404,8 +404,8 @@ function Read-CommittedNightlyPackages {
 
 function Publish-Nightly {
     $release = Get-NightlyRelease
-    $active = Get-ActiveNightlyRegistry $release
-    $previous = if ($active) { Read-ReleaseRegistry $active 'nightly' }
+    $active = Get-ActiveNightlyManifest $release
+    $previous = if ($active) { Read-ReleaseManifest $active 'nightly' }
     if ($previous -and $previous['sequence'] -gt $sequence) {
         Write-Host 'A newer Nightly has already been published.'
         return
@@ -413,8 +413,8 @@ function Publish-Nightly {
 
     if ($previous -and $previous['sequence'] -eq $sequence) {
         $packages = @(Read-CommittedNightlyPackages $release $previous)
-        $backup = Get-NamedAsset $release 'updates.json.previous'
-        $previousCommit = if ($backup) { (Read-ReleaseRegistry $backup 'nightly')['commit'] } else { '' }
+        $backup = Get-NamedAsset $release $manifestBackupName
+        $previousCommit = if ($backup) { (Read-ReleaseManifest $backup 'nightly')['commit'] } else { '' }
         if ($backup -or -not $release.name -or $release.name -cne "Blazer $version Nightly $sequence") {
             Complete-Nightly $release $packages $previousCommit
         } else {
@@ -427,19 +427,19 @@ function Publish-Nightly {
         throw 'Nightly Android versionCode must increase.'
     }
     $packages = @(Get-CandidatePackages)
-    $registry = New-ReleaseRegistry $packages
+    $manifest = New-ReleaseManifest $packages
     if (-not $release) { $release = Open-NightlyRelease }
     foreach ($file in $packages.package) {
         Read-PublicAsset (Send-ReleaseAsset $release $file) 'nightly'
     }
-    $staged = $registry.Clone()
-    $staged.name = "updates-$releasePrefix.json.pending"
+    $staged = $manifest.Clone()
+    $staged.name = "$manifestStem-$releasePrefix.json.pending"
     $pending = Send-ReleaseAsset $release $staged
     Read-PublicAsset $pending 'nightly'
     if (-not (Test-MainHead)) { return }
-    Promote-NightlyRegistry $release $pending $active
-    $published = Get-NamedAsset $release 'updates.json'
-    Assert-AssetMatch $published $registry
+    Promote-NightlyManifest $release $pending $active
+    $published = Get-NamedAsset $release $manifestName
+    Assert-AssetMatch $published $manifest
     Read-PublicAsset $published 'nightly'
     $previousCommit = if ($previous) { $previous['commit'] } else { '' }
     Complete-Nightly $release $packages $previousCommit
@@ -480,7 +480,7 @@ function Publish-Stable {
     $tag = "v$version"
     Assert-StableTag $tag
     $packages = @(Get-CandidatePackages)
-    $files = @($packages.package) + @(New-ReleaseRegistry $packages)
+    $files = @($packages.package) + @(New-ReleaseManifest $packages)
     $releases = @(Get-StableReleases)
     $matching = @($releases | Where-Object tag_name -CEQ $tag)
     if ($matching.Count -gt 1) { throw "Multiple releases already use $tag." }
@@ -524,10 +524,10 @@ function Get-NextStableLatest {
     if (-not $published) { return 'true' }
     $publishedVersion = $published.tag_name.Substring(1)
     if ([version]$publishedVersion -gt [version]$version) { return 'false' }
-    $asset = Get-AssetFromList @(Get-ReleaseAssets $published)  'updates.json'
+    $asset = Get-AssetFromList @(Get-ReleaseAssets $published) $manifestName
     if ($asset) {
         if ($asset.size -gt 16KB) { throw 'The previous Stable Android manifest exceeds its size limit.' }
-        $previous = Read-ReleaseRegistry $asset $published.tag_name
+        $previous = Read-ReleaseManifest $asset $published.tag_name
         if ($previous['packages']['android']['version_code'] -ge (Get-AndroidVersionCode)) {
             throw 'Latest Stable Android versionCode must increase.'
         }
@@ -671,7 +671,10 @@ $channel = if ($nightly) { 'nightly' } else { 'stable' }
 $api = "https://api.github.com/repos/$repository"
 $githubUrl = "https://github.com/$repository"
 $readHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Blazer-release-build' }
-$nightlyManagedPattern = '^(Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}-((windows-x86_64|linux-x86_64(-rpm)?|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64(\.bin|\.deb|\.rpm|-blazecore\.tar\.gz)|android\.apk)|updates-Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}\.json\.pending)$'
+$manifestName = 'release-manifest.json'
+$manifestBackupName = "$manifestName.previous"
+$manifestStem = [IO.Path]::GetFileNameWithoutExtension($manifestName)
+$nightlyManagedPattern = "^(Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}-((windows-x86_64|linux-x86_64(-rpm)?|android)-update\.json(\.pending)?|windows-x86_64(-setup\.exe|\.zip)|linux-x86_64(\.bin|\.deb|\.rpm|-blazecore\.tar\.gz)|android\.apk)|$([regex]::Escape($manifestStem))-Blazer-nightly-[a-f0-9]{12}-[1-9][0-9]{0,9}\.json\.pending)$"
 $targets = [ordered]@{
     'windows-x86_64' = '-setup.exe'
     'linux-x86_64' = '.deb'

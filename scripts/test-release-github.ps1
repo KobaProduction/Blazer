@@ -74,7 +74,7 @@ function Set-MockBuild {
     }
     if ($Published) {
         $bytes = [Text.Encoding]::UTF8.GetBytes(($index | ConvertTo-Json -Depth 4 -Compress))
-        Add-MockAsset 'updates.json' $bytes | Out-Null
+        Add-MockAsset 'release-manifest.json' $bytes | Out-Null
     }
     $prefix
 }
@@ -124,13 +124,13 @@ function gh {
             $name = $Matches[2]
             $asset = $fixture.assets[$id]
             Assert-True (-not (Find-MockAsset $name)) 'Tried to replace already committed bytes.'
-            if ($name -ceq 'updates.json' -and $asset.name.EndsWith('.pending')) {
-                Assert-True ($fixture.events.Contains("get $($asset.name)")) 'Committed an unverified registry.'
-                $prefix = $asset.name -creplace '^updates-|\.json\.pending$', ''
+            if ($name -ceq 'release-manifest.json' -and $asset.name.EndsWith('.pending')) {
+                Assert-True ($fixture.events.Contains("get $($asset.name)")) 'Committed an unverified manifest.'
+                $prefix = $asset.name -creplace '^release-manifest-|\.json\.pending$', ''
                 foreach ($suffix in '-windows-x86_64-setup.exe', '-linux-x86_64.deb', '-linux-x86_64.rpm', '-android.apk') {
                     Assert-True ($fixture.events.Contains("get $prefix$suffix")) "Committed before public GET of $suffix."
                 }
-                if ($fixture.failRename -ceq $name) { throw 'Simulated interrupted registry promotion.' }
+                if ($fixture.failRename -ceq $name) { throw 'Simulated interrupted manifest promotion.' }
             }
             $asset.browser_download_url = $asset.browser_download_url.Replace($asset.name, $name)
             $asset.name = $name
@@ -268,36 +268,39 @@ try {
     }
 
     $older = Set-MockBuild 11 ('b' * 40) -Published
-    $oldId = (Find-MockAsset 'updates.json').id
+    $oldId = (Find-MockAsset 'release-manifest.json').id
     Add-MockAsset "$older-linux-x86_64-blazecore.tar.gz" ([byte[]](1,2,3)) | Out-Null
     Add-MockAsset "$older-windows-x86_64.zip" ([byte[]](1,2,3)) | Out-Null
     Add-MockAsset "$older-linux-x86_64.bin" ([byte[]](1,2,3)) | Out-Null
-    $fixture.oldManifest = 'updates.json'
+    Add-MockAsset 'updates.json' ([byte[]](1,2,3)) | Out-Null
+    $fixture.oldManifest = 'release-manifest.json'
     $candidate = Set-MockBuild 12 ('c' * 40)
     $fixture.failName = "$candidate-android.apk"
     $fixture.failUploads = 2
     Expect-PublishFailure 'HTTP 502'
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $oldId) 'Upload failure replaced the active registry.'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $oldId) 'Upload failure replaced the active manifest.'
+    Assert-True ([bool](Find-MockAsset 'updates.json')) 'Upload failure removed an older public manifest.'
     $setupId = (Find-MockAsset "$candidate-windows-x86_64-setup.exe").id
 
-    $fixture.failRename = 'updates.json'
-    Expect-PublishFailure 'Simulated interrupted registry promotion'
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $oldId) 'The previous registry was not restored.'
+    $fixture.failRename = 'release-manifest.json'
+    Expect-PublishFailure 'Simulated interrupted manifest promotion'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $oldId) 'The previous manifest was not restored.'
     Assert-True (-not $fixture.tagHead) 'Interrupted handoff moved the Nightly tag.'
-    $pending = (Find-MockAsset "updates-$candidate.json.pending").id
+    $pending = (Find-MockAsset "release-manifest-$candidate.json.pending").id
 
     $fixture.failRename = ''
     $fixture.failNotes = $true
     Expect-PublishFailure 'Simulated interrupted notes update'
     Assert-True ((Find-MockAsset "$candidate-windows-x86_64-setup.exe").id -eq $setupId) 'An exact retry replaced a verified package.'
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $pending) 'The retry did not reuse the staged registry.'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $pending) 'The retry did not reuse the staged manifest.'
 
     [IO.File]::WriteAllText((Join-Path $localOutput "$candidate-windows-x86_64-setup.exe"), 'independently rebuilt bytes')
     $fixture.failNotes = $false
     $fixture.main = 'f' * 40
     & $publishScript -Stage Publish
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $pending) 'Repair replaced the published registry.'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $pending) 'Repair replaced the published manifest.'
     Assert-True ($fixture.notes.Contains(('/compare/' + ('b' * 40) + '...' + ('c' * 40)))) 'Notes lost the previous Nightly baseline.'
+    Assert-True (-not (Find-MockAsset 'updates.json')) 'Nightly retained the obsolete public manifest filename.'
     Assert-True ($fixture.assets.Count -eq 5) 'The Nightly release retained technical or obsolete files.'
 
     $fixture.events.Clear()
@@ -308,12 +311,12 @@ try {
     $next = Set-MockBuild 13 ('d' * 40)
     $fixture.advanceMain = $true
     & $publishScript -Stage Publish
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $pending) 'A run published after main advanced.'
-    $nextPending = (Find-MockAsset "updates-$next.json.pending").id
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $pending) 'A run published after main advanced.'
+    $nextPending = (Find-MockAsset "release-manifest-$next.json.pending").id
     $fixture.advanceMain = $false
     $fixture.main = 'd' * 40
     & $publishScript -Stage Publish
-    Assert-True ((Find-MockAsset 'updates.json').id -eq $nextPending) 'An exact retry did not reuse the pending index.'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $nextPending) 'An exact retry did not reuse the pending manifest.'
 
     $env:GITHUB_REF = 'refs/tags/v0.2'
     $stable = Set-MockBuild 14 ('e' * 40)
@@ -328,7 +331,7 @@ try {
     $rpm = Find-MockAsset "$stable-linux-x86_64.rpm" 3
     $rpm.digest = 'sha256:' + (Get-FileHash (Join-Path $localOutput "$stable-linux-x86_64.rpm")).Hash.ToLowerInvariant()
     & $publishScript -Stage Publish
-    Assert-True (-not $fixture.releases[3].draft -and [bool](Find-MockAsset 'updates.json' 3)) 'Stable is missing the unified index.'
+    Assert-True (-not $fixture.releases[3].draft -and [bool](Find-MockAsset 'release-manifest.json' 3)) 'Stable is missing the unified manifest.'
     & $publishScript -Stage Publish
     Assert-True (@($fixture.events | Where-Object { $_ -ceq 'publish stable' }).Count -eq 1) 'Exact Stable retry republished the release.'
 

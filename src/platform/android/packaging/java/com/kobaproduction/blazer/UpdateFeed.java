@@ -28,6 +28,7 @@ final class UpdateFeed {
     private static final String REPOSITORY = "https://github.com/KobaProduction/Blazer";
     private static final String API = "https://api.github.com/repos/KobaProduction/Blazer/releases/";
     private static final long MAX_FEED = 512 * 1024;
+    private static final String RELEASE_MANIFEST_NAME = "release-manifest.json";
     private static final long MAX_MANIFEST = 16 * 1024;
     private static final long MAX_APK = 256L * 1024 * 1024;
     private static final Pattern DIGEST = Pattern.compile("[a-f0-9]{64}");
@@ -81,9 +82,9 @@ final class UpdateFeed {
         String tag = string(listing, "tag_name");
         validateRelease(listing, tag, installed.nightly());
         JSONArray assets = listing.getJSONArray("assets");
-        Asset registry = select(assets, tag);
-        if (registry == null) return new Check(null, true);
-        JSONObject manifest = readJson(registry.url, registry, deadline, connection);
+        Asset manifestAsset = select(assets, tag);
+        if (manifestAsset == null) return new Check(null, true);
+        JSONObject manifest = readJson(manifestAsset.url, manifestAsset, deadline, connection);
         Release release = readManifest(manifest, assets, tag, installed.name());
         return new Check(release.newerThan(installed) ? release : null, false);
     }
@@ -98,7 +99,7 @@ final class UpdateFeed {
     }
 
     static Asset select(JSONArray assets, String tag) throws IOException, JSONException {
-        return findAsset(assets, tag, "updates.json", MAX_MANIFEST);
+        return findAsset(assets, tag, RELEASE_MANIFEST_NAME, MAX_MANIFEST);
     }
 
     private static Asset findAsset(JSONArray assets, String tag, String name, long maximum)

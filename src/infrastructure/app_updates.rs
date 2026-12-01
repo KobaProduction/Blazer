@@ -15,6 +15,7 @@ use vpn_application::{APP_NIGHTLY, APP_VERSION};
 const REPOSITORY: &str = "https://github.com/KobaProduction/Blazer";
 const API: &str = "https://api.github.com/repos/KobaProduction/Blazer/releases";
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+const RELEASE_MANIFEST_NAME: &str = "release-manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -261,7 +262,7 @@ fn select_metadata(release: &Release, channel: ReleaseChannel) -> Result<Option<
     if release_channel(release)? != channel {
         return Ok(None);
     }
-    named_asset(release, "updates.json", MAX_MANIFEST_BYTES)
+    named_asset(release, RELEASE_MANIFEST_NAME, MAX_MANIFEST_BYTES)
 }
 
 fn named_asset<'a>(
@@ -556,7 +557,7 @@ mod tests {
             }),
             assets: vec![
                 uploaded_asset(tag, name.clone(), &digest),
-                uploaded_asset(tag, "updates.json".into(), &digest),
+                uploaded_asset(tag, "release-manifest.json".into(), &digest),
             ],
         };
         let manifest = Manifest {
@@ -629,7 +630,7 @@ mod tests {
         let digest = "a".repeat(64);
         release.assets.push(uploaded_asset(
             "nightly",
-            "updates.json.pending".into(),
+            "release-manifest.json.pending".into(),
             &digest,
         ));
         assert_eq!(
@@ -637,11 +638,13 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .name,
-            "updates.json"
+            "release-manifest.json"
         );
-        release
-            .assets
-            .push(uploaded_asset("nightly", "updates.json".into(), &digest));
+        release.assets.push(uploaded_asset(
+            "nightly",
+            "release-manifest.json".into(),
+            &digest,
+        ));
         assert!(windows_candidate(&release, ReleaseChannel::Nightly).is_err());
     }
     #[test]

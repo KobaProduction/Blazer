@@ -98,7 +98,7 @@ final class UpdateAcceptance {
         String stem = "Blazer-" + identity + "-android";
         JSONObject apk = asset(stem + ".apk", tag, bytes);
         byte[] manifest = manifest(next, apk);
-        JSONObject metadata = asset("updates.json", tag, manifest);
+        JSONObject metadata = asset("release-manifest.json", tag, manifest);
         byte[] listing = new JSONObject().put("tag_name", tag).put("draft", false).put("prerelease", next.nightly())
             .put("assets", new JSONArray().put(apk).put(metadata)).toString().getBytes(StandardCharsets.UTF_8);
         URI endpoint = URI.create(RELEASES + (next.nightly() ? "tags/nightly" : "latest"));
@@ -254,11 +254,11 @@ final class UpdateAcceptance {
 
     private static void checkSelection() throws Exception {
         var assets = new JSONArray()
-            .put(asset("updates.json", "uploaded"))
-            .put(asset("updates.json.pending", "uploaded"))
+            .put(asset("release-manifest.json", "uploaded"))
+            .put(asset("release-manifest.json.pending", "uploaded"))
             .put(asset(NIGHTLY + ".apk", "uploaded"));
-        require(UpdateFeed.select(assets, "nightly").name().equals("updates.json"));
-        assets.put(asset("updates.json", "uploaded"));
+        require(UpdateFeed.select(assets, "nightly").name().equals("release-manifest.json"));
+        assets.put(asset("release-manifest.json", "uploaded"));
         reject(() -> UpdateFeed.select(assets, "nightly"));
     }
 

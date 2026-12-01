@@ -210,7 +210,7 @@ Nightly и Stable как каналы выпуска и выбирает GitHub 
 тега для [GitHub Releases](https://github.com/KobaProduction/Blazer/releases).
 Пуш в `main` обновляет единый выпуск [Nightly](https://github.com/KobaProduction/Blazer/releases/tag/nightly).
 Stable публикуется по тегу `vX.Y`. В каждом выпуске четыре пакета из одного
-коммита и общий `updates.json`. Для Ubuntu и совместимых систем скачайте
+коммита и общий манифест `release-manifest.json`. Для Ubuntu и совместимых систем скачайте
 `.deb`, для Fedora и совместимых систем — `.rpm`. Номер Nightly — количество коммитов
 по первым родителям Git. Полный SHA отличает сборки с одинаковым `X.Y`.
 Встроенное обновление использует канал установленного клиента. Чтобы перейти

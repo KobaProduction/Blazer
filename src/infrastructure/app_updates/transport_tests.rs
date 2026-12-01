@@ -54,7 +54,7 @@ impl Registry {
         });
         Self {
             url: format!(
-                "{REPOSITORY}/releases/download/{}/updates.json",
+                "{REPOSITORY}/releases/download/{}/release-manifest.json",
                 tag(channel)
             ),
             bytes: serde_json::to_vec(&manifest).unwrap(),

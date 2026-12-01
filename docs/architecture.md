@@ -589,7 +589,7 @@ application ID этот номер должен расти при каждой �
 
 Stable использует основу имени `Blazer-X.Y-PLATFORM`, Nightly —
 `Blazer-nightly-COMMIT12-SEQUENCE-PLATFORM`. Каждый выпуск содержит Windows Setup,
-универсальный APK, пакеты Linux x86-64 `.deb` и `.rpm` и общий `updates.json`.
+универсальный APK, пакеты Linux x86-64 `.deb` и `.rpm` и общий манифест `release-manifest.json`.
 У реестра схема 3 с полями `version`, `channel`, `sequence`, `commit` и
 `packages`. Записи `windows-x86_64`, `android`, `linux-x86_64` и
 `linux-x86_64-rpm` содержат `name`, `size` и `sha256`. В записи Android есть

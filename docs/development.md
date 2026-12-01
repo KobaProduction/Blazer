@@ -23,7 +23,7 @@ unsafe внутри third-party GUI/SDK dependencies.
 Проверки выполняются локально, включая обязательный pre-push.
 GitHub Actions собирает релизные пакеты Windows, Linux и Android. Пуш в `main`
 обновляет prerelease `nightly`, пуш тега `vX.Y` выпускает Stable.
-Издатель проверяет пакеты всех платформ и формирует один `updates.json` для выпуска.
+Издатель проверяет пакеты всех платформ и формирует один манифест `release-manifest.json` для выпуска.
 Compiler NSIS 3.13 загружается только по закреплённому SHA-256;
 локально переиспользуется существующая установка. Контракт и приёмка:
 [Windows installation](windows-installation.md).
