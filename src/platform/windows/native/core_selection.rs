@@ -15,10 +15,12 @@ pub(super) fn controls(
     context: &eframe::egui::Context,
     data: PathBuf,
 ) -> Option<ProxyCoreSelection> {
-    option_env!("BLAZER_WINDOWS_CORE_VERSION")?;
+    let bundled_version = option_env!("BLAZER_WINDOWS_CORE_VERSION")?;
     let selector = Arc::new(Selector {
         status: Mutex::new(CoreSelectionStatus {
             selected: core_channels::preference(&data),
+            stable_downloaded: core_channels::download_present(&data, ReleaseChannel::Stable),
+            nightly_downloaded: core_channels::download_present(&data, ReleaseChannel::Nightly),
             ..CoreSelectionStatus::default()
         }),
         data,
@@ -26,6 +28,7 @@ pub(super) fn controls(
     });
     let status = Arc::clone(&selector);
     Some(ProxyCoreSelection {
+        bundled_version,
         stable: core_channels::approved_version(ReleaseChannel::Stable),
         nightly: core_channels::approved_version(ReleaseChannel::Nightly),
         select: Arc::new(move |channel| selector.select(channel)),
@@ -47,6 +50,7 @@ impl Selector {
             return;
         }
         status.busy = true;
+        status.pending_channel = channel;
         status.error = None;
         drop(status);
         self.context.request_repaint();
@@ -64,8 +68,16 @@ impl Selector {
     }
 
     fn complete(&self, channel: Option<ReleaseChannel>, result: Result<(), String>) {
+        let downloaded =
+            channel.is_some_and(|channel| core_channels::download_present(&self.data, channel));
         if let Ok(mut status) = self.status.lock() {
             status.busy = false;
+            status.pending_channel = None;
+            match channel {
+                Some(ReleaseChannel::Stable) => status.stable_downloaded = downloaded,
+                Some(ReleaseChannel::Nightly) => status.nightly_downloaded = downloaded,
+                None => {}
+            }
             match result {
                 Ok(()) => status.selected = channel,
                 Err(error) => status.error = Some(error),

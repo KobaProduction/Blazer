@@ -13,10 +13,14 @@ pub type SelectCore = Arc<dyn Fn(Option<ReleaseChannel>) + Send + Sync>;
 pub struct CoreSelectionStatus {
     pub selected: Option<ReleaseChannel>,
     pub busy: bool,
+    pub pending_channel: Option<ReleaseChannel>,
+    pub stable_downloaded: bool,
+    pub nightly_downloaded: bool,
     pub error: Option<String>,
 }
 
 pub struct ProxyCoreSelection {
+    pub bundled_version: &'static str,
     pub stable: Option<String>,
     pub nightly: Option<String>,
     pub select: SelectCore,

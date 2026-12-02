@@ -1,3 +1,4 @@
+mod core;
 mod ping;
 mod routing;
 mod sections;
@@ -73,6 +74,7 @@ impl ViewFrame<'_> {
             self.interface_rows(ui);
         });
         self.tunnel_settings(ui);
+        self.proxy_core_selection(ui);
         self.advanced_links(ui);
         self.other_settings(ui);
     }

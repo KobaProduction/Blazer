@@ -8,7 +8,7 @@ use crate::view::widgets::connection_controls::CONNECTION_CONTROL_WIDTH;
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, action_button};
 use crate::view::widgets::layout::modal_content_width;
 use crate::{AppBuildChannel, AppUpdates, UpdateRelease};
-use vpn_presentation::{APP_VERSION, ReleaseChannel, nightly_version_label};
+use vpn_presentation::{APP_VERSION, nightly_version_label};
 
 const REPOSITORY_URL: &str = "https://github.com/KobaProduction/Blazer";
 const RELEASES_URL: &str = "https://github.com/KobaProduction/Blazer/releases";
@@ -23,13 +23,6 @@ impl ViewFrame<'_> {
             .data_mut(|data| data.get_temp::<bool>(licenses_id))
             .unwrap_or_default();
         let rows = [
-            (
-                self.tr(Key::AboutCoreVersion),
-                self.snapshot
-                    .component_versions
-                    .expected_blazecore
-                    .as_deref(),
-            ),
             (
                 "HWID",
                 self.snapshot
@@ -57,14 +50,11 @@ impl ViewFrame<'_> {
             setting_row(ui, self.tr(Key::AboutRepository), |ui| {
                 ui.hyperlink_to("KobaProduction/Blazer", REPOSITORY_URL);
             });
-            if self.view.host.app_updates.is_some() {
-                divider(ui);
-                setting_row(ui, self.tr(Key::AboutInstallers), |ui| {
-                    ui.hyperlink_to("Nightly / Stable", RELEASES_URL);
-                });
-            }
+            divider(ui);
+            setting_row(ui, self.tr(Key::AboutInstallers), |ui| {
+                ui.hyperlink_to(self.tr(Key::AboutGithubReleases), RELEASES_URL);
+            });
         });
-        self.proxy_core_selection(ui);
         self.application_update(ui);
         group(ui, None, |ui| {
             setting_row(ui, self.tr(Key::AboutLicenses), |ui| {
@@ -104,52 +94,6 @@ impl ViewFrame<'_> {
             });
             divider(ui);
         }
-    }
-
-    fn proxy_core_selection(&self, ui: &mut egui::Ui) {
-        let Some(core) = &self.view.host.proxy_core else {
-            return;
-        };
-        let status = (core.status)();
-        let options = [
-            (None, self.tr(Key::AboutBundledCore), None),
-            (
-                Some(ReleaseChannel::Stable),
-                "Stable",
-                core.stable.as_deref(),
-            ),
-            (
-                Some(ReleaseChannel::Nightly),
-                "Nightly",
-                core.nightly.as_deref(),
-            ),
-        ];
-        group(ui, Some(self.tr(Key::AboutProxyCore)), |ui| {
-            for (channel, caption, version) in options {
-                let selected = channel == status.selected;
-                let enabled =
-                    !status.busy && (version.is_some() || (channel.is_none() && !selected));
-                let label = version.map_or_else(|| caption.into(), |v| format!("{caption} {v}"));
-                setting_row(ui, &label, |ui| {
-                    if ui
-                        .add_enabled(enabled, egui::Button::selectable(selected, caption))
-                        .clicked()
-                    {
-                        (core.select)(channel);
-                    }
-                });
-            }
-            if status.busy {
-                ui.spinner();
-                ui.weak(self.tr(Key::AboutProxyCoreDownloading));
-            } else if let Some(error) = status.error {
-                ui.label(error);
-            } else if core.stable.is_none() && core.nightly.is_none() {
-                ui.weak(self.tr(Key::AboutProxyCoreUnavailable));
-            } else {
-                ui.weak(self.tr(Key::AboutProxyCoreNext));
-            }
-        });
     }
 
     pub(super) fn version_label(&self) -> Cow<'static, str> {

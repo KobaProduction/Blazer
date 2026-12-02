@@ -133,6 +133,11 @@ pub fn approved_version(channel: ReleaseChannel) -> Option<String> {
     pin(channel).ok().map(|value| value.version)
 }
 
+pub fn download_present(data: &Path, channel: ReleaseChannel) -> bool {
+    let directory = slot(data, channel);
+    directory.join(ASSET).is_file() && directory.join(EXECUTABLE).is_file()
+}
+
 pub fn preference(data: &Path) -> Option<ReleaseChannel> {
     selected_pin(data).map(|(channel, _)| channel)
 }
