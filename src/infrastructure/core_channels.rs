@@ -56,17 +56,25 @@ struct Pin {
 
 impl Pin {
     fn valid(&self, channel: ReleaseChannel) -> bool {
-        let (prefix, components) = match channel {
-            ReleaseChannel::Stable => ("v", 2),
-            ReleaseChannel::Nightly => ("nightly-", 3),
-        };
-        self.tag.strip_prefix(prefix) == Some(self.version.as_str())
-            && numeric_version(&self.version, components)
+        self.valid_tag(channel)
             && self.commit.len() == 40
             && self.commit.bytes().all(is_lower_hex)
             && valid_sha256(&self.archive_sha256)
             && valid_sha256(&self.executable_sha256)
             && self.proxy_contract == 1
+    }
+
+    fn valid_tag(&self, channel: ReleaseChannel) -> bool {
+        // The first published Stable is still pinned until the next Stable is approved.
+        if channel == ReleaseChannel::Stable && self.tag == "v0.1" && self.version == "0.1" {
+            return true;
+        }
+        let prefix = match channel {
+            ReleaseChannel::Stable => "stable-",
+            ReleaseChannel::Nightly => "nightly-",
+        };
+        self.tag.strip_prefix(prefix) == Some(self.version.as_str())
+            && numeric_version(&self.version)
     }
 
     fn specification(&self, path: PathBuf) -> TrustedEngineSpec {
@@ -82,14 +90,14 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-fn numeric_version(value: &str, count: usize) -> bool {
+fn numeric_version(value: &str) -> bool {
     let mut parts = value.split('.');
-    parts.clone().count() == count
+    parts.clone().count() == 3
         && parts.all(|part| {
             part.parse::<u32>()
                 .is_ok_and(|number| number.to_string() == part)
         })
-        && (count == 2 || !value.ends_with(".0"))
+        && !value.ends_with(".0")
 }
 
 fn pin(channel: ReleaseChannel) -> Result<Pin, &'static str> {

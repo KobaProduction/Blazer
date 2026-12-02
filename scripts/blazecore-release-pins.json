@@ -10,11 +10,11 @@
       "proxy_contract": 1
     },
     "nightly": {
-      "tag": "nightly-0.1.1",
-      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
-      "version": "0.1.1",
-      "archive_sha256": "58491b4cf758cc6681380d6b6556a79f77a2ee406d2c612d1c58eda58d9628e0",
-      "executable_sha256": "e6efe3f35ea5641563420a7fac64f652a5fcede74456d05ac637600431e1d6ee",
+      "tag": "nightly-0.1.2",
+      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
+      "version": "0.1.2",
+      "archive_sha256": "ae4099548d84075b716d23bbe73b2ab59bba2a79151102fdf9741e0e8b37808d",
+      "executable_sha256": "2a84b7f147c409c665b8021caa4a6cdec02a1e541f6f4b9e9ac54b73b87904f3",
       "proxy_contract": 1
     }
   },
@@ -28,11 +28,11 @@
       "proxy_contract": 1
     },
     "nightly": {
-      "tag": "nightly-0.1.1",
-      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
-      "version": "0.1.1",
-      "archive_sha256": "9e241ffd09e723f3eff636af6247d11f2a4fe22aea6458fb99e75353ba80e61f",
-      "executable_sha256": "0d7d5a55ac9bc6199fcad4ec1ef862267b9cde8ea2cbfe53009cb7de473fe6a8",
+      "tag": "nightly-0.1.2",
+      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
+      "version": "0.1.2",
+      "archive_sha256": "2df5ec869c9a2dc208990769caa09367f680f4df056f81e7c5eed1bf6f53a0e7",
+      "executable_sha256": "84eb2455070e6ae736f619b2c6177eda8567b795f97ac6cf82f467a7be35a5a5",
       "proxy_contract": 1
     }
   }
