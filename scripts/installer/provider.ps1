@@ -28,6 +28,38 @@ function Assert-BlazerInventoryFiles {
     }
 }
 
+function Get-BlazerProtectedEntry {
+    param([string]$Path, [string]$Directory)
+    [void](Assert-BlazerRegularPath $Path $Directory)
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Installer directories cannot contain reparse points.'
+    }
+    Assert-BlazerProtectedPath $Path
+    $item
+}
+
+function Get-BlazerExistingInventoryNames {
+    param([string]$Directory, $Inventory)
+    $licenses = Get-BlazerProtectedEntry (Join-Path $Directory 'licenses') $Directory
+    if ($licenses -and -not $licenses.PSIsContainer) { throw 'The owned licenses path is not a directory.' }
+    foreach ($file in $Inventory.files) {
+        $entry = Get-BlazerProtectedEntry (Join-Path $Directory $file.path) $Directory
+        if (-not $entry) { continue }
+        if ($entry.PSIsContainer) { throw "The owned file path contains a directory: $($file.path)" }
+        $file.path
+    }
+}
+
+function Assert-BlazerVacantDirectory {
+    param([string]$Directory)
+    $entry = Get-BlazerProtectedEntry $Directory (Split-Path -Parent $Directory)
+    if ($entry -and (-not $entry.PSIsContainer -or @(Get-ChildItem -LiteralPath $Directory -Force).Count)) {
+        throw 'The target folder already contains files not owned by this installer.'
+    }
+}
+
 function Get-BlazerValidatedState {
     param([hashtable]$Context, [string]$Operation)
     $directory = $Context.Directory
@@ -55,14 +87,13 @@ function Get-BlazerValidatedState {
         $inventoryPath = Join-Path $directory 'blazer-owned-files.json'
         Assert-BlazerProtectedPath $inventoryPath
         $inventory = Read-BlazerInventory $inventoryPath
-        Assert-BlazerInventoryFiles $directory $inventory -Protected
+        # A protected inventory proves ownership even if individual payload files were damaged.
+        Get-BlazerExistingInventoryNames $directory $inventory | Out-Null
         if ($Operation -eq 'Install' -and $registration.OperatorSid -ine $Context.OperatorSid) {
             throw 'This Blazer installation belongs to another Windows user.'
         }
         if ($Operation -eq 'Install') { Assert-BlazerUpgradePolicy $identity $Context.Metadata -Update:$update }
-    } elseif (Test-Path -LiteralPath $directory) {
-        throw 'The target folder already contains files not owned by this installer.'
-    }
+    } else { Assert-BlazerVacantDirectory $directory }
     if ($Operation -eq 'Uninstall' -and -not $registration) { throw 'No owned Blazer installation is registered.' }
     if ($service -and -not $registration) { throw 'An independently installed BlazeCoreTun service already exists.' }
     $operator = if ($registration) { $registration.OperatorSid } else { $Context.OperatorSid }
@@ -97,9 +128,11 @@ function Remove-BlazerOwnedFiles {
         $path = Assert-BlazerRegularPath (Join-Path $Directory $name) $Directory
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }
-    $licenses = Join-Path $Directory 'licenses'
-    if ([IO.Directory]::Exists($licenses) -and -not @(Get-ChildItem -LiteralPath $licenses -Force).Count) {
-        [IO.Directory]::Delete($licenses)
+    if ($Names -clike 'licenses/*') {
+        $licenses = Assert-BlazerRegularPath (Join-Path $Directory 'licenses') $Directory
+        if ([IO.Directory]::Exists($licenses) -and -not @(Get-ChildItem -LiteralPath $licenses -Force).Count) {
+            [IO.Directory]::Delete($licenses)
+        }
     }
 }
 
@@ -116,7 +149,8 @@ function New-BlazerTransaction {
     Set-BlazerProtectedDirectory $previous
     $oldNames = @()
     if ($State.Inventory) {
-        $oldNames = @($State.Inventory.files | ForEach-Object { $_.path }) + @('blazer-installation.json','blazer-owned-files.json')
+        $oldNames = @(Get-BlazerExistingInventoryNames $Context.Directory $State.Inventory) +
+            @('blazer-installation.json','blazer-owned-files.json')
         Copy-BlazerOwnedFiles $Context.Directory $previous $oldNames
     }
     $incoming = if ($State.Operation -eq 'Install') { @($Context.Payload.files | ForEach-Object { $_.path }) } else { @() }
@@ -235,6 +269,47 @@ function Repair-BlazerPendingTransaction {
     else { throw 'Unknown setup recovery phase.' }
 }
 
+function Test-BlazerPreviousServiceImage {
+    param([hashtable]$Transaction)
+    $core = $Transaction.State.Inventory.files | Where-Object path -CEQ 'blazecore.exe'
+    if (-not $core) { return $false }
+    $path = Assert-BlazerRegularPath (Join-Path $Transaction.Directory $core.path) $Transaction.Directory
+    [IO.File]::Exists($path) -and (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $core.sha256
+}
+
+function Restore-BlazerServiceConfiguration {
+    param([hashtable]$Transaction)
+    $state = $Transaction.State
+    if (-not $state.Service) { Remove-BlazerService; return $true }
+    $trustedImage = Test-BlazerPreviousServiceImage $Transaction
+    $mode = if ($trustedImage) { $state.Service.StartMode } else { 'Disabled' }
+    Set-BlazerService $Transaction.Directory $state.OperatorSid $mode
+    if ($trustedImage) {
+        Start-BlazerServiceIfRequired $state.Service $Transaction.Directory $state.OperatorSid
+    } else {
+        $registration = Get-BlazerRegistration
+        if ($registration -and -not $registration.ContainsKey('RepairServiceStartMode')) {
+            # Keep the pre-failure service policy while the damaged image is
+            # disabled. A successful repair writes a fresh registration.
+            $registration['RepairServiceStartMode'] = $state.Service.StartMode
+            $registration['RepairServiceState'] = if ($state.Service.State -eq 'Running') { 'Running' } else { 'Stopped' }
+            Set-BlazerRegistration $registration
+        }
+    }
+    $trustedImage
+}
+
+function Get-BlazerIncomingServicePolicy {
+    param([hashtable]$Transaction)
+    $previous = $Transaction.State.Service
+    $registration = $Transaction.State.Registration
+    if ($previous -and $previous.StartMode -eq 'Disabled' -and $previous.State -eq 'Stopped' -and
+        $registration -and $registration.ContainsKey('RepairServiceStartMode') -and
+        $registration.ContainsKey('RepairServiceState')) {
+        @{ StartMode=$registration.RepairServiceStartMode; State=$registration.RepairServiceState }
+    } else { $previous }
+}
+
 function Restore-BlazerTransaction {
     param([hashtable]$Transaction)
     $state = $Transaction.State
@@ -250,9 +325,12 @@ function Restore-BlazerTransaction {
         if ($state.Service -and -not $current) { throw 'The previous tunnel service disappeared before file replacement.' }
         if ($state.Service -and $state.Service.State -eq 'Running' -and $current.State -ne 'Running') {
             if ($current.State -eq 'Stop Pending') { Wait-BlazerService 'Stopped' }
-            Start-BlazerServiceIfRequired $state.Service $Transaction.Directory $state.OperatorSid
+            $serviceRestored = Restore-BlazerServiceConfiguration $Transaction
+        } else {
+            $serviceRestored = $true
         }
         Complete-BlazerTransaction $Transaction
+        if (-not $serviceRestored) { throw 'The previous BlazeCore image was damaged. The service remains disabled until a successful repair.' }
         return
     }
     if ($Transaction.Progress -cne 'files_changing') { throw 'Unknown setup recovery progress.' }
@@ -279,16 +357,14 @@ function Restore-BlazerTransaction {
             [IO.Directory]::Delete($Transaction.Directory)
         }
     }
-    if ($state.Service) {
-        Set-BlazerService $Transaction.Directory $state.OperatorSid $state.Service.StartMode
-        Start-BlazerServiceIfRequired $state.Service $Transaction.Directory $state.OperatorSid
-    } else { Remove-BlazerService }
+    $serviceRestored = Restore-BlazerServiceConfiguration $Transaction
     if ($state.Registration) {
         $registration = Get-BlazerRegistration
         $registration['LastRollbackTransaction']=$Transaction.Transaction
         Set-BlazerRegistration $registration
     }
     Complete-BlazerTransaction $Transaction
+    if (-not $serviceRestored) { throw 'The previous BlazeCore image was damaged. The service remains disabled until a successful repair.' }
 }
 
 function Assert-BlazerUpgradePolicy {
@@ -320,9 +396,10 @@ function New-BlazerWindowsProvider {
         RemoveRegistration = { param($tx) Remove-BlazerRegistration }
         ReplaceFiles = { param($tx) Set-BlazerIncomingFiles $tx }
         ConfigureService = { param($tx)
-            $mode = if ($tx.State.Service) { $tx.State.Service.StartMode } else { 'Auto' }
+            $previous = Get-BlazerIncomingServicePolicy $tx
+            $mode = if ($previous) { $previous.StartMode } else { 'Auto' }
             Set-BlazerService $tx.Directory $tx.State.OperatorSid $mode }
-        RestoreServiceState = { param($tx) Start-BlazerServiceIfRequired $tx.State.Service $tx.Directory $tx.State.OperatorSid }
+        RestoreServiceState = { param($tx) Start-BlazerServiceIfRequired (Get-BlazerIncomingServicePolicy $tx) $tx.Directory $tx.State.OperatorSid }
         RegisterInstallation = { param($tx) Register-BlazerTransaction $tx }
         Commit = { param($tx) Commit-BlazerTransaction $tx }
         Rollback = { param($tx) Restore-BlazerTransaction $tx }

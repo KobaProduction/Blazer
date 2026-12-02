@@ -3,7 +3,7 @@
 | Платформа | Обязательство текущего этапа |
 | --- | --- |
 | Windows x64, `x86_64-pc-windows-msvc` | Локальные проверки и сборка native GUI + headless |
-| Linux x64 | Общий egui/Glow, Secret Service, локальный прокси и управляемый TUN BlazeCore. Системный TUN требует отдельной сетевой приёмки |
+| Linux x64 | Пакеты DEB и RPM, egui/Glow, Secret Service и локальный прокси BlazeCore. Для системного TUN нужны отдельный запуск с сетевыми полномочиями и сетевая приёмка |
 | macOS | Metal, общий egui, Keychain и Packet Tunnel для сборки `macos-tunnel`. Сборка, активация и сетевой прогон требуют Mac с Xcode |
 | Android 8.0 и новее (API 26), Nightly для `x86_64`, `arm64-v8a` и `armeabi-v7a` | APK и нативный интерфейс поверх общего клиентского контроллера. Сетевой runtime принимает отдельный платформенный тест |
 | iOS | Metal, общий egui и Keychain. Сборка для устройства включает Packet Tunnel Provider. Подпись и сетевой прогон выполняются на Apple |
@@ -80,7 +80,7 @@ python scripts/test-windows-system-proxy.py --exe dist/windows/client/blazer.exe
 
 ## Linux и Apple
 
-Linux запускается через пакет `blazer-linux`. Stable хранит данные в
+Linux собирается из Cargo-пакета `blazer-linux`. Stable хранит данные в
 `$XDG_DATA_HOME/blazer`, Nightly — в `$XDG_DATA_HOME/blazer-nightly`.
 Если `XDG_DATA_HOME` не задан, используется `$HOME/.local/share`. Для сохранения
 профилей требуются сессия D-Bus и разблокированный Secret Service. Ключ
@@ -97,8 +97,10 @@ rustup run 1.95.0 cargo build --locked --target x86_64-unknown-linux-gnu -p blaz
 
 Исполняемый файл для разработки находится в `target/x86_64-unknown-linux-gnu/debug`.
 На x86-64 для Ubuntu 24.04 используйте `sudo apt install ./<имя-пакета>.deb`,
-для Fedora с подходящими системными зависимостями —
-`sudo dnf install ./<имя-пакета>.rpm`. Имя пакета — `blazer-nightly` для Nightly
+для Fedora 44 — `sudo dnf install ./<имя-пакета>.rpm`. Бинарники релиза
+собраны на Ubuntu 24.04. Пакеты используют glibc и OpenSSL 3 из дистрибутива.
+Установку на других версиях и дистрибутивах нужно проверить отдельно с учётом
+зависимостей конкретного пакета. Имя пакета — `blazer-nightly` для Nightly
 и `blazer` для Stable. Оба формата содержат клиент, соответствующий BlazeCore,
 лицензии и свой пункт меню. Nightly и Stable можно устанавливать одновременно.
 Среда рабочего стола выбирает приложение по умолчанию для ссылок `blazer://`.
@@ -106,6 +108,15 @@ rustup run 1.95.0 cargo build --locked --target x86_64-unknown-linux-gnu -p blaz
 Выберите пакет своего дистрибутива и установите его той же командой.
 APT и DNF управляют файлами установки. Удаление пакета сохраняет данные профилей.
 Для удаления передайте имя пакета в `sudo apt remove` или `sudo dnf remove`.
+
+Для загруженного DEB или RPM сверьте SHA-256 с записью в
+`release-manifest.json` доверенного выпуска GitHub. Нативная подпись пакетов
+и подписанный репозиторий APT или DNF в текущую доставку не входят.
+При повторной упаковке одинаковых бинарников и файлов лицензий из того же
+коммита с теми же версиями инструментов упаковщик берёт метки времени из
+даты коммита `HEAD` и задаёт постоянное имя сборочного хоста в RPM.
+Повторяемость компиляции самих ELF проверяется отдельно.
+
 В изолированных Ubuntu 24.04 и Fedora 44 x86-64 проверены установка обоих
 каналов рядом, обновление Nightly поверх установленного пакета, запуск через
 ссылку `blazer://` на X11 и удаление с сохранением данных.
@@ -115,9 +126,13 @@ BlazeCore и локальный HTTP CONNECT. Wayland и системный TUN 
 
 В режиме TUN закреплённый BlazeCore создаёт `blazer0` и управляет маршрутами,
 правилами nftables и настройками DNS. Linux-сборке нужны `/dev/net/tun`,
-системный `nft` и унаследованный `CAP_NET_ADMIN` для процесса ядра и его
-дочерних команд. При отключении клиент отправляет SIGTERM и ждёт завершения,
-чтобы ядро удалило свои правила. Приёмка требует ядра с поддержкой nftables
+системный `nft` и `CAP_NET_ADMIN` для клиента, BlazeCore и его дочерних
+команд. Для обычного пользователя проверяются effective и ambient наборы
+полномочий процесса клиента. DEB и RPM запускают GUI с полномочиями
+пользователя. Поэтому при обычном запуске из меню доступен локальный прокси,
+а для системного туннеля нужен отдельно настроенный способ получения
+сетевых полномочий. При отключении клиент отправляет SIGTERM и ждёт, пока
+ядро удалит свои правила. Приёмка требует ядра с поддержкой nftables
 `inet` FIB и conntrack. При проверке в WSL2 6.6.87.2 создание TUN прошло,
 а ядро отклонило выражение `fib` для правил захвата. [Контракт TUN BlazeCore](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/src/content/docs/config/tun.md#managed-linux-desktop-capture)
 
@@ -127,7 +142,11 @@ Rust 1.95.0 с соответствующим Apple target. Аргумент `ma
 `BLAZER_MACOS_CORE_SHA256` в нижнем регистре и `BLAZER_MACOS_CORE_VERSION`.
 `BLAZER_MACOS_SIGN_IDENTITY` выбирает сертификат подписи. Каталог приложения
 хранится в `~/Library/Application Support/Blazer`, ключ хранится в Keychain.
-Проверка подписи, доступа к Keychain и сетевого прогона выполняется на Mac.
+Скрипт собирает отладочный `.app`. Для распространения вне App Store
+требуются проверенная подпись Developer ID, нотариализация и проверка
+загруженного пакета на Mac. Проверка доступа к Keychain и сетевой прогон
+также выполняются на Mac.
+[Нотариализация macOS](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 `scripts/build-apple.sh macos-tunnel` добавляет системное VPN-расширение в
 `Blazer.app/Contents/Library/SystemExtensions`. Укажите
@@ -159,6 +178,8 @@ BlazeCore, соответствующий заголовок и проверен
 На iPhone приёмка проверяет согласие на VPN, передачу TCP, UDP и DNS,
 переход в фон, смену Wi‑Fi и сотовой сети, отключение и повторное подключение.
 Подписанный пакет и эти сценарии требуют Mac с Xcode и физического устройства.
+Для поставки через TestFlight или App Store требуется отдельно собрать и
+проверить архив для публикации в App Store Connect.
 
 Домен и application не привязаны к платформе. Ядро клиента используют desktop,
 Android и headless. Headless dependency graph не включает GUI/window/webview библиотеки.

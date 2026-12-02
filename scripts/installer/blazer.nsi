@@ -38,6 +38,7 @@ Var MaintenanceCode
 Var MaintenanceOutput
 Var UserDataCheckbox
 Var RemoveLocalUserData
+Var ElevatedExit
 
 !define MUI_ABORTWARNING
 !define MUI_CUSTOMFUNCTION_ABORT OnSetupAbort
@@ -75,6 +76,50 @@ LangString UserDataFailure ${LANG_ENGLISH} "Blazer was uninstalled, but its loca
 LangString UserDataFailure ${LANG_RUSSIAN} "Blazer удалён, но полностью удалить его локальные данные не удалось."
 
 !include "uninstaller-branding.nsh"
+
+; SHELLEXECUTEINFOW has 60 bytes on x86 and 112 on x64.
+!if ${NSIS_PTR_SIZE} = 4
+!define BLAZER_SHELLEXECUTEINFO_SIZE 60
+!else
+!define BLAZER_SHELLEXECUTEINFO_SIZE 112
+!endif
+
+!macro RunElevated Prefix
+Function ${Prefix}RunElevated
+  ; Keep the handle from this exact runas launch. No writable IPC is used.
+  StrCpy $ElevatedExit 2
+  System::Call '*(&i${BLAZER_SHELLEXECUTEINFO_SIZE})p.r0'
+  ${If} $0 == 0
+    Return
+  ${EndIf}
+  ; NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI
+  System::Call '*$0(i ${BLAZER_SHELLEXECUTEINFO_SIZE}, i 0x540, p $HWNDPARENT, w "runas", w "$EXEPATH", w r9, p 0, p ${SW_SHOWNORMAL})'
+  System::Call 'shell32::ShellExecuteExW(p r0)i.r1 ?e'
+  Pop $2
+  ${If} $1 == 0
+    System::Free $0
+    ${If} $2 == 1223
+      StrCpy $ElevatedExit 1223
+      MessageBox MB_OK|MB_ICONINFORMATION "$(Cancelled)" /SD IDOK
+    ${EndIf}
+    Return
+  ${EndIf}
+  System::Call '*$0(i, i, p, p, p, p, p, p, p, p, p, p, p, p, p.r3)'
+  System::Free $0
+  ${If} $3 != 0
+    System::Call 'kernel32::WaitForSingleObject(p r3, i -1)i.r1'
+    ${If} $1 == 0
+      System::Call 'kernel32::GetExitCodeProcess(p r3, *i .r4)i.r1'
+      ${If} $1 != 0
+        StrCpy $ElevatedExit $4
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r3)'
+  ${EndIf}
+FunctionEnd
+!macroend
+!insertmacro RunElevated ""
+!insertmacro RunElevated "un."
 
 !macro InitBootstrap Prefix
 Function ${Prefix}Initialize
@@ -247,25 +292,26 @@ Function ${Prefix}Initialize
   ${EndIf}
   ; The original medium-token process remains alive, preserving its SID even
   ; when UAC uses another administrator's credentials. It never shows a wizard.
-  ClearErrors
 !if "${Prefix}" S== "un."
   StrCpy $0 ""
   ${If} ${Silent}
     StrCpy $0 "/S"
   ${EndIf}
-  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $0 _?=$INSTDIR' SW_SHOWNORMAL
+  StrCpy $9 '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $0 _?=$INSTDIR'
 !else
-  ExecShellWait "runas" "$EXEPATH" '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $UpdateMode' SW_SHOWNORMAL
+  StrCpy $9 '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $UpdateMode'
 !endif
-  ${If} ${Errors}
-    MessageBox MB_OK|MB_ICONINFORMATION "$(Cancelled)" /SD IDOK
-    SetErrorLevel 1223
+  Call ${Prefix}RunElevated
+  ${If} $ElevatedExit == 1602
+  ${OrIf} $ElevatedExit == 1223
+    SetErrorLevel $ElevatedExit
     Quit
   ${EndIf}
 !if "${Prefix}" S== "un."
   ClearErrors
   ReadRegStr $0 HKLM "${PRODUCT_KEY}" "ProductId"
   ${If} ${Errors}
+  ${AndIf} $ElevatedExit == 0
     ${IfNot} ${Silent}
       Call un.RemoveRequestedUserData
     ${EndIf}
@@ -281,8 +327,7 @@ Function ${Prefix}Initialize
   ${EndIf}
 !endif
   Call ${Prefix}RelaunchRestored
-  ; ExecShellWait does not expose the child exit code. Without a committed
-  ; transaction, cancellation/failure is conservatively reported as code 2.
+  ; Successful installation still requires its protected transaction marker.
   SetErrorLevel 2
   Quit
 FunctionEnd

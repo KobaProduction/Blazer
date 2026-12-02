@@ -1,12 +1,27 @@
 use std::sync::Arc;
 
-use vpn_presentation::localization::Key;
+use vpn_presentation::{ReleaseChannel, localization::Key};
 
 pub type ImportResult = Result<Option<String>, Key>;
 pub type PickImportFile = Arc<dyn Fn(&str) -> ImportResult + Send + Sync>;
 pub type CaptureQrImage = Arc<dyn Fn() -> ImportResult + Send + Sync>;
 pub type ScanQrCamera = Arc<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>;
 pub type OpenUpdates = Arc<dyn Fn(&str) + Send + Sync>;
+pub type SelectCore = Arc<dyn Fn(Option<ReleaseChannel>) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct CoreSelectionStatus {
+    pub selected: Option<ReleaseChannel>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+pub struct ProxyCoreSelection {
+    pub stable: Option<String>,
+    pub nightly: Option<String>,
+    pub select: SelectCore,
+    pub status: Arc<dyn Fn() -> CoreSelectionStatus + Send + Sync>,
+}
 
 #[derive(Clone, Copy)]
 pub enum AppBuildChannel {
@@ -65,5 +80,6 @@ pub struct UiHost {
     pub scan_qr_camera: Option<ScanQrCamera>,
     pub request_tunnel_start: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub app_updates: Option<AppUpdates>,
+    pub proxy_core: Option<ProxyCoreSelection>,
     pub open_updates: Option<OpenUpdates>,
 }

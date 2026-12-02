@@ -70,7 +70,7 @@ impl BlazeCoreProcess {
                 return Err(ClientError::DisconnectFirst);
             }
         }
-        let mut probe = Self::new(self.spec.clone(), self.data_directory.clone(), 0);
+        let mut probe = Self::new(self.proxy_spec(), self.data_directory.clone(), 0);
         probe.start(ConnectionMode::LocalProxy, profile, 0, cancel)?;
         let address = probe
             .connection

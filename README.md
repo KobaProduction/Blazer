@@ -155,13 +155,15 @@ pwsh -NoProfile -File scripts/build-android.ps1
 тестовом эмуляторе или устройстве через `adb install -r`. В APK входят
 `x86_64`, `arm64-v8a` и `armeabi-v7a`. Параметр `-Abi` позволяет выбрать одну архитектуру.
 
-Для сборки ядра скрипт берёт закреплённый Git-коммит из соседнего репозитория
+Для сборки ядра Android скрипт берёт закреплённый Git-коммит из соседнего репозитория
 BlazeCore либо из GitHub. Исходники и кеш компиляции хранятся в `target/android`.
 Для проверки системного VPN в отладочном APK передайте `-DebugBuild -WithBlazeCore`.
 Режим `-Acceptance` включает ядро автоматически.
 Текущий статус функций описан в [платформенном контракте](docs/platforms.md).
 
-`-DebugBuild` создаёт `target/android/blazer-debug.apk` с локальной debug-подписью.
+`-DebugBuild` создаёт `target/android/blazer-debug.apk` с локальной debug-подписью
+и application ID `com.kobaproduction.blazer.debug`. Acceptance использует
+`com.kobaproduction.blazer.acceptance`. Оба режима по умолчанию собирают x86-64.
 GitHub Actions выбирает `-Release` для публикуемого Nightly и `-Stable`
 для выпуска по тегу `vX.Y`.
 
@@ -191,11 +193,14 @@ Setup с клиентом, закреплённым BlazeCore, Wintun и упр�
 `CommonApplicationData\KobaProduction\Blazer` (обычно `%ProgramData%\KobaProduction\Blazer`);
 профили и настройки клиента остаются в `%LocalAppData%\Blazer`.
 `-OutputDirectory` меняет общую родительскую папку пакетов.
-Пакет содержит `LICENSE`. Скрипт ищет `blazecore.exe` с
-закреплённым SHA-256 в Windows release-пакете или debug-сборке соседнего BlazeCore
-и в `target/x86_64-pc-windows-msvc/release`. Параметр `-BlazeCorePath` задаёт
-явный путь. Скрипт кладёт ядро рядом с клиентом. Лицензии и уведомления
-берутся из поставки ядра. Путь к лицензии можно указать через `-BlazeCoreLicensePath`.
+Публичный Windows Setup включает закреплённый выпуск BlazeCore своего канала.
+Подготовка опубликованных артефактов и проверка совместимости описаны
+в [разработке](docs/development.md#источник-blazecore).
+В «О программе» можно выбрать закреплённый BlazeCore другого канала для прокси.
+Клиент скачивает и проверяет его при выборе. Следующее подключение прокси
+использует выбранное ядро. TUN использует защищённую поставку Windows Setup.
+Для локальной разработки доступны `-BlazeCorePath` и `-BlazeCoreLicensePath`
+с ранее утверждёнными бинарником и лицензией.
 
 ## Версии и обновления
 

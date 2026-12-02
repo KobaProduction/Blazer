@@ -464,7 +464,7 @@ fn download_with_transport(
     successful(response)
 }
 
-fn asset_response(url: &str, timeout: Duration) -> Result<Response, String> {
+pub(crate) fn asset_response(url: &str, timeout: Duration) -> Result<Response, String> {
     client()
         .redirect(redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 5 && allowed_redirect(attempt.url()) {
@@ -489,7 +489,7 @@ fn successful(response: Response) -> Result<Response, String> {
     Err(format!("UpdateHTTP: {}", response.status()))
 }
 
-fn read_response(response: Response, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_response(response: Response, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     successful(response)?
         .take(limit + 1)

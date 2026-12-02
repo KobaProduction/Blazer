@@ -99,7 +99,7 @@ function git {
 
 function cargo {
     $global:LASTEXITCODE = 0
-    '{"packages":[{"name":"blazer","version":"0.2.0"}]}'
+    '{"packages":[{"name":"blazer","version":"' + $fixture.workspaceVersion + '.0"}]}'
 }
 
 function gh {
@@ -224,6 +224,9 @@ function Invoke-WebRequest {
     $publication = $fixture.releases.Values | Where-Object tag_name -CEQ $tag | Select-Object -First 1
     $asset = Find-MockAsset $name $publication.id
     Assert-True ($asset -and $asset.state -ceq 'uploaded') "Public asset unavailable: $name"
+    if ($name -ceq 'release-manifest.json' -and $asset.id -eq $fixture.failPublishedManifestId) {
+        throw 'Simulated failure reading the promoted manifest.'
+    }
     if ($fixture.advanceMain -and $name.EndsWith('.pending')) { $fixture.main = 'f' * 40 }
     [IO.File]::Copy((Join-Path $env:RUNNER_TEMP "asset-$($asset.id)"), $OutFile, $true)
 }
@@ -267,11 +270,13 @@ try {
         failName = ''
         failNotes = $false
         failRename = ''
+        failPublishedManifestId = 0
         advanceMain = $false
         corruptDraft = $false
         oldManifest = ''
         tagHead = ''
         notes = ''
+        workspaceVersion = '0.2'
     }
 
     $older = Set-MockBuild 11 ('b' * 40) -Published
@@ -297,6 +302,19 @@ try {
     $pending = (Find-MockAsset "release-manifest-$candidate.json.pending").id
 
     $fixture.failRename = ''
+    gh api --method PATCH "repos/KobaProduction/Blazer/releases/assets/$oldId" -f 'name=release-manifest.json.previous' | Out-Null
+    Assert-True (-not (Find-MockAsset 'release-manifest.json')) 'Fixture did not leave the interrupted manifest state.'
+    $fixture.main = 'f' * 40
+    & $publishScript -Stage Publish
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $oldId) 'Retry did not recover the canonical manifest.'
+    $fixture.main = 'c' * 40
+
+    $fixture.failPublishedManifestId = $pending
+    Expect-PublishFailure 'Simulated failure reading the promoted manifest'
+    Assert-True ((Find-MockAsset 'release-manifest.json').id -eq $oldId) 'A failed public read did not restore the manifest.'
+    Assert-True ((Find-MockAsset "release-manifest-$candidate.json.pending").id -eq $pending) 'A failed public read lost the staged manifest.'
+    $fixture.failPublishedManifestId = 0
+
     $fixture.failNotes = $true
     Expect-PublishFailure 'Simulated interrupted notes update'
     Assert-True ((Find-MockAsset "$candidate-windows-x86_64-setup.exe").id -eq $setupId) 'An exact retry replaced a verified package.'
@@ -311,7 +329,19 @@ try {
     Assert-True ($fixture.notes.StartsWith('Установщик Blazer Nightly 0.2.2 из ветки main.')) 'Nightly notes did not use the same display version.'
     Assert-True ($fixture.notes.Contains(('/compare/' + ('b' * 40) + '...' + ('c' * 40)))) 'Notes lost the previous Nightly baseline.'
     Assert-True (-not (Find-MockAsset 'updates.json')) 'Nightly retained the obsolete public manifest filename.'
-    Assert-True ($fixture.assets.Count -eq 5) 'The Nightly release retained technical or obsolete files.'
+    Assert-True ($fixture.assets.Count -eq 10) 'Expected the active and immediately previous package sets.'
+    Assert-True ([bool](Find-MockAsset "$older-linux-x86_64.rpm")) 'A client cannot finish downloading its previous package.'
+
+    (Find-MockAsset 'release-manifest.json.previous').updated_at = [datetimeoffset]::UtcNow.AddHours(-2).ToString('o')
+    & $publishScript -Stage Publish
+    Assert-True ($fixture.assets.Count -eq 5) 'Expired previous Nightly files were not pruned.'
+
+    $fixture.events.Clear()
+    Set-MockBuild 13 ('d' * 40) | Out-Null
+    $fixture.workspaceVersion = '0.1'
+    Expect-PublishFailure 'Nightly version must not decrease'
+    Assert-True (-not ($fixture.events | Where-Object { $_ -notlike 'get *' })) 'A Nightly downgrade modified the release.'
+    $fixture.workspaceVersion = '0.2'
 
     $fixture.events.Clear()
     Set-MockBuild 11 ('b' * 40) | Out-Null
@@ -334,6 +364,21 @@ try {
     Expect-PublishFailure 'manifest does not describe the verified package bytes'
     Assert-True (-not $fixture.releases.ContainsKey(3)) 'An inconsistent local package created a Stable draft.'
     Set-MockBuild 14 ('e' * 40) | Out-Null
+    $fixture.releases[4] = [pscustomobject]@{ id = 4; draft = $false; prerelease = $false; tag_name = 'v0.3' }
+    Expect-PublishFailure 'Stable version must increase'
+    Assert-True (-not $fixture.releases.ContainsKey(3)) 'A Stable downgrade created a draft.'
+    $fixture.releases.Remove(4)
+    Expect-PublishFailure 'has no verified manifest'
+    $baseline = @{
+        schema = 3; channel = 'stable'; version = '0.1'; sequence = 8; commit = 'a' * 40
+        packages = @{ android = @{ version_code = 1031 } }
+    }
+    $invalidBaseline = Add-MockAsset 'release-manifest.json' ([Text.Encoding]::UTF8.GetBytes(($baseline | ConvertTo-Json -Depth 4))) -ReleaseId 2
+    Expect-PublishFailure 'Stable Android versionCode must increase'
+    Assert-True (-not $fixture.releases.ContainsKey(3)) 'An invalid versionCode created a Stable draft.'
+    $fixture.assets.Remove($invalidBaseline.id)
+    $baseline.packages.android.version_code = 1017
+    Add-MockAsset 'release-manifest.json' ([Text.Encoding]::UTF8.GetBytes(($baseline | ConvertTo-Json -Depth 4))) -ReleaseId 2 | Out-Null
     $fixture.corruptDraft = $true
     Expect-PublishFailure 'does not match the verified bytes'
     Assert-True $fixture.releases[3].draft 'A Stable draft with an incorrect digest was published.'

@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
 . (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
+. (Join-Path $PSScriptRoot 'blazecore-release-input.ps1')
 $buildInstaller = $Installer -or $StableInstaller -or $DevelopmentInstaller
 $installerChannel = if ($StableInstaller) { 'stable' } else { 'nightly' }
 if ($buildInstaller -and $Configuration -ne 'Release') { throw 'Installer/release packaging requires -Configuration Release.' }
@@ -161,6 +162,8 @@ function Build-Package {
     $previousCommit = $env:BLAZER_RELEASE_COMMIT
     $previousSequence = $env:BLAZER_RELEASE_SEQUENCE
     $previousRevision = $env:BLAZER_NIGHTLY_REVISION
+    $previousEngineHash = $env:BLAZER_WINDOWS_CORE_SHA256
+    $previousEngineVersion = $env:BLAZER_WINDOWS_CORE_VERSION
     try {
         $env:BLAZER_RELEASE_VERSION = $releaseVersion
         $env:BLAZER_RELEASE_USER_AGENT = if ($releaseVersion) { "Blazer/$releaseVersion" } else { $null }
@@ -168,6 +171,8 @@ function Build-Package {
         $env:BLAZER_RELEASE_COMMIT = $releaseCommit
         $env:BLAZER_RELEASE_SEQUENCE = if ($releaseSequence) { $releaseSequence.ToString([Globalization.CultureInfo]::InvariantCulture) } else { $null }
         $env:BLAZER_NIGHTLY_REVISION = if ($releaseRevision) { [string]$releaseRevision } else { $null }
+        $env:BLAZER_WINDOWS_CORE_SHA256 = if ($enginePin) { $enginePin['executable_sha256'] } else { $null }
+        $env:BLAZER_WINDOWS_CORE_VERSION = if ($enginePin) { $enginePin['version'] } else { $null }
         & cargo build --locked --target $target --target-dir $targetDirectory -p blazer --bin blazer @profileArguments
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed for Blazer (exit $LASTEXITCODE)." }
     } finally {
@@ -177,6 +182,8 @@ function Build-Package {
         $env:BLAZER_RELEASE_COMMIT = $previousCommit
         $env:BLAZER_RELEASE_SEQUENCE = $previousSequence
         $env:BLAZER_NIGHTLY_REVISION = $previousRevision
+        $env:BLAZER_WINDOWS_CORE_SHA256 = $previousEngineHash
+        $env:BLAZER_WINDOWS_CORE_VERSION = $previousEngineVersion
     }
 
     $directory = Join-Path $output 'client'
@@ -279,7 +286,8 @@ $output = [IO.Path]::GetFullPath($OutputDirectory, $workingDirectory)
 function Resolve-EnginePackage {
     $neighbor = Split-Path -Parent $repo
     $engineSource = Join-Path $repo 'src/infrastructure/client_engine'
-    $engineSha256 = Get-ApprovedSha256 (Join-Path $engineSource 'mod.rs') 'APPROVED_ENGINE_SHA256'
+    $engineSha256 = if ($enginePin) { $enginePin['executable_sha256'] }
+        else { Get-ApprovedSha256 (Join-Path $engineSource 'mod.rs') 'APPROVED_ENGINE_SHA256' }
     if (-not $BlazeCorePath) {
         $candidates = @(
             (Join-Path $neighbor "BlazeCore/downstream/artifacts/$target/release/blazecore.exe")
@@ -322,11 +330,8 @@ function Resolve-EnginePackage {
     @{ Engine = $BlazeCorePath; License = $BlazeCoreLicensePath; EngineHash = $engineSha256 }
 }
 
-$enginePackage = Resolve-EnginePackage
-$BlazeCorePath = $enginePackage.Engine
-$BlazeCoreLicensePath = $enginePackage.License
-$engineSha256 = $enginePackage.EngineHash
-
+$enginePin = if ($Installer -or $StableInstaller) { Get-BlazeCorePin $installerChannel }
+$releaseBundle = $null
 $mutex = [Threading.Mutex]::new($false, 'Local\Blazer.WindowsPackage')
 $locked = $false
 try {
@@ -336,6 +341,19 @@ try {
         $locked = $true
     }
     if (-not $locked) { throw 'Another Blazer Windows package build is running. Retry after it finishes.' }
+
+    if ($enginePin) {
+        if ($BlazeCorePath -or $BlazeCoreLicensePath) {
+            throw 'Public Windows builds use only the pinned BlazeCore release and its bundled notices.'
+        }
+        $releaseBundle = Get-BlazeCoreBundle $enginePin (Join-Path $targetDirectory 'blazecore-releases')
+        $BlazeCorePath = $releaseBundle.Engine
+        $BlazeCoreLicensePath = $releaseBundle.License
+    }
+    $enginePackage = Resolve-EnginePackage
+    $BlazeCorePath = $enginePackage.Engine
+    $BlazeCoreLicensePath = $enginePackage.License
+    $engineSha256 = $enginePackage.EngineHash
 
     $directory = Join-Path $output 'client'
     Assert-PackageDirectory $directory
@@ -350,4 +368,12 @@ try {
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
+    if ($releaseBundle) {
+        $resolved = (Resolve-Path -LiteralPath $releaseBundle.Directory).ProviderPath
+        $cache = [IO.Path]::GetFullPath((Join-Path $targetDirectory 'blazecore-releases'))
+        if ($resolved -ceq $releaseBundle.Directory -and
+            (Split-Path -Parent (Split-Path -Parent $resolved)) -ceq $cache) {
+            [IO.Directory]::Delete($resolved, $true)
+        }
+    }
 }

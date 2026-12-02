@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string[]]$Case = @())
+param([string[]]$Case = @(), [switch]$Isolated)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -10,6 +10,7 @@ foreach ($name in @('transaction.ps1','paths.ps1','service.ps1','provider.ps1'))
 }
 . (Join-Path $PSScriptRoot 'uninstall-user-data.ps1')
 $script:ProductionServiceStartPolicy = ${function:Start-BlazerServiceIfRequired}
+$script:ProductionServiceConfiguration = ${function:Set-BlazerService}
 $script:ProductionRegistryPath = ${function:Assert-BlazerRegistryPath}
 $script:NativeGetAcl = Get-Command -Name Get-Acl -CommandType Cmdlet
 
@@ -177,6 +178,72 @@ function Test-FreshRegistrationRollbackPreservesForeignFiles {
     foreach ($name in @('blazer.exe','blazer-installation.json','blazer-owned-files.json')) {
         Assert-True (-not [IO.File]::Exists((Join-Path $context.Directory $name))) "Fresh rollback retained generated file: $name"
     }
+}
+
+function Test-DamagedInstallationRecovery {
+    $context = New-Context 'damaged-installation'
+    $directory = $context.Directory
+    [void][IO.Directory]::CreateDirectory($directory)
+    $client = Join-Path $directory 'blazer.exe'
+    $core = Join-Path $directory 'blazecore.exe'
+    $foreign = Join-Path $directory 'foreign.txt'
+    $source = Join-Path $context.PayloadDirectory 'blazer.exe'
+    [IO.File]::WriteAllText($source, 'new-verified-client')
+    [IO.File]::WriteAllText($core, 'damaged-core')
+    [IO.File]::WriteAllText($foreign, 'keep')
+    $context.Payload.files[0].sha256 = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    $identity = @{ schema=1; product=$script:BlazerProduct; version='0.1'; channel='nightly'; sequence=10; commit=('a'*40) }
+    Write-BlazerJson (Join-Path $directory 'blazer-installation.json') $identity
+    Write-BlazerJson (Join-Path $directory 'blazer-owned-files.json') @{
+        schema=1; product=$script:BlazerProduct; files=@(
+            @{ path='blazer.exe'; sha256=('c'*64) }, @{ path='blazecore.exe'; sha256=('d'*64) }
+        )
+    }
+    $registered = @{ ProductId=$script:BlazerProduct; InstallDirectory=$directory; OperatorSid=$context.OperatorSid;
+        Version=$identity.version; Channel=$identity.channel; Sequence=$identity.sequence; Commit=$identity.commit }
+    Set-BlazerRegistration $registered
+    try {
+        $state = Get-BlazerValidatedState $context 'Install'
+        $state.Service = @{ PathName=$core; State='Running'; StartMode='Auto' }
+        $tx = New-BlazerTransaction $context $state
+        Assert-True ('blazer.exe' -cnotin $tx.OldNames) 'An absent file must not be copied into the backup.'
+        Assert-True ('blazecore.exe' -cin $tx.OldNames) 'Rollback needs existing bytes even when they were damaged.'
+        Set-BlazerTransactionProgress $tx 'files_changing'
+        Set-BlazerIncomingFiles $tx
+        Assert-True ([IO.File]::Exists($client)) 'Repair did not restore the missing client.'
+        $script:Events.Clear()
+        Assert-Throws { Restore-BlazerTransaction $tx } 'previous BlazeCore image was damaged'
+        Assert-True (-not [IO.File]::Exists($client)) 'Rollback must restore the original absence of the client.'
+        Assert-True ([IO.File]::ReadAllText($core) -ceq 'damaged-core') 'Rollback did not restore the original core bytes.'
+        Assert-True ([IO.File]::ReadAllText($foreign) -ceq 'keep') 'Repair touched an unowned file.'
+        Assert-True ($script:Events.Contains('ConfigureService') -and -not $script:Events.Contains('RestoreServiceState')) 'Rollback must not start the damaged LocalSystem image.'
+        $state.Service = @{ State='Stopped'; StartMode='Disabled' }
+        $state.Registration = Get-BlazerRegistration
+        $policy = Get-BlazerIncomingServicePolicy @{ State=$state }
+        Assert-True ($policy.StartMode -ceq 'Auto' -and $policy.State -ceq 'Running') 'Repair must retain the previous service policy.'
+
+        $context.Transaction = [Guid]::NewGuid().ToString('N')
+        $state = Get-BlazerValidatedState $context 'Uninstall'
+        $tx = New-BlazerTransaction $context $state
+        Set-BlazerTransactionProgress $tx 'files_changing'
+        Remove-BlazerOwnedFiles $directory $tx.OldNames
+        Remove-BlazerRegistration
+        Commit-BlazerTransaction $tx
+        Assert-True (-not [IO.File]::Exists($core)) 'Uninstall did not remove the damaged owned file.'
+        Assert-True ([IO.File]::ReadAllText($foreign) -ceq 'keep') 'Uninstall removed an unowned file.'
+    } finally { Remove-BlazerRegistration }
+}
+
+function Test-ReinstallIntoVacantDirectory {
+    $context = New-Context 'vacant-installation'
+    [void][IO.Directory]::CreateDirectory($context.Directory)
+    $source = Join-Path $context.PayloadDirectory 'blazer.exe'
+    [IO.File]::WriteAllText($source, 'verified-client')
+    $context.Payload.files[0].sha256 = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    $state = Get-BlazerValidatedState $context 'Install'
+    Assert-True ($null -eq $state.Registration) 'A protected empty directory is available for a fresh install.'
+    [IO.File]::WriteAllText((Join-Path $context.Directory 'foreign.txt'), 'keep')
+    Assert-Throws { Get-BlazerValidatedState $context 'Install' } 'contains files not owned'
 }
 
 function Test-EarlyCloseFailurePreservesRunningInstallation {
@@ -357,6 +424,20 @@ function Test-PriorServiceStates {
     }
 }
 
+function Test-RetryMarkedServiceConfiguration {
+    function Invoke-BlazerServiceConfiguration {
+        param($Directory, $OperatorSid, $StartMode)
+        Assert-FixturePath $Directory
+        if ($script:Events.Count -eq 0) { $script:Events.Add('Marked'); return 16 }
+        $script:Events.Add('Configured')
+        0
+    }
+    function Wait-BlazerService { param($State) $script:Events.Add('Wait:' + $State) }
+    $script:Events.Clear()
+    & $script:ProductionServiceConfiguration (New-CaseDirectory 'service-marked') 'S-1-5-21-111-222-333-1001' 'Auto'
+    Assert-True (($script:Events -join ',') -ceq 'Marked,Wait:Absent,Configured') 'Reconfiguration must wait for the pending deletion.'
+}
+
 function New-RegistrySecurityFixture {
     param([string]$Owner='S-1-5-32-544',[bool]$Protected=$true,
         [string]$Principal='S-1-5-32-545',[Security.AccessControl.RegistryRights]$Rights='ReadKey')
@@ -416,7 +497,14 @@ function Test-NativeRegistryReadOnlyPreflight {
 }
 
 try {
-    $tests=@('Test-GracefulProcessOrdering','Test-BackupAndRestore','Test-FreshRegistrationRollbackPreservesForeignFiles','Test-EarlyCloseFailurePreservesRunningInstallation','Test-AtomicJson','Test-CleanupTombstone','Test-OperationOrdering','Test-UpgradePolicy','Test-OptInUserDataRemoval','Test-PriorServiceStates','Test-RegistrySecurityPolicy','Test-NativeRegistryReadOnlyPreflight')
+    $tests=@(
+        'Test-GracefulProcessOrdering','Test-BackupAndRestore','Test-FreshRegistrationRollbackPreservesForeignFiles',
+        'Test-DamagedInstallationRecovery','Test-ReinstallIntoVacantDirectory',
+        'Test-EarlyCloseFailurePreservesRunningInstallation','Test-AtomicJson','Test-CleanupTombstone',
+        'Test-OperationOrdering','Test-UpgradePolicy','Test-OptInUserDataRemoval','Test-PriorServiceStates',
+        'Test-RetryMarkedServiceConfiguration','Test-RegistrySecurityPolicy'
+    )
+    if (-not $Isolated) { $tests += 'Test-NativeRegistryReadOnlyPreflight' }
     if(@($Case | Where-Object { $_ -notin $tests }).Count){throw 'Unknown installer acceptance case.'}
     foreach ($test in $tests) {
         if($Case.Count -gt 0 -and $test -notin $Case){continue}

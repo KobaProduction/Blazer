@@ -73,6 +73,8 @@ pub struct TrustedEngineSpec {
 
 pub struct BlazeCoreProcess {
     spec: TrustedEngineSpec,
+    #[cfg(windows)]
+    proxy_channels: bool,
     data_directory: PathBuf,
     child: Option<RuntimeProcess>,
     private_directory: Option<private::PrivateDirectory>,
@@ -90,6 +92,8 @@ impl BlazeCoreProcess {
     pub fn new(spec: TrustedEngineSpec, data_directory: PathBuf, port_override: u16) -> Self {
         Self {
             spec,
+            #[cfg(windows)]
+            proxy_channels: false,
             data_directory,
             child: None,
             private_directory: None,
@@ -104,8 +108,36 @@ impl BlazeCoreProcess {
         }
     }
 
+    #[cfg(windows)]
+    pub fn with_proxy_channels(mut self) -> Self {
+        self.proxy_channels = true;
+        self
+    }
+
+    fn proxy_spec(&self) -> TrustedEngineSpec {
+        #[cfg(windows)]
+        if self.proxy_channels
+            && let Some(spec) = crate::core_channels::selected_proxy(&self.data_directory)
+        {
+            return spec;
+        }
+        self.spec.clone()
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     fn prepare_profile(
         &mut self,
+        profile: &ProxyProfile,
+        document: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<private::PrivateDirectory, ClientError> {
+        let bundled = self.spec.clone();
+        self.prepare_profile_using(&bundled, profile, document, cancel)
+    }
+
+    fn prepare_profile_using(
+        &mut self,
+        spec: &TrustedEngineSpec,
         profile: &ProxyProfile,
         document: &[u8],
         cancel: &Cancellation,
@@ -118,32 +150,41 @@ impl BlazeCoreProcess {
             let document = Zeroizing::new(
                 serde_json::to_vec(&records).map_err(|_| ClientError::EngineInvalid)?,
             );
-            let directory = self.prepare(&document, cancel)?;
+            let directory = self.prepare_using(spec, &document, cancel)?;
             self.pending_observer = Some(prepared);
             return Ok(directory);
         }
         let _ = profile;
-        self.prepare(document, cancel)
+        self.prepare_using(spec, document, cancel)
     }
 
+    #[cfg(all(test, windows))]
     fn prepare(
         &self,
         document: &[u8],
         cancel: &Cancellation,
     ) -> Result<private::PrivateDirectory, ClientError> {
-        if !self.spec.source_path.is_absolute() {
+        self.prepare_using(&self.spec, document, cancel)
+    }
+
+    fn prepare_using(
+        &self,
+        spec: &TrustedEngineSpec,
+        document: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<private::PrivateDirectory, ClientError> {
+        if !spec.source_path.is_absolute() {
             return Err(ClientError::EngineUntrusted);
         }
-        let metadata =
-            fs::metadata(&self.spec.source_path).map_err(|_| ClientError::EngineNotFound)?;
+        let metadata = fs::metadata(&spec.source_path).map_err(|_| ClientError::EngineNotFound)?;
         if !metadata.is_file() || metadata.len() > 128 * 1024 * 1024 {
             return Err(ClientError::EngineUntrusted);
         }
         cancel.check()?;
         let directory = private::PrivateDirectory::create(&self.data_directory)?;
         let executable = directory.0.join(private::RUNTIME_EXECUTABLE);
-        fs::copy(&self.spec.source_path, &executable).map_err(|_| ClientError::EngineNotFound)?;
-        if file_sha256(&executable)? != self.spec.expected_sha256.to_ascii_uppercase() {
+        fs::copy(&spec.source_path, &executable).map_err(|_| ClientError::EngineNotFound)?;
+        if file_sha256(&executable)? != spec.expected_sha256.to_ascii_uppercase() {
             return Err(ClientError::EngineUntrusted);
         }
         #[cfg(unix)]
@@ -153,12 +194,7 @@ impl BlazeCoreProcess {
                 .map_err(|_| ClientError::EngineUntrusted)?;
         }
         cancel.check()?;
-        verify_version(
-            &executable,
-            &directory.0,
-            &self.spec.expected_version,
-            cancel,
-        )?;
+        verify_version(&executable, &directory.0, &spec.expected_version, cancel)?;
         let path = directory.0.join("profile.yaml");
         let mut file = OpenOptions::new()
             .write(true)
@@ -237,7 +273,7 @@ impl ClientEnginePort for BlazeCoreProcess {
         reuse_active_proxy: bool,
         settings: &vpn_domain::client::ProbeSettings,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
-        let mut context = Self::new(self.spec.clone(), self.data_directory.clone(), 0);
+        let mut context = Self::new(self.proxy_spec(), self.data_directory.clone(), 0);
         context.connection = self.connection;
         let profile = profile.clone();
         let active = active.cloned();
@@ -335,7 +371,8 @@ impl ClientEnginePort for BlazeCoreProcess {
             .local_addr()
             .map_err(|_| ClientError::EngineStart)?;
         let document = Zeroizing::new(config::render(profile, address.port(), routing)?);
-        let directory = self.prepare_profile(profile, &document, cancel)?;
+        let spec = self.proxy_spec();
+        let directory = self.prepare_profile_using(&spec, profile, &document, cancel)?;
         drop(reservation);
         self.start_config(directory, RunningConnection::LocalProxy(address), cancel)?;
         #[cfg(windows)]

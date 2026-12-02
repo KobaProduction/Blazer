@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "windows-x86_64": {
+    "stable": {
+      "tag": "v0.1",
+      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
+      "version": "0.1",
+      "archive_sha256": "66b42bcc6f3f8eacd87573045ebe3c6b6bdef4e86cbe203b7fb91c79ad52b90a",
+      "executable_sha256": "829c284a4ad4256d749be51c289158ce582630e8a45c79c7eb8fadcf425bc95e",
+      "proxy_contract": 1
+    },
+    "nightly": {
+      "tag": "nightly-0.1.1",
+      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
+      "version": "0.1.1",
+      "archive_sha256": "58491b4cf758cc6681380d6b6556a79f77a2ee406d2c612d1c58eda58d9628e0",
+      "executable_sha256": "e6efe3f35ea5641563420a7fac64f652a5fcede74456d05ac637600431e1d6ee",
+      "proxy_contract": 1
+    }
+  },
+  "linux-x86_64": {
+    "stable": {
+      "tag": "v0.1",
+      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
+      "version": "0.1",
+      "archive_sha256": "409492a165cfb60df006dabc2806b28fde262496dbee3b72133aed48de64bbb7",
+      "executable_sha256": "87774d492f0b1be2a7626a03f6365d9aef9a0483d7ae74ca6c188bc3c49a5216",
+      "proxy_contract": 1
+    },
+    "nightly": {
+      "tag": "nightly-0.1.1",
+      "commit": "78ae38c3cbbf37f9095cd6c919a904ffb1198359",
+      "version": "0.1.1",
+      "archive_sha256": "9e241ffd09e723f3eff636af6247d11f2a4fe22aea6458fb99e75353ba80e61f",
+      "executable_sha256": "0d7d5a55ac9bc6199fcad4ec1ef862267b9cde8ea2cbfe53009cb7de473fe6a8",
+      "proxy_contract": 1
+    }
+  }
+}

@@ -55,16 +55,24 @@ impl Default for ClientCoreOptions {
                 .map(PathBuf::from)
                 .map(|path| path.join("Blazer"))
                 .unwrap_or_default(),
-            engine_path: std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(|path| path.join("blazecore.exe")))
-                .unwrap_or_default(),
+            engine_path: bundled_engine_path(),
             local_proxy_port: 0,
-            expected_engine_sha256: APPROVED_ENGINE_SHA256.to_owned(),
-            expected_engine_version: APPROVED_ENGINE_VERSION.to_owned(),
+            expected_engine_sha256: option_env!("BLAZER_WINDOWS_CORE_SHA256")
+                .unwrap_or(APPROVED_ENGINE_SHA256)
+                .to_owned(),
+            expected_engine_version: option_env!("BLAZER_WINDOWS_CORE_VERSION")
+                .unwrap_or(APPROVED_ENGINE_VERSION)
+                .to_owned(),
             subscription_refresh: SubscriptionRefreshMode::Manual,
         }
     }
+}
+
+fn bundled_engine_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|path| path.join("blazecore.exe")))
+        .unwrap_or_default()
 }
 
 struct Envelope {
@@ -626,6 +634,14 @@ fn application(options: &ClientCoreOptions) -> Result<LoadedApplication, ClientE
         options.data_dir.clone(),
         options.local_proxy_port,
     );
+    #[cfg(windows)]
+    let engine = if option_env!("BLAZER_WINDOWS_CORE_VERSION").is_some()
+        && options.engine_path == bundled_engine_path()
+    {
+        engine.with_proxy_channels()
+    } else {
+        engine
+    };
     application_with_adapters(store, Box::new(engine))
 }
 

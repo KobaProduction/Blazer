@@ -6,9 +6,9 @@ function Invoke-BlazeCoreGit {
 }
 
 function Get-BlazeCoreSource {
-    param([string]$Repository, [string]$Work)
+    param([string]$Repository, [string]$Work, [Collections.IDictionary]$ReleasePin)
 
-    $revision = '10512be664e2100bb4a0ad3bb95f6c70a184ee2d'
+    $revision = if ($ReleasePin) { $ReleasePin['commit'] } else { '10512be664e2100bb4a0ad3bb95f6c70a184ee2d' }
     $source = Join-Path $Work 'blazecore-source'
     if (-not (Test-Path -LiteralPath $source)) {
         Invoke-BlazeCoreGit @('init', '--quiet', $source)

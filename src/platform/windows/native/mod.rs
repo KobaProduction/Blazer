@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod core_selection;
 mod updates;
 
 use client_core::{ClientCoreOptions, ClientHandle, SubscriptionRefreshMode};
@@ -52,6 +53,7 @@ fn create_window(
     creation: &eframe::CreationContext<'_>,
     options: ClientCoreOptions,
 ) -> Result<BlazerView, std::io::Error> {
+    let core_selection = core_selection::controls(&creation.egui_ctx, options.data_dir.clone());
     let client = ClientHandle::spawn(options).map_err(|error| {
         std::io::Error::other(localization::text(Locale::Russian, error_key(error)))
     })?;
@@ -64,6 +66,7 @@ fn create_window(
     }));
     let mut host = ui_host();
     host.app_updates = Some(updates::controls(&creation.egui_ctx));
+    host.proxy_core = core_selection;
     Ok(BlazerView::new(
         &creation.egui_ctx,
         Controller::new(client, dirty),

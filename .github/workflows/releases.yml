@@ -15,8 +15,65 @@ env:
   BLAZER_ANDROID_VERSION_CODE_BASE: ${{ vars.BLAZER_ANDROID_VERSION_CODE_BASE }}
 
 jobs:
-  windows:
+  preflight:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.candidate.outputs.channel }}
+    steps:
+      - name: Select a current release candidate
+        id: candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -ceq 'refs/heads/main') {
+            $current = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not verify the current main commit.' }
+            if ($current -cne $env:GITHUB_SHA) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Nightly skipped because a newer commit is already on main.'
+              return
+            }
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT 'channel=nightly'
+            return
+          }
+          if ($env:GITHUB_REF -cnotmatch '^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Stable requires an exact vX.Y tag.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT 'channel=stable'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.candidate.outputs.channel != ''
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the release inputs before building
+        if: steps.candidate.outputs.channel != ''
+        shell: pwsh
+        env:
+          BLAZER_RELEASE_CHANNEL: ${{ steps.candidate.outputs.channel }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BLAZER_RELEASE_CHANNEL -ceq 'stable') {
+            $tagCommit = git rev-parse --verify "${env:GITHUB_REF}^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $tagCommit -cne (git rev-parse HEAD)) {
+              throw 'The Stable tag does not point to the workflow checkout.'
+            }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            if ($LASTEXITCODE -ne 0) { throw 'Stable requires a commit merged into main.' }
+          }
+          . ./scripts/blazecore-release-input.ps1
+          foreach ($platform in 'windows-x86_64', 'linux-x86_64') {
+            Get-BlazeCorePin $env:BLAZER_RELEASE_CHANNEL $platform | Out-Null
+          }
+
+  windows:
+    needs: preflight
+    if: needs.preflight.outputs.channel != ''
     runs-on: windows-2025
     timeout-minutes: 35
     permissions:
@@ -34,8 +91,6 @@ jobs:
         run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
       - name: Build Windows installer
         shell: pwsh
-        env:
-          BLAZER_WINDOWS_CORE_SETUP_URL: ${{ vars.BLAZER_WINDOWS_CORE_SETUP_URL }}
         run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
       - name: Preserve Windows release bytes for retry
         id: package
@@ -46,11 +101,12 @@ jobs:
             ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-setup.exe
             ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-update.json
           if-no-files-found: error
-          retention-days: 2
+          retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
           compression-level: 0
 
   linux:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: preflight
+    if: needs.preflight.outputs.channel != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -85,13 +141,15 @@ jobs:
             ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-update.json
             ${{ runner.temp }}/blazer-release-output/Blazer-*-linux-x86_64-rpm-update.json
           if-no-files-found: error
-          retention-days: 2
+          retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
           compression-level: 0
 
   android:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: preflight
+    if: needs.preflight.outputs.channel != ''
     runs-on: windows-2025
     timeout-minutes: 120
+    environment: ${{ needs.preflight.outputs.channel }}
     permissions:
       contents: read
     outputs:
@@ -121,6 +179,7 @@ jobs:
         env:
           BLAZER_ANDROID_NIGHTLY_SIGNING_KEY: ${{ secrets.BLAZER_ANDROID_NIGHTLY_SIGNING_KEY }}
           BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD: ${{ secrets.BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD }}
+          BLAZER_ANDROID_NIGHTLY_CERT_SHA256: 576692f947985bfa0c79f82c998b6239df5d082863b02e863a794f6c7f1505ae
         run: ./scripts/release-github.ps1 -Stage Build -Platform android
       - name: Build and sign the Android Stable APK
         if: startsWith(github.ref, 'refs/tags/v')
@@ -128,6 +187,7 @@ jobs:
         env:
           BLAZER_ANDROID_STABLE_SIGNING_KEY: ${{ secrets.BLAZER_ANDROID_STABLE_SIGNING_KEY }}
           BLAZER_ANDROID_STABLE_STORE_PASSWORD: ${{ secrets.BLAZER_ANDROID_STABLE_STORE_PASSWORD }}
+          BLAZER_ANDROID_STABLE_CERT_SHA256: ${{ vars.BLAZER_ANDROID_STABLE_CERT_SHA256 }}
         run: ./scripts/release-github.ps1 -Stage Build -Platform android
       - name: Preserve Android release bytes for retry
         id: package
@@ -138,7 +198,7 @@ jobs:
             ${{ runner.temp }}/blazer-release-output/Blazer-*-android.apk
             ${{ runner.temp }}/blazer-release-output/Blazer-*-android-update.json
           if-no-files-found: error
-          retention-days: 2
+          retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
           compression-level: 0
 
   publish:

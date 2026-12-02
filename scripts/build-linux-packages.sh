@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+umask 022
 
 if [[ $# != 8 ]]; then
     echo 'Usage: build-linux-packages.sh CHANNEL VERSION SEQUENCE CLIENT BLAZECORE CORE_LICENSE_DIR DEB RPM' >&2
@@ -37,6 +38,9 @@ for binary in "$client" "$core"; do
         exit 2
     fi
 done
+
+SOURCE_DATE_EPOCH=$(git -C "$repo" show -s --format=%ct HEAD)
+export SOURCE_DATE_EPOCH
 
 stage=$(mktemp -d)
 deb_pending=''
@@ -83,7 +87,7 @@ EOF
 }
 
 build_deb() {
-    local linked
+    local linked installed_size
     install -d "$root/DEBIAN" "$stage/debian"
     cat > "$stage/debian/control" <<EOF
 Source: blazer
@@ -100,6 +104,12 @@ EOF
         echo 'Could not determine the Ubuntu runtime dependencies.' >&2
         return 1
     fi
+    # Debian Installed-Size counts file bytes and a baseline per directory.
+    installed_size=$(find "$root/usr" -printf '%y %s\n' | awk '
+        $1 == "f" || $1 == "l" { size += int(($2 + 1023) / 1024); next }
+        { size++ }
+        END { print size }
+    ')
     cat > "$root/DEBIAN/control" <<EOF
 Package: $package
 Version: $deb_version
@@ -107,14 +117,15 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: $maintainer
-Installed-Size: $(du -sk "$root/usr" | cut -f1)
+Installed-Size: $installed_size
 Depends: ${linked#shlibs:Depends=}, libegl1, libgl1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
 Recommends: gnome-keyring, iproute2, nftables
 Homepage: https://github.com/KobaProduction/Blazer
 Description: $title VPN client
  Native Rust desktop client with the matching BlazeCore runtime.
 EOF
-    dpkg-deb --root-owner-group -Zxz --build "$root" "$deb_pending"
+    find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+    dpkg-deb --root-owner-group -Zxz -z6 --threads-max=1 --build "$root" "$deb_pending"
 }
 
 build_rpm() {
@@ -122,6 +133,10 @@ build_rpm() {
     install -d "$rpm_work"
     cat > "$stage/blazer.spec" <<EOF
 %global debug_package %{nil}
+%global _buildhost blazer-release
+%global _binary_payload w9.gzdio
+%global source_date_epoch_from_changelog 0
+%global use_source_date_epoch_as_buildtime 1
 # Nightly and Stable can ship identical BlazeCore ELFs in different directories.
 %global _build_id_links none
 # Keep the exact BlazeCore bytes used to compile the client's engine identity.

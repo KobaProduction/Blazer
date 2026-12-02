@@ -7,7 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
-. (Join-Path $PSScriptRoot 'blazecore-source.ps1')
+. (Join-Path $PSScriptRoot 'blazecore-release-input.ps1')
+. (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
 
 function Invoke-Gh {
     param([string[]]$Arguments)
@@ -16,60 +17,6 @@ function Invoke-Gh {
     $result
 }
 
-function Get-ConfiguredDownload {
-    param([string]$Variable)
-    $value = [Environment]::GetEnvironmentVariable($Variable, 'Process')
-    $configured = $null
-    if (-not [uri]::TryCreate($value, [UriKind]::Absolute, [ref]$configured) -or
-        $configured.Scheme -cne 'https' -or $configured.UserInfo) {
-        throw "$Variable must be a configured HTTPS URL without credentials."
-    }
-    $configured.AbsoluteUri
-}
-
-function Find-EngineInstaller {
-    if ($env:BLAZER_WINDOWS_CORE_SETUP_URL) { return Get-ConfiguredDownload 'BLAZER_WINDOWS_CORE_SETUP_URL' }
-    $response = Invoke-WebRequest -Uri "$api/releases/tags/nightly" -Headers $readHeaders -SkipHttpErrorCheck -TimeoutSec 15
-    if ($response.StatusCode -notin @(200, 404)) {
-        throw "Nightly release lookup returned HTTP $($response.StatusCode)."
-    }
-    if ($response.StatusCode -eq 200) {
-        $release = $response.Content | ConvertFrom-Json
-        $manifestAsset = Get-AssetFromList $release.assets $manifestName
-        if ($manifestAsset) { return Get-EngineInstallerUrl $release.assets $manifestAsset }
-    }
-    throw 'Set BLAZER_WINDOWS_CORE_SETUP_URL to an approved installer to initialize the first release.'
-}
-
-function Get-EngineInstallerUrl {
-    param($Assets, $ManifestAsset)
-
-    $manifest = Read-ReleaseManifest $ManifestAsset 'nightly'
-    $setup = $manifest['packages']['windows-x86_64']
-    if (-not $setup -or $setup['name'] -cnotmatch '^Blazer-nightly-[a-z0-9.-]+-windows-x86_64-setup\.exe$' -or
-        $setup['sha256'] -cnotmatch '^[a-f0-9]{64}$') {
-        throw 'The published manifest does not describe a Windows installer.'
-    }
-    $asset = Get-AssetFromList $Assets $setup['name']
-    Assert-AssetMatch $asset @{ name = $setup['name']; size = $setup['size']; digest = "sha256:$($setup['sha256'])" }
-    $url = "$githubUrl/releases/download/nightly/$($asset.name)"
-    if ($asset.browser_download_url -cne $url) { throw 'Unexpected Windows core source URL.' }
-    $url
-}
-
-function Expand-EngineFiles {
-    param([string]$Installer, [string]$Destination)
-
-    $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
-    if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
-        throw '7-Zip is required to extract BlazeCore from the previous installer.'
-    }
-    & $sevenZip x -y "-o$Destination" $Installer '-ir!blazecore.exe' '-ir!LICENSE-BLAZECORE' '-ir!THIRD_PARTY_NOTICES.md' '-ir!*/licenses/*' | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Windows core extraction failed.' }
-    $engines = @(Get-ChildItem -LiteralPath $Destination -Recurse -File -Filter 'blazecore.exe')
-    if ($engines.Count -ne 1) { throw 'The core installer must contain exactly one blazecore.exe.' }
-    $engines[0].Directory.FullName
-}
 function Get-NightlyRelease {
     $matching = @(Get-Releases | Where-Object tag_name -CEQ 'nightly')
     if ($matching.Count -eq 0) { return }
@@ -333,8 +280,19 @@ function Write-NightlyNotes {
 function Clear-OldNightlyAssets {
     param($Release, $Packages)
 
+    $assets = @(Get-ReleaseAssets $Release)
     $keep = @($manifestName) + @($Packages.package.name)
-    foreach ($asset in @(Get-ReleaseAssets $Release)) {
+    $backup = Get-AssetFromList $assets $manifestBackupName
+    if ($backup -and ([datetimeoffset]$backup.updated_at).AddHours(1) -gt [datetimeoffset]::UtcNow) {
+        # A client that fetched the previous manifest can still finish its download.
+        $previous = Read-ReleaseManifest $backup 'nightly'
+        $keep += $manifestBackupName
+        foreach ($target in $targets.Keys) {
+            $package = $previous['packages'][$target]
+            if ($package) { $keep += $package['name'] }
+        }
+    }
+    foreach ($asset in $assets) {
         if ($asset.name -cin $keep) { continue }
         if ($asset.name -cmatch $nightlyManagedPattern -or $asset.name -cin @($manifestBackupName, 'updates.json')) {
             Remove-ReleaseAsset $asset
@@ -367,19 +325,27 @@ function Rename-ReleaseAsset {
 }
 
 function Promote-NightlyManifest {
-    param($Release, $Pending, $Current)
+    param($Release, $Pending, $Current, $Expected)
 
     if ($Current) {
         $backup = Get-NamedAsset $Release $manifestBackupName
         if ($backup) { Remove-ReleaseAsset $backup }
         Rename-ReleaseAsset $Current $manifestBackupName
     }
-    try { Rename-ReleaseAsset $Pending $manifestName }
-    catch {
-        if ($Current -and -not (Get-NamedAsset $Release $manifestName)) {
-            Rename-ReleaseAsset $Current $manifestName
+    try {
+        Rename-ReleaseAsset $Pending $manifestName
+        $published = Get-NamedAsset $Release $manifestName
+        Assert-AssetMatch $published $Expected
+        Read-PublicAsset $published 'nightly'
+    } catch {
+        $failure = $_
+        $published = Get-NamedAsset $Release $manifestName
+        if ($published -and $published.id -eq $Pending.id) {
+            Rename-ReleaseAsset $published $Pending.name
+            $published = $null
         }
-        throw
+        if ($Current -and -not $published) { Rename-ReleaseAsset $Current $manifestName }
+        throw $failure
     }
 }
 
@@ -390,6 +356,7 @@ function Get-ActiveNightlyManifest {
     if ($active) { return $active }
     $backup = Get-NamedAsset $Release $manifestBackupName
     if ($backup) {
+        Read-ReleaseManifest $backup 'nightly' | Out-Null
         Rename-ReleaseAsset $backup $manifestName
         Get-NamedAsset $Release $manifestName
     }
@@ -413,6 +380,19 @@ function Read-CommittedNightlyPackages {
     }
 }
 
+function Repair-CommittedNightly {
+    param($Release, $Manifest)
+
+    $packages = @(Read-CommittedNightlyPackages $Release $Manifest)
+    if ($Release.name -ceq $nightlyTitle) {
+        Clear-OldNightlyAssets $Release $packages
+        return
+    }
+    $backup = Get-NamedAsset $Release $manifestBackupName
+    $previousCommit = if ($backup) { (Read-ReleaseManifest $backup 'nightly')['commit'] } else { '' }
+    Complete-Nightly $Release $packages $previousCommit
+}
+
 function Publish-Nightly {
     $release = Get-NightlyRelease
     $active = Get-ActiveNightlyManifest $release
@@ -423,17 +403,13 @@ function Publish-Nightly {
     }
 
     if ($previous -and $previous['sequence'] -eq $sequence) {
-        $packages = @(Read-CommittedNightlyPackages $release $previous)
-        $backup = Get-NamedAsset $release $manifestBackupName
-        $previousCommit = if ($backup) { (Read-ReleaseManifest $backup 'nightly')['commit'] } else { '' }
-        if ($backup -or $release.name -cne $nightlyTitle) {
-            Complete-Nightly $release $packages $previousCommit
-        } else {
-            Clear-OldNightlyAssets $release $packages
-        }
+        Repair-CommittedNightly $release $previous
         return
     }
     if (-not (Test-MainHead)) { return }
+    if ($previous -and [version]$previous['version'] -gt [version]$version) {
+        throw 'Nightly version must not decrease.'
+    }
     if ($previous -and $previous['packages']['android']['version_code'] -ge (Get-AndroidVersionCode)) {
         throw 'Nightly Android versionCode must increase.'
     }
@@ -448,10 +424,7 @@ function Publish-Nightly {
     $pending = Send-ReleaseAsset $release $staged
     Read-PublicAsset $pending 'nightly'
     if (-not (Test-MainHead)) { return }
-    Promote-NightlyManifest $release $pending $active
-    $published = Get-NamedAsset $release $manifestName
-    Assert-AssetMatch $published $manifest
-    Read-PublicAsset $published 'nightly'
+    Promote-NightlyManifest $release $pending $active $manifest
     $previousCommit = if ($previous) { $previous['commit'] } else { '' }
     Complete-Nightly $release $packages $previousCommit
 }
@@ -495,6 +468,12 @@ function Publish-Stable {
     $releases = @(Get-StableReleases)
     $matching = @($releases | Where-Object tag_name -CEQ $tag)
     if ($matching.Count -gt 1) { throw "Multiple releases already use $tag." }
+    if ($matching.Count -and -not $matching[0].draft) {
+        if ($matching[0].prerelease) { throw "Release $tag must not be a prerelease." }
+        Assert-StableAssets $matching[0] $files
+        return
+    }
+    Assert-StableUpgrade $releases
     if (-not $matching.Count) {
         $previous = $releases | Where-Object {
             -not $_.draft -and -not $_.prerelease -and [version]$_.tag_name.Substring(1) -lt [version]$version
@@ -509,41 +488,35 @@ function Publish-Stable {
 
     $release = $matching[0]
     if ($release.prerelease) { throw "Release $tag must not be a prerelease." }
-    if (-not $release.draft) {
-        Assert-StableAssets $release $files
-        return
-    }
-
     foreach ($file in $files) { Send-ReleaseAsset $release $file | Out-Null }
     $draft = Invoke-Gh @('api', "repos/$repository/releases/$($release.id)") | ConvertFrom-Json
     if (-not $draft.draft -or $draft.prerelease -or $draft.tag_name -cne $tag) {
         throw "The expected Stable draft for $tag changed."
     }
     Assert-StableAssets $draft $files
-    $latest = Get-NextStableLatest
     Assert-StableTag $tag
     $published = Invoke-Gh @('api', '--method', 'PATCH', "repos/$repository/releases/$($draft.id)",
-        '-F', 'draft=false', '-f', "make_latest=$latest") | ConvertFrom-Json
+        '-F', 'draft=false', '-f', 'make_latest=true') | ConvertFrom-Json
     if ($published.id -ne $draft.id -or $published.draft -or $published.prerelease -or $published.tag_name -cne $tag) {
         throw "Could not confirm publication of the verified Stable draft for $tag."
     }
 }
 
-function Get-NextStableLatest {
-    $published = Get-StableReleases | Where-Object { -not $_.draft -and -not $_.prerelease } |
+function Assert-StableUpgrade {
+    param($Releases)
+
+    $published = $Releases | Where-Object { -not $_.draft -and -not $_.prerelease } |
         Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 1
-    if (-not $published) { return 'true' }
+    if (-not $published) { return }
     $publishedVersion = $published.tag_name.Substring(1)
-    if ([version]$publishedVersion -gt [version]$version) { return 'false' }
+    if ([version]$publishedVersion -ge [version]$version) { throw 'Stable version must increase.' }
     $asset = Get-AssetFromList @(Get-ReleaseAssets $published) $manifestName
-    if ($asset) {
-        if ($asset.size -gt 16KB) { throw 'The previous Stable Android manifest exceeds its size limit.' }
-        $previous = Read-ReleaseManifest $asset $published.tag_name
-        if ($previous['packages']['android']['version_code'] -ge (Get-AndroidVersionCode)) {
-            throw 'Latest Stable Android versionCode must increase.'
-        }
+    if (-not $asset) { throw "Previous Stable release $($published.tag_name) has no verified manifest." }
+    $previous = Read-ReleaseManifest $asset $published.tag_name
+    if ($previous['version'] -cne $publishedVersion) { throw 'Previous Stable manifest does not match its tag.' }
+    if ($previous['packages']['android']['version_code'] -ge (Get-AndroidVersionCode)) {
+        throw 'Stable Android versionCode must increase.'
     }
-    'true'
 }
 
 function Write-PackageMetadata {
@@ -569,49 +542,31 @@ function Write-PackageMetadata {
 }
 
 function Build-WindowsRelease {
-    $cache = Join-Path $env:RUNNER_TEMP 'blazer-engine-windows'
-    [IO.Directory]::CreateDirectory($cache) | Out-Null
-    $installer = Join-Path $cache 'core-source-setup.exe'
-    Save-PublicAsset (Find-EngineInstaller) $installer
-    $engine = Expand-EngineFiles $installer (Join-Path $cache 'engine')
     $options = @{
         Configuration = 'Release'
         OutputDirectory = $output
-        BlazeCorePath = Join-Path $engine 'blazecore.exe'
-        BlazeCoreLicensePath = Join-Path $engine 'LICENSE-BLAZECORE'
     }
     if ($nightly) { $options.Installer = $true } else { $options.StableInstaller = $true }
     & "$PSScriptRoot/build-windows.ps1" @options
     Write-PackageMetadata 'windows-x86_64'
 }
-function Build-LinuxCore {
-    param([string]$Target)
-
-    $work = Join-Path $env:RUNNER_TEMP 'blazer-linux-core'
-    $source = Get-BlazeCoreSource $repo $work
-    $outputDirectory = Join-Path $work 'build'
-    rustup toolchain install 1.99.1 --profile minimal | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Could not install the Linux BlazeCore toolchain.' }
-    Push-Location -LiteralPath $source
-    try {
-        cargo +1.99.1 build --locked --release --target $Target --target-dir $outputDirectory --bin blazecore | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw 'The Linux BlazeCore build failed.' }
-    } finally { Pop-Location }
-
-    $core = Join-Path $outputDirectory "$Target/release/blazecore"
-    $identity = & $core -V
-    if ($LASTEXITCODE -ne 0 -or $identity -cnotmatch '^BlazeCore (?<version>[0-9]+\.[0-9]+\.[0-9]+)(\+[a-zA-Z0-9.-]+)?$') {
+function Get-LinuxCoreBundle {
+    $platform = 'linux-x86_64'
+    $pin = Get-BlazeCorePin $channel $platform
+    $bundle = Get-BlazeCoreBundle $pin (Join-Path $env:RUNNER_TEMP 'blazer-linux-core') $platform
+    $identity = & $bundle.Engine -V
+    if ($LASTEXITCODE -ne 0 -or $identity -cne "BlazeCore $($pin['version'])") {
         throw 'Unexpected Linux BlazeCore version.'
     }
-    $env:BLAZER_LINUX_CORE_VERSION = $Matches.version
-    $env:BLAZER_LINUX_CORE_SHA256 = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
-    [pscustomobject]@{ Binary = $core; LicenseDirectory = $source }
+    $env:BLAZER_LINUX_CORE_VERSION = $pin['version']
+    $env:BLAZER_LINUX_CORE_SHA256 = $pin['executable_sha256']
+    $bundle
 }
 
 function Build-LinuxRelease {
     if (-not $IsLinux) { throw 'The Linux release must build on a Linux runner.' }
     $rustTarget = 'x86_64-unknown-linux-gnu'
-    $core = Build-LinuxCore $rustTarget
+    $core = Get-LinuxCoreBundle
 
     $env:BLAZER_RELEASE_VERSION = $version
     $env:BLAZER_RELEASE_USER_AGENT = "Blazer/$version"
@@ -626,7 +581,7 @@ function Build-LinuxRelease {
     $binary = Join-Path $targetRoot "$rustTarget/release/blazer-linux"
     $deb = Join-Path $output (Get-PackageName 'linux-x86_64')
     $rpm = Join-Path $output (Get-PackageName 'linux-x86_64-rpm')
-    bash "$PSScriptRoot/build-linux-packages.sh" $channel $version $sequence $binary $core.Binary $core.LicenseDirectory $deb $rpm
+    bash "$PSScriptRoot/build-linux-packages.sh" $channel $version $sequence $binary $core.Engine $core.Directory $deb $rpm
     if ($LASTEXITCODE -ne 0) { throw 'Linux package build failed.' }
     Write-PackageMetadata 'linux-x86_64'
     Write-PackageMetadata 'linux-x86_64-rpm'
@@ -681,9 +636,7 @@ $revision = if ($nightly) { Get-NightlyRevision $repo $version }
 $nightlyTitle = "Nightly $version.$revision"
 if (-not $nightly -and $env:GITHUB_REF -cne "refs/tags/v$version") { throw 'The stable release must run on its vX.Y tag.' }
 $channel = if ($nightly) { 'nightly' } else { 'stable' }
-$api = "https://api.github.com/repos/$repository"
 $githubUrl = "https://github.com/$repository"
-$readHeaders = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Blazer-release-build' }
 $manifestName = 'release-manifest.json'
 $manifestBackupName = "$manifestName.previous"
 $manifestStem = [IO.Path]::GetFileNameWithoutExtension($manifestName)

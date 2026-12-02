@@ -47,8 +47,9 @@ function Remove-BlazerService {
     Wait-BlazerService 'Absent'
 }
 
-function Set-BlazerService {
+function Invoke-BlazerServiceConfiguration {
     param([string]$Directory, [string]$OperatorSid, [string]$StartMode)
+    Assert-BlazerOwnedService (Get-BlazerServiceState) $Directory $OperatorSid
     $command = '"{0}" windows-tun-service {1}' -f (Join-Path $Directory 'blazecore.exe'), $OperatorSid
     $mode = if ($StartMode -eq 'Auto') { 'Automatic' } else { $StartMode }
     $service = Get-CimInstance Win32_Service -Filter "Name='BlazeCoreTun'"
@@ -59,7 +60,19 @@ function Set-BlazerService {
             Name=$script:BlazerServiceName; DisplayName='Blazer VPN tunnel'; PathName=$command;
             ServiceType=[byte]16; ErrorControl=[byte]1; StartMode=$mode; StartName='LocalSystem'; DesktopInteract=$false }
     }
-    if ($result.ReturnValue -ne 0) { throw "Configuring BlazeCoreTun failed: SCM result $($result.ReturnValue)." }
+    $result.ReturnValue
+}
+
+function Set-BlazerService {
+    param([string]$Directory, [string]$OperatorSid, [string]$StartMode)
+    $code = Invoke-BlazerServiceConfiguration $Directory $OperatorSid $StartMode
+    if ($code -eq 16) {
+        # A stopped service can remain marked for deletion while another SCM
+        # client still has it open. Recover only after that entry is gone.
+        Wait-BlazerService 'Absent'
+        $code = Invoke-BlazerServiceConfiguration $Directory $OperatorSid $StartMode
+    }
+    if ($code -ne 0) { throw "Configuring BlazeCoreTun failed: SCM result $code." }
 }
 
 function Start-BlazerServiceIfRequired {

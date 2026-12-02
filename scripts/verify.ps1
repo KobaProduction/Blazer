@@ -30,6 +30,11 @@ try {
         Invoke-CargoGate (@('check', '--all-targets') + $workspaceChecks)
     }
     if ($Stage -in @('All', 'Test')) {
+        & pwsh -NoLogo -NoProfile -File "$PSScriptRoot/test-release-github.ps1"
+        if ($LASTEXITCODE -ne 0) { throw 'The release publisher fixture failed.' }
+        $windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PSScriptRoot/installer/test-installer.ps1" -Isolated
+        if ($LASTEXITCODE -ne 0) { throw 'The Windows installer fixture failed.' }
         Invoke-CargoGate (@('test') + $workspaceChecks)
     }
     if ($Stage -in @('All', 'Build')) {
