@@ -7,20 +7,18 @@ pub type PickImportFile = Arc<dyn Fn(&str) -> ImportResult + Send + Sync>;
 pub type CaptureQrImage = Arc<dyn Fn() -> ImportResult + Send + Sync>;
 pub type ScanQrCamera = Arc<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>;
 pub type OpenUpdates = Arc<dyn Fn(&str) + Send + Sync>;
-pub type SelectCore = Arc<dyn Fn(Option<ReleaseChannel>) + Send + Sync>;
+pub type SelectCore = Arc<dyn Fn(ReleaseChannel) + Send + Sync>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CoreSelectionStatus {
-    pub selected: Option<ReleaseChannel>,
-    pub busy: bool,
+    pub selected: ReleaseChannel,
     pub pending_channel: Option<ReleaseChannel>,
-    pub stable_downloaded: bool,
-    pub nightly_downloaded: bool,
+    pub stable_ready: bool,
+    pub nightly_ready: bool,
     pub error: Option<String>,
 }
 
 pub struct ProxyCoreSelection {
-    pub bundled_version: &'static str,
     pub stable: Option<String>,
     pub nightly: Option<String>,
     pub select: SelectCore,

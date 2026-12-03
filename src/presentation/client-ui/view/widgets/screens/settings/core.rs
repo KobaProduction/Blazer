@@ -12,33 +12,27 @@ impl ViewFrame<'_> {
         let status = (core.status)();
         let options = [
             (
-                None,
-                self.tr(Key::ProxyCoreBundled),
-                Some(core.bundled_version),
-                true,
-            ),
-            (
-                Some(ReleaseChannel::Stable),
+                ReleaseChannel::Stable,
                 "Stable",
                 core.stable.as_deref(),
-                status.stable_downloaded,
+                status.stable_ready,
             ),
             (
-                Some(ReleaseChannel::Nightly),
+                ReleaseChannel::Nightly,
                 "Nightly",
                 core.nightly.as_deref(),
-                status.nightly_downloaded,
+                status.nightly_ready,
             ),
         ];
         group(ui, Some(self.tr(Key::ProxyCore)), |ui| {
-            for (index, (channel, name, version, downloaded)) in options.into_iter().enumerate() {
+            for (index, (channel, name, version, ready)) in options.into_iter().enumerate() {
                 if index > 0 {
                     divider(ui);
                 }
                 let label =
                     version.map_or_else(|| name.into(), |version| format!("{name} {version}"));
                 setting_row(ui, &label, |ui| {
-                    if self.core_action(ui, &status, channel, version.is_some(), downloaded) {
+                    if self.core_action(ui, &status, channel, version.is_some(), ready) {
                         (core.select)(channel);
                     }
                 });
@@ -58,11 +52,11 @@ impl ViewFrame<'_> {
         &self,
         ui: &mut egui::Ui,
         status: &CoreSelectionStatus,
-        channel: Option<ReleaseChannel>,
+        channel: ReleaseChannel,
         available: bool,
-        downloaded: bool,
+        ready: bool,
     ) -> bool {
-        let pending = status.busy && status.pending_channel == channel;
+        let pending = status.pending_channel == Some(channel);
         let caption = if pending {
             Key::ProxyCoreChecking
         } else if channel == status.selected {
@@ -70,13 +64,16 @@ impl ViewFrame<'_> {
         } else if !available {
             Key::ProxyCoreUnavailable
         } else {
-            let action = if downloaded {
+            let action = if ready {
                 Key::Select
             } else {
                 Key::ProxyCoreDownload
             };
             return ui
-                .add_enabled(!status.busy, secondary_action(ui, self.tr(action)))
+                .add_enabled(
+                    status.pending_channel.is_none(),
+                    secondary_action(ui, self.tr(action)),
+                )
                 .clicked();
         };
         ui.add_sized(
