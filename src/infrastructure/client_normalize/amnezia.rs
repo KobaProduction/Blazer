@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::net::IpAddr;
 
 use base64::{
     Engine as _,
@@ -9,7 +10,9 @@ use serde_json::Value;
 use vpn_application::MAX_SUBSCRIPTION_BYTES;
 use zeroize::Zeroizing;
 
-use super::{ClientError, ProxyProfile, bracket_host, endpoint_host, json, wireguard};
+use super::{
+    ClientError, NormalizationBudget, ProxyProfile, bracket_host, endpoint_host, json, wireguard,
+};
 
 const AWG_FIELDS: &[&str] = &[
     "Jc",
@@ -39,7 +42,10 @@ const AWG_FIELDS: &[&str] = &[
     "DisableCookies",
 ];
 
-pub(super) fn parse_link(encoded: &str) -> Result<ProxyProfile, ClientError> {
+pub(super) fn parse_link(
+    encoded: &str,
+    budget: &mut NormalizationBudget,
+) -> Result<ProxyProfile, ClientError> {
     let decoded = Zeroizing::new(
         URL_SAFE_NO_PAD
             .decode(encoded)
@@ -49,10 +55,11 @@ pub(super) fn parse_link(encoded: &str) -> Result<ProxyProfile, ClientError> {
     if let Ok(text) = std::str::from_utf8(&decoded) {
         let text = text.trim().trim_start_matches('\u{feff}').trim();
         if is_client_document(text) {
+            budget.charge(decoded.len())?;
             return parse_document(text);
         }
     }
-    let inflated = inflate_qt(&decoded)?;
+    let inflated = inflate_qt(&decoded, budget)?;
     let text = std::str::from_utf8(&inflated)
         .map_err(|_| ClientError::InvalidSubscription)?
         .trim()
@@ -61,7 +68,10 @@ pub(super) fn parse_link(encoded: &str) -> Result<ProxyProfile, ClientError> {
     parse_document(text)
 }
 
-fn inflate_qt(decoded: &[u8]) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+fn inflate_qt(
+    decoded: &[u8],
+    budget: &mut NormalizationBudget,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     let (header, stream) = decoded
         .split_first_chunk::<4>()
         .ok_or(ClientError::InvalidSubscription)?;
@@ -69,6 +79,7 @@ fn inflate_qt(decoded: &[u8]) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     if length > MAX_SUBSCRIPTION_BYTES {
         return Err(ClientError::PayloadTooLarge);
     }
+    budget.charge(length)?;
     let mut output = Zeroizing::new(vec![0; length + 1]);
     let mut decoder = Decompress::new(true);
     let status = decoder
@@ -195,14 +206,11 @@ fn build_wireguard(
         peer.insert("allowedips".into(), allowed);
     }
     let dns = bundle_dns(bundle, interface.remove("dns"))?;
-    if !dns.is_empty() {
-        interface.insert("dns".into(), &dns);
-    }
     let fields = awg_fields(client, protocol)?;
     for (key, value) in &fields {
         interface.insert(key.to_ascii_lowercase(), value);
     }
-    wireguard::parse_sections(interface, peer, awg)
+    wireguard::parse_sections(interface, peer, dns, awg)
 }
 
 fn fill_config_fields<'a>(
@@ -261,40 +269,49 @@ fn allowed_ips(client: &Value) -> Result<String, ClientError> {
         return Ok("0.0.0.0/0, ::/0".to_owned());
     };
     let ips = ips.as_array().ok_or(ClientError::InvalidSubscription)?;
-    let ips = ips
-        .iter()
-        .map(|ip| ip.as_str().ok_or(ClientError::InvalidSubscription))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ips.join(", "))
+    wireguard::check_prefix_count(ips.len())?;
+    let mut list = String::new();
+    for (index, ip) in ips.iter().enumerate() {
+        let ip = ip.as_str().ok_or(ClientError::InvalidSubscription)?;
+        if list.len() + ip.len() + 2 > MAX_SUBSCRIPTION_BYTES {
+            return Err(ClientError::PayloadTooLarge);
+        }
+        if index != 0 {
+            list.push_str(", ");
+        }
+        list.push_str(ip);
+    }
+    Ok(list)
 }
 
-fn bundle_dns(bundle: &Value, configured: Option<&str>) -> Result<String, ClientError> {
+fn bundle_dns(bundle: &Value, configured: Option<&str>) -> Result<Vec<IpAddr>, ClientError> {
     let dns_field = |key| {
         json::optional_str(bundle, key)
             .map(|value| value.map(str::trim).filter(|dns| !dns.is_empty()))
     };
     let primary = dns_field("dns1")?;
     let secondary = dns_field("dns2")?;
+    let mut servers = Vec::new();
     let Some(configured) = configured.filter(|dns| !dns.trim().is_empty()) else {
-        return Ok(primary
-            .into_iter()
-            .chain(secondary)
-            .collect::<Vec<_>>()
-            .join(", "));
+        for value in primary.into_iter().chain(secondary) {
+            wireguard::append_dns(value, &mut servers)?;
+        }
+        return Ok(servers);
     };
-    let servers = configured
-        .split(',')
-        .map(str::trim)
-        .filter_map(|entry| match entry {
+    for entry in wireguard::dns_entries(configured)? {
+        let value = match entry {
             "$PRIMARY_DNS" => primary,
             "$SECONDARY_DNS" => secondary,
             _ => Some(entry),
-        })
-        .collect::<Vec<_>>();
+        };
+        if let Some(value) = value {
+            wireguard::append_dns(value, &mut servers)?;
+        }
+    }
     if servers.is_empty() {
         return Err(ClientError::InvalidSubscription);
     }
-    Ok(servers.join(", "))
+    Ok(servers)
 }
 
 fn awg_fields<'a>(
@@ -314,4 +331,68 @@ fn awg_fields<'a>(
         fields.push((key, value));
     }
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use wireguard::{MAX_DNS_LIST_BYTES, MAX_DNS_SERVERS};
+
+    #[test]
+    fn qt_documents_share_an_expansion_budget() {
+        let document = b"{}";
+        let mut encoder = flate2::write::ZlibEncoder::new(
+            (document.len() as u32).to_be_bytes().to_vec(),
+            flate2::Compression::default(),
+        );
+        encoder.write_all(document).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut budget = NormalizationBudget(document.len());
+
+        assert_eq!(&inflate_qt(&compressed, &mut budget).unwrap()[..], document);
+        assert_eq!(
+            inflate_qt(&compressed, &mut budget).unwrap_err(),
+            ClientError::PayloadTooLarge
+        );
+    }
+
+    #[test]
+    fn bundle_dns_bounds_placeholder_expansion_and_preserves_order() {
+        let bundle = serde_json::json!({
+            "dns1": "192.0.2.1, 2001:db8::1",
+        });
+        let expected = ["192.0.2.1", "2001:db8::1", "192.0.2.2"]
+            .map(|address| address.parse::<IpAddr>().unwrap());
+        assert_eq!(
+            bundle_dns(&bundle, Some("$PRIMARY_DNS, 192.0.2.2, $SECONDARY_DNS")).unwrap(),
+            expected
+        );
+        let at_limit = ["$PRIMARY_DNS"; MAX_DNS_SERVERS / 2].join(", ");
+        assert_eq!(
+            bundle_dns(&bundle, Some(&at_limit)).unwrap().len(),
+            MAX_DNS_SERVERS
+        );
+        assert_eq!(
+            bundle_dns(&bundle, Some(&format!("{at_limit}, $PRIMARY_DNS"))),
+            Err(ClientError::PayloadTooLarge)
+        );
+        let absent = ["$SECONDARY_DNS"; MAX_DNS_SERVERS].join(", ");
+        assert_eq!(
+            bundle_dns(&bundle, Some(&format!("{absent}, 192.0.2.1"))),
+            Err(ClientError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn bundle_dns_checks_substitutions_as_addresses() {
+        let bundle = serde_json::json!({"dns1": "dns.example"});
+        assert_eq!(
+            bundle_dns(&bundle, Some("$PRIMARY_DNS")),
+            Err(ClientError::UnsupportedFeature)
+        );
+        let oversized = "1".repeat(MAX_DNS_LIST_BYTES + 1);
+        let bundle = serde_json::json!({"dns1": oversized});
+        assert_eq!(bundle_dns(&bundle, None), Err(ClientError::PayloadTooLarge));
+    }
 }

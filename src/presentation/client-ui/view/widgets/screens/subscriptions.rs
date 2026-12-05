@@ -4,8 +4,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Local};
 use vpn_presentation::session::{
     ProfileLatency, ProfileSummary, ProviderDisplay, ProviderNotice, ProviderNoticeColor,
-    ProviderSort, ProviderSubscriptionSummary, SubscriptionSummary, SubscriptionUsage,
-    UnavailableProfile,
+    ProviderSort, ProviderSubscriptionSummary, SubscriptionExpiry, SubscriptionSummary,
+    SubscriptionUsage, UnavailableProfile,
 };
 
 use super::ViewFrame;
@@ -246,12 +246,7 @@ impl<'a> ViewFrame<'a> {
     }
 
     fn group_sort(&self, uuid: Option<&str>) -> ServerSort {
-        if let Some(sort) = self
-            .view
-            .desktop_settings
-            .subscriptions
-            .server_sort_override
-        {
+        if let Some(sort) = self.view.settings.subscriptions.server_sort_override {
             return sort;
         }
         match uuid.and_then(|uuid| self.subscription_provider(uuid)?.display.sort) {
@@ -263,7 +258,7 @@ impl<'a> ViewFrame<'a> {
     }
 
     pub(super) fn group_ping_display(&self, provider: Option<&ProviderDisplay>) -> PingDisplay {
-        if let Some(display) = self.view.desktop_settings.ping.display_override {
+        if let Some(display) = self.view.settings.ping.display_override {
             return display;
         }
         match provider.and_then(|display| display.ping_icon) {
@@ -611,7 +606,7 @@ impl<'a> ViewFrame<'a> {
                 .snapshot
                 .subscription_usage
                 .get(uuid)
-                .and_then(|usage| usage.expires_at_unix)
+                .and_then(|usage| usage.expires_at)
                 .and_then(|expires| self.expiry_caption(expires));
             self.provider_notice(ui, notice, caption.as_deref().unwrap_or_default());
         } else if let Some(notice) = &display.info {
@@ -680,7 +675,7 @@ impl<'a> ViewFrame<'a> {
         let traffic = usage.and_then(|usage| self.traffic_caption(usage));
         let expiry = usage
             .filter(|_| display.is_none_or(|display| display.expiry.is_none()))
-            .and_then(|usage| usage.expires_at_unix)
+            .and_then(|usage| usage.expires_at)
             .and_then(|expires| self.expiry_caption(expires));
         let label = traffic.as_deref().or(expiry.as_deref());
         let website = display.and_then(|display| display.website_url.as_deref());
@@ -741,9 +736,9 @@ impl<'a> ViewFrame<'a> {
         }
     }
 
-    fn expiry_caption(&self, unix: u64) -> Option<String> {
+    fn expiry_caption(&self, expiry: SubscriptionExpiry) -> Option<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let remaining = unix.saturating_sub(now);
+        let remaining = expiry.unix_seconds().saturating_sub(now);
         let (key, count) = match remaining {
             0 => return Some(self.tr(Key::CatalogUsageExpired).to_owned()),
             1..86400 => (Key::CatalogUsageExpiresHours, remaining.div_ceil(3600)),
@@ -757,7 +752,7 @@ impl<'a> ViewFrame<'a> {
         provider: Option<&ProviderSubscriptionSummary>,
     ) -> Option<String> {
         let updated = subscription_updated_at(provider);
-        let settings = &self.view.desktop_settings.subscriptions;
+        let settings = &self.view.settings.subscriptions;
         let interval = settings.auto_update.then(|| {
             self.message(
                 Key::CatalogAutoUpdateInterval,

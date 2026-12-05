@@ -200,12 +200,13 @@ impl ViewFrame<'_> {
             return false;
         }
         let image_only = draft.kind == ConfigurationKind::Qr;
+        let confirm_image = draft.source.confirm_image;
         let Some(input) = draft.source.poll(ui.ctx(), image_only) else {
             return false;
         };
         let confirm_link = import::import_link(&input).is_some();
         set_imported_input(draft, input, self.view.locale);
-        !self.snapshot.busy && !confirm_link
+        !self.snapshot.busy && !confirm_link && !confirm_image
     }
 
     fn configuration_contents(
@@ -379,13 +380,25 @@ impl ViewFrame<'_> {
         if let Some(scan) = &host.scan_qr_camera
             && qr_action(ui, self.tr(Key::QrCamera), true)
         {
-            let opened = scan(
-                self.tr(Key::QrCamera),
-                self.tr(Key::QrCameraHelp),
-                self.tr(Key::Cancel),
-                self.tr(Key::QrCameraUnavailable),
-            );
-            draft.source.error = (!opened).then_some(Key::QrCameraUnavailable);
+            draft
+                .source
+                .start_native_qr(Key::QrCameraUnavailable, |send| {
+                    scan(
+                        self.tr(Key::QrCamera),
+                        self.tr(Key::QrCameraHelp),
+                        self.tr(Key::Cancel),
+                        send,
+                    )
+                });
+        }
+        if let Some(pick) = &host.native_qr_picker
+            && qr_action(ui, self.tr(Key::QrOpenFile), host.scan_qr_camera.is_none())
+        {
+            draft
+                .source
+                .start_native_qr(Key::QrUnreadableImage, |send| {
+                    pick(self.tr(Key::QrOpenFile), send)
+                });
         }
         if let Some(pick) = &host.pick_qr_image
             && qr_action(ui, self.tr(Key::QrOpenFile), host.scan_qr_camera.is_none())

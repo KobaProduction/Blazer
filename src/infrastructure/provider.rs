@@ -14,13 +14,13 @@ use vpn_application::session::{
 };
 use vpn_domain::client::{ClientError, Secret};
 use vpn_domain::provider::{
-    MAX_METADATA_VALUE_BYTES, ProviderEndpoint, ProviderKey, ProviderMetadata, SubscriptionUsage,
+    MAX_METADATA_VALUE_BYTES, ProviderEndpoint, ProviderKey, ProviderMetadata, SubscriptionExpiry,
+    SubscriptionUsage,
 };
 
 const DISPLAY_TEXT_CHARS: usize = 200;
 const BUTTON_LABEL_CHARS: usize = 25;
 const PROFILE_TITLE_CHARS: usize = 25;
-const EXPIRY_NOTICE_SECONDS: u64 = 3 * 24 * 60 * 60;
 
 pub fn subscription_display(metadata: &ProviderMetadata, now_unix: u64) -> ProviderDisplay {
     use ProviderKey::*;
@@ -183,10 +183,7 @@ fn info_notice(metadata: &ProviderMetadata) -> Option<ProviderNotice> {
 }
 
 fn expiry_notice(metadata: &ProviderMetadata, now_unix: u64) -> Option<ProviderNotice> {
-    if display_value(metadata, ProviderKey::SubExpire).and_then(display_bool) != Some(true)
-        || subscription_usage(metadata)?.expires_at_unix?
-            > now_unix.saturating_add(EXPIRY_NOTICE_SECONDS)
-    {
+    if subscription_expiry_notice_at(metadata)? > now_unix {
         return None;
     }
     let button = display_value(metadata, ProviderKey::SubExpireButtonLink)
@@ -202,6 +199,13 @@ fn expiry_notice(metadata: &ProviderMetadata, now_unix: u64) -> Option<ProviderN
     })
 }
 
+pub fn subscription_expiry_notice_at(metadata: &ProviderMetadata) -> Option<u64> {
+    if display_value(metadata, ProviderKey::SubExpire).and_then(display_bool) != Some(true) {
+        return None;
+    }
+    Some(subscription_usage(metadata)?.expires_at?.notice_starts_at())
+}
+
 pub fn subscription_usage(metadata: &ProviderMetadata) -> Option<SubscriptionUsage> {
     let text = metadata.value(ProviderKey::SubscriptionUserinfo)?.expose();
     let field = |name| usage_field(text, name);
@@ -209,11 +213,11 @@ pub fn subscription_usage(metadata: &ProviderMetadata) -> Option<SubscriptionUsa
         .zip(field("download"))
         .and_then(|(upload, download)| upload.checked_add(download));
     let total_bytes = field("total");
-    let expires_at_unix = field("expire").filter(|&unix| unix != 0);
+    let expires_at = field("expire").and_then(SubscriptionExpiry::from_unix_seconds);
     let usage = SubscriptionUsage {
         used_bytes,
         total_bytes,
-        expires_at_unix,
+        expires_at,
     };
     (usage != SubscriptionUsage::default()).then_some(usage)
 }
@@ -589,6 +593,7 @@ mod tests {
     #[test]
     fn subscription_expiry_notice_starts_exactly_three_days_before_expiry() {
         let expires = 400_000_u64;
+        let start = expires - 3 * 86_400;
         let metadata = stored_metadata(BTreeMap::from([
             (
                 "subscription-userinfo".to_owned(),
@@ -602,12 +607,8 @@ mod tests {
             ("sub-info-text".to_owned(), "0".to_owned()),
         ]))
         .unwrap();
-        assert!(
-            subscription_display(&metadata, expires - EXPIRY_NOTICE_SECONDS - 1)
-                .expiry
-                .is_none()
-        );
-        for now in [expires - EXPIRY_NOTICE_SECONDS, expires, expires + 1] {
+        assert!(subscription_display(&metadata, start - 1).expiry.is_none());
+        for now in [start, expires, expires + 1] {
             let display = subscription_display(&metadata, now);
             assert!(display.info.is_none());
             let notice = display.expiry.unwrap();

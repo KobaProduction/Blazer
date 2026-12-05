@@ -122,6 +122,7 @@ impl ViewFrame<'_> {
         self.log_viewer(ui, selected);
 
         if report_open {
+            self.rendered_diagnostic_modal.set(true);
             report_open = !self.report_dialog(ui, report_id);
         }
         ui.ctx().data_mut(|data| {

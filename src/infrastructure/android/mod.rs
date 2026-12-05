@@ -75,6 +75,18 @@ impl AndroidPlatform {
         })
     }
 
+    fn tunnel_route_loss_millis(&self) -> jni::errors::Result<i64> {
+        self.vm.attach_current_thread(|env| {
+            env.call_static_method(
+                &*self.hooks,
+                jni_str!("tunnelRouteLossMillis"),
+                jni_sig!("()J"),
+                &[],
+            )?
+            .j()
+        })
+    }
+
     fn selector_ready(&self, handle: i64) -> jni::errors::Result<bool> {
         self.vm.attach_current_thread(|env| {
             env.call_static_method(

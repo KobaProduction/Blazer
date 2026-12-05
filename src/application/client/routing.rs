@@ -35,12 +35,19 @@ impl ClientApplication {
                 .as_ref()
                 .and_then(|active| active.routing.as_ref())
                 .map(RoutingSelection::from),
+            active_mode_available: self
+                .active_mode()
+                .is_some_and(|mode| self.services.engine.supports_routing(mode)),
             pending_reconnect: active_routing
                 .and_then(|(active, target)| self.pending_routing_change(active, target)),
             local_proxy_available: self
                 .services
                 .engine
                 .supports_routing(ConnectionMode::LocalProxy),
+            system_proxy_available: self
+                .services
+                .engine
+                .supports_routing(ConnectionMode::SystemProxy),
             tun_available: self.services.engine.supports_routing(ConnectionMode::Tun),
             last_saved_profile_uuid: self.last_saved_routing_uuid.clone(),
             catalog: self.catalog.routing.clone(),

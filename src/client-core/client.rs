@@ -8,9 +8,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vpn_application::MAX_SUBSCRIPTION_BYTES;
+pub use vpn_application::client::ClientServices;
 use vpn_application::client::{
-    Cancellation, CancellationSignal, ClientApplication, ClientEnginePort, ClientServices,
-    EngineRuntime, Subscription, TelemetrySettings, UuidPort,
+    Cancellation, CancellationSignal, ClientApplication, ClientEnginePort, EngineRuntime,
+    Subscription, TelemetrySettings, UuidPort,
 };
 pub use vpn_application::session::*;
 use vpn_application::subscription_refresh::AutomaticRefresh;
@@ -27,6 +28,7 @@ use crate::telemetry::Telemetry;
 type Notifier = Arc<dyn Fn() + Send + Sync>;
 const COMMAND_CAPACITY: usize = 32;
 const ENGINE_CHECK_INTERVAL: Duration = Duration::from_millis(400);
+const EXPIRY_CLOCK_RECHECK: Duration = Duration::from_secs(60);
 mod probes;
 use probes::ProbeQueue;
 
@@ -66,6 +68,14 @@ impl Default for ClientCoreOptions {
             subscription_refresh: SubscriptionRefreshMode::Manual,
         }
     }
+}
+
+#[derive(Default)]
+pub struct ClientServiceOptions {
+    pub subscription_refresh: SubscriptionRefreshMode,
+    /// The caller's display value. The injected source independently controls HTTP headers.
+    pub subscription_hwid: Option<Secret>,
+    pub component_versions: ComponentVersions,
 }
 
 fn bundled_engine_path() -> PathBuf {
@@ -209,7 +219,7 @@ impl ClientHandle {
         Self::spawn_worker(
             options.subscription_refresh,
             component_versions,
-            move || application(&options),
+            move || process_services(&options),
         )
     }
 
@@ -227,15 +237,32 @@ impl ClientHandle {
             ComponentVersions::default(),
             move || {
                 let store = SealedCatalogStore::with_protection(data_dir, protection)?;
-                application_with_adapters(store, engine)
+                Ok(default_services(store, engine))
             },
         )
+    }
+
+    pub fn spawn_with_services(
+        services: ClientServices,
+        options: ClientServiceOptions,
+    ) -> Result<Self, ClientError> {
+        let ClientServiceOptions {
+            subscription_refresh,
+            subscription_hwid,
+            component_versions,
+        } = options;
+        Self::spawn_worker(subscription_refresh, component_versions, move || {
+            Ok(WorkerServices {
+                services,
+                subscription_hwid,
+            })
+        })
     }
 
     fn spawn_worker(
         subscription_refresh: SubscriptionRefreshMode,
         component_versions: ComponentVersions,
-        load: impl FnOnce() -> Result<LoadedApplication, ClientError> + Send + 'static,
+        services: impl FnOnce() -> Result<WorkerServices, ClientError> + Send + 'static,
     ) -> Result<Self, ClientError> {
         // Commands share a FIFO, with one additional slot reserved for Disconnect.
         let (sender, receiver) = mpsc::sync_channel(COMMAND_CAPACITY + 1);
@@ -263,7 +290,7 @@ impl ClientHandle {
         let worker = std::thread::Builder::new()
             .name("blazer-backend".to_owned())
             .spawn(move || {
-                let result = run_worker(load, receiver, context, subscription_refresh);
+                let result = run_worker(services, receiver, context, subscription_refresh);
                 let _ = done_sender.send(result);
             })
             .map_err(|_| ClientError::StorageUnavailable)?;
@@ -618,12 +645,12 @@ impl UuidPort for SystemUuids {
     }
 }
 
-struct LoadedApplication {
-    application: ClientApplication,
+struct WorkerServices {
+    services: ClientServices,
     subscription_hwid: Option<Secret>,
 }
 
-fn application(options: &ClientCoreOptions) -> Result<LoadedApplication, ClientError> {
+fn process_services(options: &ClientCoreOptions) -> Result<WorkerServices, ClientError> {
     let store = SealedCatalogStore::new(options.data_dir.clone())?;
     let engine = BlazeCoreProcess::new(
         TrustedEngineSpec {
@@ -642,40 +669,42 @@ fn application(options: &ClientCoreOptions) -> Result<LoadedApplication, ClientE
     } else {
         engine
     };
-    application_with_adapters(store, Box::new(engine))
+    Ok(default_services(store, Box::new(engine)))
 }
 
-fn application_with_adapters(
+fn default_services(
     store: SealedCatalogStore,
     engine: Box<dyn ClientEnginePort>,
-) -> Result<LoadedApplication, ClientError> {
+) -> WorkerServices {
     let subscription_hwid = store.subscription_hwid().ok();
     let source = HttpSubscriptionSource::new(store.directory().to_path_buf());
-    let application = ClientApplication::load(ClientServices {
+    let services = ClientServices {
         store: Box::new(store),
         source: Box::new(source),
         normalizer: Box::new(SubscriptionNormalizer),
         uuids: Box::new(SystemUuids),
         profile_probe: Box::new(TcpProfileProbe),
         engine,
-    })?;
-    Ok(LoadedApplication {
-        application,
+    };
+    WorkerServices {
+        services,
         subscription_hwid,
-    })
+    }
 }
 
 fn run_worker(
-    load: impl FnOnce() -> Result<LoadedApplication, ClientError>,
+    create_services: impl FnOnce() -> Result<WorkerServices, ClientError>,
     receiver: Receiver<Envelope>,
     context: WorkerContext,
     subscription_refresh: SubscriptionRefreshMode,
 ) -> Result<(), ClientError> {
-    let application = load();
-    let LoadedApplication {
-        mut application,
-        subscription_hwid,
-    } = match application {
+    let load = |WorkerServices {
+                    services,
+                    subscription_hwid,
+                }| {
+        ClientApplication::load(services).map(|application| (application, subscription_hwid))
+    };
+    let (mut application, subscription_hwid) = match create_services().and_then(load) {
         Ok(application) => application,
         Err(error) => {
             if let Ok(mut submission) = context.submission.lock() {
@@ -736,10 +765,12 @@ impl WorkerState {
             refresh.publish_deadline(application, context);
             let engine_wait =
                 (self.connection == ConnectionStatus::Connected).then_some(ENGINE_CHECK_INTERVAL);
+            let expiry_wait = self.expiry_wait(application, context);
             let wait = refresh
                 .wait(application)
                 .into_iter()
                 .chain(engine_wait)
+                .chain(expiry_wait)
                 .chain(self.probes.active().then_some(Duration::from_millis(20)))
                 .min();
             match receive_command(receiver, wait) {
@@ -990,6 +1021,7 @@ struct WorkerState {
     telemetry: Telemetry,
     subscription_hwid: Option<Secret>,
     subscription_errors: HashMap<String, ClientError>,
+    next_expiry_notice_unix: Option<u64>,
 }
 
 impl WorkerState {
@@ -1002,6 +1034,7 @@ impl WorkerState {
             telemetry: Telemetry::new(telemetry_settings),
             subscription_hwid,
             subscription_errors: HashMap::new(),
+            next_expiry_notice_unix: None,
         }
     }
 
@@ -1010,7 +1043,7 @@ impl WorkerState {
     }
 
     fn publish(
-        &self,
+        &mut self,
         application: &ClientApplication,
         context: &WorkerContext,
         busy: bool,
@@ -1018,8 +1051,8 @@ impl WorkerState {
         request: Option<RequestId>,
     ) {
         let catalog = application.catalog();
-        let provider_subscriptions: Vec<_> =
-            catalog.subscriptions.iter().map(provider_summary).collect();
+        let provider_subscriptions =
+            self.provider_summaries(&catalog.subscriptions, unix_seconds().unwrap_or_default());
         let profiles = catalog
             .profiles
             .iter()
@@ -1129,6 +1162,43 @@ impl WorkerState {
                 snapshot.routing.pending_reconnect = None;
             }
         });
+    }
+
+    fn provider_summaries(
+        &mut self,
+        subscriptions: &[Subscription],
+        now_unix: u64,
+    ) -> Vec<ProviderSubscriptionSummary> {
+        self.next_expiry_notice_unix = subscriptions
+            .iter()
+            .filter_map(|item| {
+                vpn_infrastructure::subscription_expiry_notice_at(&item.provider.metadata)
+            })
+            .filter(|&deadline| deadline > now_unix)
+            .min();
+        subscriptions
+            .iter()
+            .map(|item| provider_summary(item, now_unix))
+            .collect()
+    }
+
+    fn expiry_wait(
+        &mut self,
+        application: &ClientApplication,
+        context: &WorkerContext,
+    ) -> Option<Duration> {
+        self.next_expiry_notice_unix?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+        let wait = expiry_deadline_wait(self.next_expiry_notice_unix, now)?;
+        if let Some(now) = now
+            && wait.is_zero()
+        {
+            let summaries =
+                self.provider_summaries(&application.catalog().subscriptions, now.as_secs());
+            context.publish(|snapshot| snapshot.provider_subscriptions = summaries);
+            return expiry_deadline_wait(self.next_expiry_notice_unix, Some(now));
+        }
+        Some(wait)
     }
 
     fn handle(
@@ -1336,7 +1406,7 @@ impl WorkerState {
     }
 }
 
-fn provider_summary(item: &Subscription) -> ProviderSubscriptionSummary {
+fn provider_summary(item: &Subscription, now_unix: u64) -> ProviderSubscriptionSummary {
     let policy = &item.provider;
     ProviderSubscriptionSummary {
         subscription_uuid: item.subscription_uuid.clone(),
@@ -1355,10 +1425,7 @@ fn provider_summary(item: &Subscription) -> ProviderSubscriptionSummary {
             })
             .collect(),
         recognized_keys: policy.metadata.values.keys().copied().collect(),
-        display: vpn_infrastructure::subscription_display(
-            &policy.metadata,
-            unix_seconds().unwrap_or_default(),
-        ),
+        display: vpn_infrastructure::subscription_display(&policy.metadata, now_unix),
     }
 }
 
@@ -1592,6 +1659,57 @@ impl ClientSession for ClientHandle {
     fn shutdown(&mut self) -> Result<(), ClientError> {
         ClientHandle::shutdown(self)
     }
+}
+
+// Receiver timeouts are monotonic. Recheck a pending wall-clock deadline even
+// when an idle client has no commands, probes, refreshes or active engine.
+fn expiry_deadline_wait(deadline_unix: Option<u64>, now: Option<Duration>) -> Option<Duration> {
+    let deadline = Duration::from_secs(deadline_unix?);
+    Some(now.map_or(EXPIRY_CLOCK_RECHECK, |now| {
+        deadline.saturating_sub(now).min(EXPIRY_CLOCK_RECHECK)
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn expiry_deadline_rechecks_wall_clock_and_stops_when_no_warning_is_pending() {
+    let deadline = Some(7_200);
+    assert_eq!(
+        expiry_deadline_wait(deadline, Some(Duration::from_secs(3_600))),
+        Some(EXPIRY_CLOCK_RECHECK)
+    );
+    assert_eq!(
+        expiry_deadline_wait(deadline, Some(Duration::from_millis(7_199_250))),
+        Some(Duration::from_millis(750))
+    );
+    assert_eq!(
+        expiry_deadline_wait(deadline, Some(Duration::from_secs(10_800))),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        expiry_deadline_wait(None, Some(Duration::from_secs(10_800))),
+        None
+    );
+}
+
+#[test]
+fn expiry_deadline_recovers_after_the_wall_clock_returns_to_unix_time() {
+    let deadline = Some(7_200);
+    let invalid_time = (UNIX_EPOCH - Duration::from_secs(1))
+        .duration_since(UNIX_EPOCH)
+        .ok();
+    assert_eq!(
+        expiry_deadline_wait(deadline, invalid_time),
+        Some(EXPIRY_CLOCK_RECHECK)
+    );
+    assert_eq!(expiry_deadline_wait(None, invalid_time), None);
+    let restored_time = (UNIX_EPOCH + Duration::from_secs(7_201))
+        .duration_since(UNIX_EPOCH)
+        .ok();
+    assert_eq!(
+        expiry_deadline_wait(deadline, restored_time),
+        Some(Duration::ZERO)
+    );
 }
 
 #[cfg(windows)]

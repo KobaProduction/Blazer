@@ -13,8 +13,14 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import com.blazecore.BlazeCoreNative;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.LongSupplier;
 
 public final class ClientVpnService extends VpnService {
     private static final String CHANNEL = "vpn";
@@ -24,7 +30,7 @@ public final class ClientVpnService extends VpnService {
     private ParcelFileDescriptor descriptor;
     private volatile long engineHandle;
     private long startRequest;
-    private RouteObserver routeObserver;
+    private volatile RouteObserver routeObserver;
 
     static void request(Context context) {
         context.startForegroundService(new Intent(context, ClientVpnService.class));
@@ -76,7 +82,7 @@ public final class ClientVpnService extends VpnService {
     private int establishTunnel() {
         if (revoked || descriptor != null) return -1;
         try {
-            RouteObserver observer = new RouteObserver();
+            RouteObserver observer = new RouteObserver(SystemClock::elapsedRealtime);
             NetworkRequest vpn = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -127,10 +133,11 @@ public final class ClientVpnService extends VpnService {
         }
     }
 
-    static boolean tunnelRouted() {
+    static long tunnelRouteLossMillis() {
         ClientVpnService service = active;
-        return service != null && !service.revoked && service.routeObserver != null
-            && service.routeObserver.ready();
+        if (service == null || service.revoked) return Long.MAX_VALUE;
+        RouteObserver observer = service.routeObserver;
+        return observer == null ? Long.MAX_VALUE : observer.lossMillis();
     }
 
     static boolean stopTunnel() {
@@ -162,25 +169,41 @@ public final class ClientVpnService extends VpnService {
         }
     }
 
-    private static final class RouteObserver extends ConnectivityManager.NetworkCallback {
-        private volatile Network tunnel;
+    static final class RouteObserver extends ConnectivityManager.NetworkCallback {
+        private final Set<Long> routedNetworks = new HashSet<>();
+        private final LongSupplier elapsedRealtime;
+        private long missingSince;
+
+        RouteObserver(LongSupplier elapsedRealtime) {
+            this.elapsedRealtime = elapsedRealtime;
+            missingSince = elapsedRealtime.getAsLong();
+        }
 
         @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) {
             boolean assigned = links.getLinkAddresses().stream()
                 .anyMatch(link -> TUN_ADDRESS.equals(link.getAddress().getHostAddress()));
-            boolean defaultRoute = links.getRoutes().stream().anyMatch(route -> route.isDefaultRoute());
-            if (assigned && defaultRoute) {
-                tunnel = network;
-            } else {
-                onLost(network);
-            }
+            boolean ipv4 = links.getRoutes().stream().anyMatch(route ->
+                route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet4Address);
+            boolean ipv6 = links.getRoutes().stream().anyMatch(route ->
+                route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet6Address);
+            update(network.getNetworkHandle(), assigned && ipv4 && ipv6);
         }
 
         @Override public void onLost(Network network) {
-            if (network.equals(tunnel)) tunnel = null;
+            update(network.getNetworkHandle(), false);
         }
 
-        boolean ready() { return tunnel != null; }
+        synchronized void update(long network, boolean routed) {
+            if (routed) {
+                routedNetworks.add(network);
+            } else if (routedNetworks.remove(network) && routedNetworks.isEmpty()) {
+                missingSince = elapsedRealtime.getAsLong();
+            }
+        }
+
+        synchronized long lossMillis() {
+            return routedNetworks.isEmpty() ? elapsedRealtime.getAsLong() - missingSince : -1;
+        }
     }
 
     private Notification notification() {

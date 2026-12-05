@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ const PROFILE_TOKEN: &str = "synthetic-private-profile-password";
 const PROFILE_TITLE: &str = "synthetic-private-profile-title";
 const OTLP_BEARER: &str = "synthetic-private-otlp-bearer";
 const OPERATOR_BEARER: &str = "synthetic-operator-otlp-bearer";
+const SDK_BEARER: &str = "synthetic-sdk-otlp-bearer";
 const CHILD_DATA: &str = "BLAZER_TELEMETRY_TEST_DATA";
 const CHILD_PROVIDER: &str = "BLAZER_TELEMETRY_TEST_PROVIDER";
 const OTLP_CONTENT_TYPE: &str = "application/x-protobuf";
@@ -34,7 +36,7 @@ fn exports_three_otlp_signals_without_subscription_secrets() {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind OTLP loopback collector");
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let mut child = start_client(address, &data);
+    let mut child = start_client(address, &data, DefaultCollector::Operator);
     let capture = collect(&listener, &mut child.0);
 
     assert!(capture.served_subscription);
@@ -44,6 +46,21 @@ fn exports_three_otlp_signals_without_subscription_secrets() {
     for prefix in ["/operator", "/manual"] {
         check_exports(&capture, prefix);
     }
+}
+
+#[test]
+fn exports_three_otlp_signals_with_inherited_sdk_headers() {
+    let data = TestDirectory::new();
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind OTLP loopback collector");
+    listener.set_nonblocking(true).unwrap();
+    let mut child = start_client(listener.local_addr().unwrap(), &data, DefaultCollector::Sdk);
+    let capture = collect(&listener, &mut child.0);
+
+    assert!(capture.served_subscription);
+    assert!(capture.verifications.is_empty());
+    assert_eq!(capture.exports.len(), 3);
+    check_exports(&capture, "/sdk");
 }
 
 fn check_exports(capture: &Capture, prefix: &str) {
@@ -69,6 +86,7 @@ fn check_exports(capture: &Capture, prefix: &str) {
             PROFILE_TITLE,
             OTLP_BEARER,
             OPERATOR_BEARER,
+            SDK_BEARER,
         ] {
             assert!(
                 !contains_bytes(payload, secret),
@@ -84,7 +102,16 @@ fn check_exports(capture: &Capture, prefix: &str) {
     }
 }
 
-fn start_client(address: SocketAddr, data: &TestDirectory) -> ClientProcess {
+enum DefaultCollector {
+    Operator,
+    Sdk,
+}
+
+fn start_client(
+    address: SocketAddr,
+    data: &TestDirectory,
+    collector: DefaultCollector,
+) -> ClientProcess {
     let mut command = Command::new(std::env::current_exe().expect("resolve test executable"));
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
@@ -94,23 +121,28 @@ fn start_client(address: SocketAddr, data: &TestDirectory) -> ClientProcess {
             command.env_remove(key);
         }
     }
+    let test = match collector {
+        DefaultCollector::Operator => {
+            command
+                .env("OTEL_ENDPOINT", format!("http://{address}/operator"))
+                .env("OTEL_BEARER_TOKEN", OPERATOR_BEARER);
+            "run_telemetry_workload"
+        }
+        DefaultCollector::Sdk => "run_inherited_telemetry_workload",
+    };
     let child = command
-        .args([
-            "--exact",
-            "run_telemetry_workload",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env(CHILD_DATA, &data.0)
         .env(CHILD_PROVIDER, address.to_string())
         .env("NO_PROXY", "127.0.0.1")
-        .env("OTEL_ENDPOINT", format!("http://{address}/operator"))
-        .env("OTEL_BEARER_TOKEN", OPERATOR_BEARER)
         .env(
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             format!("http://{address}/sdk"),
         )
-        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-sdk-fixture=inherited")
+        .env(
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            format!("authorization=Bearer%20{SDK_BEARER},x-sdk-fixture=inherited"),
+        )
         .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
         .spawn()
         .expect("spawn backend in isolated test process");
@@ -119,16 +151,27 @@ fn start_client(address: SocketAddr, data: &TestDirectory) -> ClientProcess {
 
 #[test]
 #[ignore = "run only by the loopback OTLP integration test"]
-fn run_telemetry_workload() {
+fn run_inherited_telemetry_workload() {
+    let (options, address) = workload_options();
+    assert!(std::env::var_os("OTEL_ENDPOINT").is_none());
+    assert!(std::env::var_os("OTEL_BEARER_TOKEN").is_none());
+    import_with_default_collector(options, address);
+}
+
+fn workload_options() -> (ClientCoreOptions, SocketAddr) {
     let data = PathBuf::from(std::env::var_os(CHILD_DATA).expect("isolated test directory"));
     let address: SocketAddr = std::env::var(CHILD_PROVIDER).unwrap().parse().unwrap();
     assert!(address.ip().is_loopback());
     let options = ClientCoreOptions {
         engine_path: data.join("absent-blazecore.exe"),
-        data_dir: data.clone(),
+        data_dir: data,
         ..ClientCoreOptions::default()
     };
-    let (mut backend, changed, started) = open_client(options.clone());
+    (options, address)
+}
+
+fn import_with_default_collector(options: ClientCoreOptions, address: SocketAddr) -> String {
+    let (mut backend, changed, started) = open_client(options);
     assert!(started.telemetry_export_configured);
     assert_eq!(
         started.telemetry_settings,
@@ -146,6 +189,14 @@ fn run_telemetry_workload() {
     assert_eq!(imported.profiles.len(), 1);
     let uuid = imported.subscriptions[0].subscription_uuid.clone();
     backend.shutdown().expect("flush the default collector");
+    uuid
+}
+
+#[test]
+#[ignore = "run only by the loopback OTLP integration test"]
+fn run_telemetry_workload() {
+    let (options, address) = workload_options();
+    let uuid = import_with_default_collector(options.clone(), address);
 
     let (mut backend, changed, reopened_default) = open_client(options.clone());
     assert!(reopened_default.telemetry_export_configured);
@@ -174,6 +225,7 @@ fn run_telemetry_workload() {
     );
     assert!(!format!("{manual:?}").contains(OTLP_BEARER));
     assert_rejected_configuration(&backend, &changed, address, &manual.telemetry_settings);
+    assert_rejected_plain_http_bearer(&backend, &changed, &manual.telemetry_settings);
     run_command(
         &backend,
         &changed,
@@ -185,7 +237,7 @@ fn run_telemetry_workload() {
         .shutdown()
         .expect("flush telemetry and stop backend");
     assert!(!contains_bytes(
-        &fs::read(data.join("catalog.sealed")).unwrap(),
+        &fs::read(options.data_dir.join("catalog.sealed")).unwrap(),
         OTLP_BEARER
     ));
 
@@ -223,6 +275,26 @@ fn assert_rejected_configuration(
         snapshot.last_error,
         Some(ClientError::TelemetryEndpointUnavailable)
     );
+    assert_eq!(&snapshot.telemetry_settings, previous);
+    assert!(snapshot.telemetry_export_configured);
+}
+
+fn assert_rejected_plain_http_bearer(
+    backend: &ClientHandle,
+    changed: &mpsc::Receiver<()>,
+    previous: &TelemetrySettingsSummary,
+) {
+    let request = backend
+        .send(ClientCommand::SetTelemetrySettings {
+            mode: TelemetryMode::Manual,
+            endpoint: "http://0.0.0.0:0/collector".into(),
+            bearer: TelemetryBearerChange::Replace("fixture-bearer".into()),
+        })
+        .unwrap();
+    let snapshot = wait_for_snapshot(backend, changed, |snapshot| {
+        snapshot.completed_request == Some(request) && !snapshot.busy
+    });
+    assert_eq!(snapshot.last_error, Some(ClientError::InvalidUrl));
     assert_eq!(&snapshot.telemetry_settings, previous);
     assert!(snapshot.telemetry_export_configured);
 }
@@ -387,6 +459,11 @@ fn check_export_request(request: &HttpRequest) {
     let (prefix, signal) = request.path.rsplit_once("/v1/").expect("OTLP signal path");
     assert!(matches!(signal, "traces" | "metrics" | "logs"));
     let authorization = request.headers.get("authorization");
+    if prefix == "/sdk" {
+        assert_eq!(request.headers["x-sdk-fixture"], "inherited");
+        assert_eq!(authorization.unwrap(), &format!("Bearer {SDK_BEARER}"));
+        return;
+    }
     assert!(!request.headers.contains_key("x-sdk-fixture"));
     match prefix {
         "/manual" => {
@@ -473,16 +550,24 @@ struct TestDirectory(PathBuf);
 
 impl TestDirectory {
     fn new() -> Self {
+        static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-otlp-test-{}-{timestamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).expect("create isolated backend test directory");
-        Self(dir)
+        let parent = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!("blazer-otlp-test-{pid}-{timestamp}-{sequence}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create isolated backend test directory: {error}"),
+            }
+        }
+        panic!("no available name for the isolated backend test directory");
     }
 }
 

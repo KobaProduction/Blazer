@@ -16,7 +16,10 @@ final class EguiNative {
     static native void paste(long handle, String text);
     static native void ime(long handle, int phase, String text);
     static native void deleteSurrounding(long handle, int before, int after);
-    static native void importedQr(long handle, String text);
+    static final int QR_CANCELLED = 0;
+    static final int QR_READ = 1;
+    static final int QR_FAILED = 2;
+    static native void importedQr(long handle, long operation, int status, String text);
 
     static void attach(EguiSurface view) {
         surface = new WeakReference<>(view);
@@ -36,14 +39,18 @@ final class EguiNative {
         return view != null && view.postToActivity(MainActivity::requestVpnConsent);
     }
 
-    static boolean pickQrImage(long handle, String title) {
+    static boolean pickQrImage(long handle, long operation, String title) {
         EguiSurface view = find(handle);
-        return view != null && view.postToActivity(activity -> activity.pickQrImage(title));
+        return view != null && view.postToActivity(
+            activity -> activity.pickQrImage(operation, title),
+            () -> view.submitInput(() -> importedQr(handle, operation, QR_FAILED, null)));
     }
 
-    static boolean scanQrCamera(long handle, String title, String hint, String cancel, String error) {
+    static boolean scanQrCamera(long handle, long operation, String title, String hint, String cancel) {
         EguiSurface view = find(handle);
-        return view != null && view.postToActivity(activity -> activity.scanQrCamera(title, hint, cancel, error));
+        return view != null && view.postToActivity(
+            activity -> activity.scanQrCamera(operation, title, hint, cancel),
+            () -> view.submitInput(() -> importedQr(handle, operation, QR_FAILED, null)));
     }
 
     static void updateAction(long handle, int action) {

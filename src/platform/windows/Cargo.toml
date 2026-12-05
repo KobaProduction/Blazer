@@ -28,6 +28,7 @@ client-cli.workspace = true
 client-core.workspace = true
 eframe = { workspace = true, features = ["persistence"] }
 egui-winit = { version = "=0.37.0", default-features = false, features = ["serde"] }
+getrandom = "=0.4.3"
 vpn-infrastructure.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,10 +37,13 @@ tempfile = "=3.27.0"
 vpn-application.workspace = true
 vpn-image-import.workspace = true
 rfd = { version = "=0.17.2", default-features = false }
+win-custody = "=0.1.1"
 win-screenshot = "=4.0.14"
 win32console = "=0.1.5"
+windows-dpapi = "=0.2.0"
 windows-registry = "=0.6.1"
 winit = { version = "=0.30.13", default-features = false }
+zeroize.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 find-msvc-tools = "=0.1.15"

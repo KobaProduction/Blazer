@@ -190,6 +190,78 @@ fn amnezia_vpn_imports_structured_wireguard_without_native_conf() {
 }
 
 #[test]
+fn wireguard_editor_json_fits_the_remaining_normalization_budget() {
+    let private = STANDARD.encode([42; 32]);
+    let public = STANDARD.encode([41; 32]);
+    let input = format!(
+        "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2/32\n\
+         [Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.2:51820\nAllowedIPs = 0.0.0.0/0"
+    );
+    let raw = wireguard::parse(&input).unwrap();
+    let ProxyProtocol::Native(native) = &raw.protocol else {
+        panic!("expected native WireGuard");
+    };
+    let settings_bytes = native.settings.expose().len();
+    let normalizer = SubscriptionNormalizer;
+    let expected = normalizer.normalize(input.as_bytes()).unwrap().remove(0);
+    let source = expected.source.as_ref().unwrap().expose();
+    let exact_budget = settings_bytes + source.len();
+    let mut profiles = Vec::new();
+
+    for limit in [settings_bytes, exact_budget - 1] {
+        assert_eq!(
+            NormalizationBudget(limit).retain(raw.clone(), &mut profiles),
+            Err(ClientError::PayloadTooLarge)
+        );
+        assert!(profiles.is_empty());
+    }
+
+    let mut budget = NormalizationBudget(exact_budget);
+    budget.retain(raw, &mut profiles).unwrap();
+    assert_eq!(budget.0, 0);
+    assert_eq!(profiles.as_slice(), std::slice::from_ref(&expected));
+    assert_eq!(normalizer.normalize(source.as_bytes()).unwrap(), [expected]);
+}
+
+#[test]
+fn wireguard_dns_limits_apply_to_conf_links_and_native_json() {
+    let private = STANDARD.encode([42; 32]);
+    let public = STANDARD.encode([41; 32]);
+    let servers = vec!["192.0.2.53"; wireguard::MAX_DNS_SERVERS];
+    let config = |dns: &str| {
+        format!(
+            "[Interface]\nPrivateKey = {private}\nAddress = 10.8.0.2/32\nDNS = {dns}\n\
+             [Peer]\nPublicKey = {public}\nEndpoint = 198.51.100.2:51820\nAllowedIPs = 0.0.0.0/0"
+        )
+    };
+    let valid = config(&servers.join(", "));
+    assert!(normalize(&valid).is_ok());
+    let invalid = config(&format!("{}, 2001:db8::53", servers.join(", ")));
+    let mut profile = SubscriptionNormalizer
+        .normalize(valid.as_bytes())
+        .unwrap()
+        .remove(0);
+    let source = profile.source.take().unwrap();
+    let mut json = json::parse_value(source.expose()).unwrap();
+    json["dns_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("2001:db8::53"));
+
+    for input in [
+        invalid.clone(),
+        format!("vpn://{}", URL_SAFE_NO_PAD.encode(invalid)),
+        json.to_string(),
+    ] {
+        assert_eq!(normalize(&input), Err(ClientError::PayloadTooLarge));
+        assert!(matches!(
+            SubscriptionNormalizer.normalize_subscription(input.as_bytes()),
+            Err(ClientError::PayloadTooLarge)
+        ));
+    }
+}
+
+#[test]
 fn fetched_base64_and_plain_links_keep_usable_profiles_and_safe_labels() {
     use vpn_application::client::{ProfileUnavailableReason, UnavailableProfile};
 

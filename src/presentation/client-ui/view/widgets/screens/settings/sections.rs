@@ -20,7 +20,7 @@ impl ViewFrame<'_> {
     pub(super) fn interface_rows(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         let tr = |key| localization::text(locale, key);
-        let interface = &mut self.view.desktop_settings.interface;
+        let interface = &mut self.view.settings.interface;
         scale_row(ui, locale, &mut interface.scale_percent);
         divider(ui);
         setting_row(ui, tr(Key::GraphicsBackend), |ui| {
@@ -32,7 +32,7 @@ impl ViewFrame<'_> {
     pub(super) fn advanced_settings(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         group(ui, None, |ui| {
-            let advanced = &mut self.view.desktop_settings.advanced;
+            let advanced = &mut self.view.settings.advanced;
             for (label, value) in [
                 (Key::LocalDns, &mut advanced.local_dns),
                 (Key::JsonDns, &mut advanced.json_dns),
@@ -47,7 +47,7 @@ impl ViewFrame<'_> {
                 ui,
                 locale,
                 Key::BypassLocalProxy,
-                &mut self.view.desktop_settings.advanced.bypass_local_proxy,
+                &mut self.view.settings.advanced.bypass_local_proxy,
             );
             divider(ui);
             self.mode_toggle(ui, Key::EnableTun, ConnectionMode::Tun);
@@ -60,7 +60,7 @@ impl ViewFrame<'_> {
     pub(super) fn excluded_routes(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         let tr = |key| localization::text(locale, key);
-        let advanced = &mut self.view.desktop_settings.advanced;
+        let advanced = &mut self.view.settings.advanced;
         group(ui, Some(tr(Key::CidrList)), |ui| {
             removable_rows(ui, locale, &mut advanced.excluded_routes);
             cidr_row(ui, locale, advanced);
@@ -77,7 +77,7 @@ impl ViewFrame<'_> {
         }
         let locale = self.view.locale;
         let tr = |key| localization::text(locale, key);
-        let tunnel = &mut self.view.desktop_settings.tunnel;
+        let tunnel = &mut self.view.settings.tunnel;
         group(ui, None, |ui| {
             choice_row(
                 ui,
@@ -123,7 +123,7 @@ impl ViewFrame<'_> {
         let locale = self.view.locale;
         ui.label(self.tr(Key::SubscriptionScheduleDraft));
         ui.add_space(4.0);
-        let settings = &mut self.view.desktop_settings.subscriptions;
+        let settings = &mut self.view.settings.subscriptions;
         subscription_update_rows(ui, locale, settings);
         subscription_behavior_rows(ui, locale, settings);
         ui.weak(self.tr(Key::SettingsPreviewOnly));
@@ -137,11 +137,7 @@ impl ViewFrame<'_> {
                 (Some(ServerSort::Alphabetical), Key::SortAlphabetical),
             ] {
                 ui.radio_value(
-                    &mut self
-                        .view
-                        .desktop_settings
-                        .subscriptions
-                        .server_sort_override,
+                    &mut self.view.settings.subscriptions.server_sort_override,
                     sort,
                     localization::text(locale, key),
                 );
@@ -159,7 +155,7 @@ impl ViewFrame<'_> {
                 ui,
                 locale,
                 Key::UpdateNotification,
-                &mut self.view.desktop_settings.subscriptions.notify_on_update,
+                &mut self.view.settings.subscriptions.notify_on_update,
             );
             divider(ui);
             ui.add_enabled_ui(!self.snapshot.busy, |ui| {
@@ -171,7 +167,7 @@ impl ViewFrame<'_> {
                 locale,
                 self.snapshot.subscription_user_agent.as_ref(),
                 !self.snapshot.busy,
-                &mut self.view.desktop_settings.subscriptions.user_agent_draft,
+                &mut self.view.settings.subscriptions.user_agent_draft,
             );
         });
         if send_hwid != self.snapshot.send_subscription_hwid {
@@ -206,7 +202,7 @@ impl ViewFrame<'_> {
         let live = live_port(self.snapshot.local_proxy.as_deref());
         let saved = self.snapshot.local_proxy_port;
         let enabled = self.snapshot.mode_capabilities.local_proxy && !self.snapshot.busy;
-        let draft = &mut self.view.desktop_settings.local_proxy_port_draft;
+        let draft = &mut self.view.settings.local_proxy_port_draft;
         let mut update = None;
         group(ui, Some(tr(Key::InboundListener)), |ui| {
             update = inbound_port(ui, locale, saved, enabled, draft);
@@ -229,7 +225,7 @@ impl ViewFrame<'_> {
                             ui,
                             locale,
                             Key::InboundAuthMode,
-                            &mut self.view.desktop_settings.inbound_auth[index],
+                            &mut self.view.settings.inbound_auth[index],
                             &[(false, Key::InboundNoAuth), (true, Key::InboundPassword)],
                         );
                     });

@@ -10,7 +10,7 @@ use vpn_presentation::model::{self, Intent};
 use vpn_presentation::session::{ConnectionMode, Language};
 
 use super::ViewFrame;
-use crate::view::settings_state::{DesktopSettings, DesktopTheme, PreferredIp};
+use crate::view::settings_state::{DesktopTheme, PreferredIp, ViewSettings};
 use crate::view::view_model::{Screen, SettingsPage};
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, roomy_input, select_value, selector};
 use crate::view::widgets::layout::modal_content_width;
@@ -64,7 +64,7 @@ impl ViewFrame<'_> {
                 ui,
                 locale,
                 Key::Theme,
-                &mut self.view.desktop_settings.interface.theme,
+                &mut self.view.settings.interface.theme,
                 &[
                     (DesktopTheme::System, Key::ThemeSystem),
                     (DesktopTheme::Dark, Key::ThemeDark),
@@ -89,7 +89,7 @@ impl ViewFrame<'_> {
                 self.page_link(ui, Key::PerAppProxy, SettingsPage::PerAppProxy);
                 divider(ui);
             }
-            let settings = &mut self.view.desktop_settings.tunnel;
+            let settings = &mut self.view.settings.tunnel;
             toggle_row(ui, locale, Key::Fragmentation, &mut settings.fragmentation);
             divider(ui);
             toggle_row(ui, locale, Key::Multiplex, &mut settings.multiplex);
@@ -98,7 +98,7 @@ impl ViewFrame<'_> {
                 choice(
                     ui,
                     Key::PreferredIp.id(),
-                    &mut self.view.desktop_settings.tunnel.preferred_ip,
+                    &mut self.view.settings.tunnel.preferred_ip,
                     &[
                         (
                             PreferredIp::Automatic,
@@ -129,7 +129,7 @@ impl ViewFrame<'_> {
                 ui,
                 locale,
                 Key::AllowLan,
-                &mut self.view.desktop_settings.tunnel.allow_lan,
+                &mut self.view.settings.tunnel.allow_lan,
             );
         });
     }
@@ -141,7 +141,7 @@ impl ViewFrame<'_> {
             self.page_link(ui, Key::OpenTelemetry, SettingsPage::Telemetry);
             divider(ui);
             if link_row(ui, self.tr(Key::ResetSettings)) {
-                self.view.desktop_settings.confirm_reset = true;
+                self.view.settings.confirm_reset = true;
             }
         });
         group(ui, None, |ui| {
@@ -161,7 +161,7 @@ impl ViewFrame<'_> {
     }
 
     fn reset_settings_dialog(&mut self, ui: &mut egui::Ui) {
-        if !self.view.desktop_settings.confirm_reset {
+        if !self.view.settings.confirm_reset {
             return;
         }
         let mut reset = false;
@@ -187,10 +187,10 @@ impl ViewFrame<'_> {
                 });
             });
         if reset {
-            self.view.desktop_settings = DesktopSettings::default();
+            self.view.settings = ViewSettings::default();
             self.view.subscription_routing_uuid = None;
         } else if cancel || modal.should_close() {
-            self.view.desktop_settings.confirm_reset = false;
+            self.view.settings.confirm_reset = false;
         }
     }
 

@@ -7,8 +7,8 @@ use url::Host;
 use vpn_application::MAX_SUBSCRIPTION_BYTES;
 use vpn_application::client::{ClientError, ClientNormalizerPort, MAX_PROFILES};
 use vpn_domain::client::{
-    AlpnProtocols, ProxyProfile, ProxyProtocol, ProxySecurity, ProxyTransport, Secret,
-    TlsFingerprint, WebSocketEarlyData,
+    AlpnProtocols, NativeProxyKind, ProxyProfile, ProxyProtocol, ProxySecurity, ProxyTransport,
+    Secret, TlsFingerprint, WebSocketEarlyData,
 };
 
 mod amnezia;
@@ -32,25 +32,60 @@ pub struct SubscriptionNormalizer;
 
 impl ClientNormalizerPort for SubscriptionNormalizer {
     fn normalize(&self, input: &[u8]) -> Result<Vec<ProxyProfile>, ClientError> {
-        let mut profiles = parse_input(input, parse_document)?;
-        prepare_editor_sources(&mut profiles)?;
-        Ok(profiles)
+        parse_input(input, parse_document)
     }
 
     fn normalize_subscription(
         &self,
         input: &[u8],
     ) -> Result<vpn_application::client::NormalizedSubscription, ClientError> {
-        let mut result = subscription::parse(input)?;
-        prepare_editor_sources(&mut result.profiles)?;
-        Ok(result)
+        subscription::parse(input)
     }
 }
 
-fn prepare_editor_sources(profiles: &mut [ProxyProfile]) -> Result<(), ClientError> {
-    profiles
-        .iter_mut()
-        .try_for_each(crate::native_profile::set_wireguard_editor_source)
+// Charge cumulative Amnezia expansion and retained WireGuard data against
+// the same ceiling, including the copy used by the profile editor.
+struct NormalizationBudget(usize);
+
+impl Default for NormalizationBudget {
+    fn default() -> Self {
+        Self(crate::client_store::MAX_CATALOG_BYTES)
+    }
+}
+
+impl NormalizationBudget {
+    fn charge(&mut self, bytes: usize) -> Result<(), ClientError> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or(ClientError::PayloadTooLarge)?;
+        Ok(())
+    }
+
+    fn retain(
+        &mut self,
+        mut profile: ProxyProfile,
+        profiles: &mut Vec<ProxyProfile>,
+    ) -> Result<(), ClientError> {
+        if let ProxyProtocol::Native(native) = &profile.protocol
+            && matches!(
+                native.kind,
+                NativeProxyKind::WireGuard | NativeProxyKind::AmneziaWg
+            )
+        {
+            self.charge(
+                native.settings.expose().len()
+                    + native.dns_servers.capacity() * size_of::<IpAddr>(),
+            )?;
+            let editor_bytes = crate::native_profile::set_wireguard_editor_source_with_limit(
+                &mut profile,
+                Some(self.0),
+            )?;
+            self.charge(editor_bytes)?;
+        }
+        profiles.push(profile);
+        Ok(())
+    }
 }
 
 fn parse_input<T>(
@@ -81,31 +116,35 @@ fn document_text(input: &[u8]) -> Result<&str, ClientError> {
 }
 
 fn parse_document(text: &str) -> Result<Vec<ProxyProfile>, ClientError> {
+    let mut budget = NormalizationBudget::default();
     if wireguard::recognizes(text) {
-        return wireguard::parse(text).map(|profile| vec![profile]);
+        let mut profiles = Vec::new();
+        budget.retain(wireguard::parse(text)?, &mut profiles)?;
+        return Ok(profiles);
     }
     if text.starts_with(['{', '[']) {
-        return json::parse_document(text);
+        return json::parse_document(text, &mut budget);
     }
     if json::recognizes_native_yaml(text) {
-        return json::parse_native_yaml(text);
+        return json::parse_native_yaml(text, &mut budget);
     }
-    collect_profiles(
+    collect_link_profiles(
         text.lines().map(str::trim).filter(|line| !line.is_empty()),
-        links::parse_share_link,
+        &mut budget,
     )
 }
 
-fn collect_profiles<T>(
-    inputs: impl IntoIterator<Item = T>,
-    parse: impl Fn(T) -> Result<ProxyProfile, ClientError>,
+fn collect_link_profiles<'a>(
+    inputs: impl IntoIterator<Item = &'a str>,
+    budget: &mut NormalizationBudget,
 ) -> Result<Vec<ProxyProfile>, ClientError> {
     let mut profiles = Vec::new();
     for value in inputs {
         if profiles.len() == MAX_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
-        profiles.push(parse(value)?);
+        let profile = links::parse_share_link(value, budget)?;
+        budget.retain(profile, &mut profiles)?;
     }
     if profiles.is_empty() {
         return Err(ClientError::InvalidSubscription);
@@ -330,7 +369,9 @@ fn with_tls_fingerprint(
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(security);
     };
-    let fingerprint = Some(TlsFingerprint::parse(value)?);
+    let identifier = crate::tls_fingerprint::import_name(&value.to_ascii_lowercase())
+        .ok_or(ClientError::UnsupportedFeature)?;
+    let fingerprint = Some(TlsFingerprint::parse(identifier)?);
     match &mut security {
         ProxySecurity::Tls {
             fingerprint: selected,

@@ -1,11 +1,13 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use vpn_presentation::{ReleaseChannel, localization::Key};
 
 pub type ImportResult = Result<Option<String>, Key>;
 pub type PickImportFile = Arc<dyn Fn(&str) -> ImportResult + Send + Sync>;
 pub type CaptureQrImage = Arc<dyn Fn() -> ImportResult + Send + Sync>;
-pub type ScanQrCamera = Arc<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>;
+pub type NativeQrPicker = Arc<dyn Fn(&str, mpsc::Sender<ImportResult>) -> bool + Send + Sync>;
+pub type ScanQrCamera =
+    Arc<dyn Fn(&str, &str, &str, mpsc::Sender<ImportResult>) -> bool + Send + Sync>;
 pub type OpenUpdates = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SelectCore = Arc<dyn Fn(ReleaseChannel) + Send + Sync>;
 
@@ -78,6 +80,7 @@ pub struct UiHost {
     pub device_info: Option<String>,
     pub pick_configuration: Option<PickImportFile>,
     pub pick_qr_image: Option<PickImportFile>,
+    pub native_qr_picker: Option<NativeQrPicker>,
     pub capture_qr_image: Option<CaptureQrImage>,
     pub scan_qr_camera: Option<ScanQrCamera>,
     pub request_tunnel_start: Option<Arc<dyn Fn() -> bool + Send + Sync>>,

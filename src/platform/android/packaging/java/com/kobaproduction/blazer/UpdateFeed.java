@@ -1,37 +1,25 @@
 package com.kobaproduction.blazer;
 
-import android.util.JsonReader;
-import android.util.JsonToken;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.StringReader;
 import java.net.HttpURLConnection;
 import java.net.URI;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.function.LongConsumer;
-import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /** The GitHub release adapter. Asset records and downloaded bytes are both checked. */
 final class UpdateFeed {
-    private static final String REPOSITORY = "https://github.com/KobaProduction/Blazer";
     private static final String API = "https://api.github.com/repos/KobaProduction/Blazer/releases/";
     private static final long MAX_FEED = 512 * 1024;
-    private static final String RELEASE_MANIFEST_NAME = "release-manifest.json";
     private static final long MAX_MANIFEST = 16 * 1024;
     private static final long MAX_APK = 256L * 1024 * 1024;
-    private static final Pattern DIGEST = Pattern.compile("[a-f0-9]{64}");
     private static final OpenConnection GITHUB = url -> (HttpsURLConnection) url.toURL().openConnection();
 
     @FunctionalInterface
@@ -41,25 +29,26 @@ final class UpdateFeed {
 
     record Asset(String name, URI url, long size, String sha256) {}
     record Release(String version, String channel, int sequence, int revision, String commit,
-                   int versionCode, Asset apk, String url) {
-        String display() {
-            return "nightly".equals(channel) ? "Nightly " + version + "." + revision : version + " · Stable";
+                   int versionCode, Asset apk, String url, String display) {
+        boolean newerThan(UpdateChannel installed) {
+            var candidate = new UpdateChannel(channel, "github", sequence, revision, commit, version, versionCode);
+            return versionCode > installed.versionCode() && ReleaseNative.isNewer(candidate, installed);
         }
 
-        boolean newerThan(UpdateChannel installed) {
-            if (!channel.equals(installed.name()) || versionCode <= installed.versionCode()) return false;
-            int order = UpdateChannel.compareVersion(version, installed.version());
-            if ("stable".equals(channel)) return order > 0;
-            return order >= 0 && sequence > installed.sequence() && !commit.equals(installed.commit());
+        static Release from(ReleaseNative.Verified checked) {
+            var apk = new Asset(checked.name(), URI.create(checked.downloadUrl()), checked.size(), checked.sha256());
+            return new Release(checked.version(), checked.channel(), checked.sequence(), checked.revision(),
+                checked.commit(), checked.versionCode(), apk, checked.url(), checked.display());
         }
     }
+
     record Check(Release update, boolean unpublished) {}
-    static Check check(UpdateChannel installed) throws IOException, JSONException, InterruptedException {
+    static Check check(UpdateChannel installed) throws IOException, InterruptedException {
         return check(installed, GITHUB);
     }
 
     static Check check(UpdateChannel installed, OpenConnection connection)
-        throws IOException, JSONException, InterruptedException {
+        throws IOException, InterruptedException {
         long deadline = deadline(30);
         try {
             return checkOnce(installed, deadline, connection);
@@ -71,171 +60,33 @@ final class UpdateFeed {
     }
 
     private static Check checkOnce(UpdateChannel installed, long deadline, OpenConnection connection)
-        throws IOException, JSONException {
-        String endpoint = installed.nightly() ? "tags/nightly" : "latest";
-        JSONObject listing;
+        throws IOException {
+        boolean nightly = installed.nightly();
+        String endpoint = nightly ? "tags/nightly" : "latest";
+        byte[] listing;
         try {
-            listing = readJson(URI.create(API + endpoint), null, deadline, connection);
+            listing = readBytes(URI.create(API + endpoint), false, MAX_FEED, deadline, connection);
         } catch (AssetNotFound unpublished) {
             return new Check(null, true);
         }
-        String tag = string(listing, "tag_name");
-        validateRelease(listing, tag, installed.nightly());
-        JSONArray assets = listing.getJSONArray("assets");
-        Asset manifestAsset = select(assets, tag);
-        if (manifestAsset == null) return new Check(null, true);
-        JSONObject manifest = readJson(manifestAsset.url, manifestAsset, deadline, connection);
-        Release release = readManifest(manifest, assets, tag, installed.name());
+        String manifestUrl = ReleaseNative.manifestUrl(listing, nightly);
+        if (manifestUrl == null) return new Check(null, true);
+        byte[] manifest = readBytes(URI.create(manifestUrl), true, MAX_MANIFEST, deadline, connection);
+        ReleaseNative.Verified verified = ReleaseNative.verifyRelease(listing, manifest, nightly);
+        if (verified == null) return new Check(null, true);
+        Release release = Release.from(verified);
         return new Check(release.newerThan(installed) ? release : null, false);
     }
 
-    private static void validateRelease(JSONObject release, String tag, boolean nightly)
-        throws IOException, JSONException {
-        String stable = tag.startsWith("v") ? tag.substring(1) : "";
-        boolean correctTag = nightly ? "nightly".equals(tag) : UpdateChannel.validVersion(stable);
-        if (release.getBoolean("draft") || release.getBoolean("prerelease") != nightly || !correctTag) {
-            throw new IOException("UpdateFeed: release channel mismatch");
-        }
-    }
-
-    static Asset select(JSONArray assets, String tag) throws IOException, JSONException {
-        return findAsset(assets, tag, RELEASE_MANIFEST_NAME, MAX_MANIFEST);
-    }
-
-    private static Asset findAsset(JSONArray assets, String tag, String name, long maximum)
-        throws IOException, JSONException {
-        Asset match = null;
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject entry = assets.getJSONObject(i);
-            if (!name.equals(entry.optString("name")) || "starter".equals(entry.optString("state"))) continue;
-            if (match != null) throw new IOException("UpdateFeed: duplicate release asset");
-            match = asset(entry, tag, maximum);
-        }
-        return match;
-    }
-    private static Asset asset(JSONObject entry, String tag, long maximum) throws IOException, JSONException {
-        String name = string(entry, "name");
-        String url = string(entry, "browser_download_url");
-        String digest = string(entry, "digest");
-        long size = number(entry, "size");
-        if (!"uploaded".equals(entry.optString("state"))
-            || !url.equals(REPOSITORY + "/releases/download/" + tag + "/" + name)
-            || !digest.startsWith("sha256:") || !validDigest(digest.substring(7))
-            || size <= 0 || size > maximum) {
-            throw new IOException("UpdateFeed: invalid uploaded asset");
-        }
-        return new Asset(name, URI.create(url), size, digest.substring(7));
-    }
-
-    static Release readManifest(JSONObject data, JSONArray assets, String tag, String channel)
-        throws IOException, JSONException {
-        if (data.length() != 6 || number(data, "schema") != 3 || !channel.equals(string(data, "channel"))) {
-            throw new IOException("UpdateManifest: schema or channel mismatch");
-        }
-        JSONObject apkMetadata = data.getJSONObject("packages").getJSONObject("android");
-        String version = string(data, "version");
-        String commit = string(data, "commit");
-        long sequence = number(data, "sequence");
-        long code = number(apkMetadata, "version_code");
-        validateIdentity(version, commit, sequence, code);
-        String apkName = string(apkMetadata, "name");
-        int revision = packageRevision(apkName, channel, version, tag, sequence);
-        Asset apk = findAsset(assets, tag, apkName, MAX_APK);
-        if (apk == null) throw new IOException("UpdateManifest: matching APK is absent");
-        validatePackage(apkMetadata, apk);
-        return new Release(version, channel, (int) sequence, revision, commit, (int) code, apk,
-            REPOSITORY + "/releases/tag/" + tag);
-    }
-
-    private static int packageRevision(String name, String channel, String version, String tag, long sequence)
+    private static byte[] readBytes(URI url, boolean asset, long maximum, long deadline, OpenConnection connection)
         throws IOException {
-        String suffix = "-android.apk";
-        if ("stable".equals(channel) && tag.equals("v" + version) && name.equals("Blazer-" + version + suffix)) {
-            return 0;
-        }
-        String prefix = "Blazer-nightly-" + version + ".";
-        if ("nightly".equals(channel) && name.startsWith(prefix) && name.endsWith(suffix)
-            && name.length() > prefix.length() + suffix.length()) {
-            String revision = name.substring(prefix.length(), name.length() - suffix.length());
-            if (revision.matches("[1-9][0-9]{0,9}")) {
-                long number = Long.parseLong(revision);
-                if (number <= sequence) return (int) number;
-            }
-        }
-        throw new IOException("UpdateManifest: build identity differs from package name");
-    }
-
-    private static void validateIdentity(String version, String commit, long sequence, long code) throws IOException {
-        if (!UpdateChannel.validVersion(version) || !commit.matches("[a-f0-9]{40}")
-            || sequence <= 0 || sequence > Integer.MAX_VALUE || code <= 0 || code > UpdateChannel.MAX_VERSION_CODE) {
-            throw new IOException("UpdateManifest: invalid build identity");
-        }
-    }
-
-    private static void validatePackage(JSONObject metadata, Asset apk) throws IOException, JSONException {
-        if (metadata.length() != 4 || !apk.name.equals(string(metadata, "name"))
-            || apk.size != number(metadata, "size") || !apk.sha256.equals(string(metadata, "sha256"))) {
-            throw new IOException("UpdateManifest: APK identity, size or digest differs from GitHub");
-        }
-    }
-
-    private static String string(JSONObject object, String key) throws JSONException, IOException {
-        Object value = object.get(key);
-        if (value instanceof String text) return text;
-        throw new IOException("UpdateManifest: expected string in " + key);
-    }
-
-    private static long number(JSONObject object, String key) throws JSONException, IOException {
-        Object value = object.get(key);
-        if (value instanceof Integer || value instanceof Long) return ((Number) value).longValue();
-        throw new IOException("UpdateManifest: expected integer in " + key);
-    }
-
-    private static boolean validDigest(String value) {
-        return DIGEST.matcher(value).matches();
-    }
-
-    private static JSONObject readJson(URI url, Asset metadata, long deadline, OpenConnection connection)
-        throws IOException, JSONException {
-        var response = open(url, metadata != null, deadline, connection);
+        var response = open(url, asset, deadline, connection);
         try (InputStream stream = response.getInputStream(); var output = new ByteArrayOutputStream()) {
-            transfer(stream, output, metadata, metadata == null ? MAX_FEED : MAX_MANIFEST, deadline, ignored -> {});
-            String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(output.toByteArray())).toString();
-            return metadata == null ? new JSONObject(text) : parseManifest(text);
+            transfer(stream, output, null, maximum, deadline, ignored -> {});
+            return output.toByteArray();
         } finally {
             response.disconnect();
         }
-    }
-
-    static JSONObject parseManifest(String text) throws IOException, JSONException {
-        try (var reader = new JsonReader(new StringReader(text))) {
-            JSONObject result = readManifestObject(reader, 0);
-            if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("UpdateManifest: extra JSON");
-            return result;
-        }
-    }
-
-    private static JSONObject readManifestObject(JsonReader reader, int depth) throws IOException, JSONException {
-        var data = new JSONObject();
-        reader.beginObject();
-        while (reader.hasNext()) {
-            String name = reader.nextName();
-            if (data.has(name)) throw new IOException("UpdateManifest: duplicate JSON key");
-            Object value = switch (reader.peek()) {
-                case BEGIN_OBJECT -> {
-                    if (depth > 1 || (depth == 0 && !"packages".equals(name))) {
-                        throw new IOException("UpdateManifest: unexpected JSON object");
-                    }
-                    yield readManifestObject(reader, depth + 1);
-                }
-                case STRING -> reader.nextString();
-                case NUMBER -> Long.parseLong(reader.nextString());
-                default -> throw new IOException("UpdateManifest: unexpected JSON value");
-            };
-            data.put(name, value);
-        }
-        reader.endObject();
-        return data;
     }
 
     static void download(Asset asset, File file, LongConsumer progress) throws IOException, InterruptedException {

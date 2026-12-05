@@ -66,16 +66,6 @@ record UpdateChannel(String name, String delivery, int sequence, int revision, S
         return Integer.parseInt(version.substring(0, version.indexOf('.'))) <= 2099;
     }
 
-    static int compareVersion(String first, String second) {
-        return Integer.compare(versionNumber(first), versionNumber(second));
-    }
-
-    private static int versionNumber(String version) {
-        int dot = version.indexOf('.');
-        return Integer.parseInt(version.substring(0, dot)) * 1000
-            + Integer.parseInt(version.substring(dot + 1));
-    }
-
     boolean nightly() {
         return "nightly".equals(name);
     }

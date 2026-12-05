@@ -6,3 +6,4 @@
 *.ps1 text eol=lf
 *.sh text eol=lf
 .githooks/* text eol=lf
+src/infrastructure/release_feed/fixtures/*.json text eol=lf

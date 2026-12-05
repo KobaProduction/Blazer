@@ -1,8 +1,7 @@
 use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::Intent;
 use vpn_presentation::session::{
-    ConnectionMode, RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingProfile,
-    RoutingSelection,
+    RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingProfile, RoutingSelection,
 };
 
 use super::{
@@ -24,11 +23,12 @@ const PREVIEW_GEOSITE: &str =
 
 impl<'a> ViewFrame<'a> {
     fn routing_writable(&self) -> bool {
-        (self.snapshot.routing.local_proxy_available || self.snapshot.routing.tun_available)
+        let routing = &self.snapshot.routing;
+        (routing.local_proxy_available || routing.system_proxy_available || routing.tun_available)
             && !self.snapshot.busy
             && !self.view.preview
             && !self.view.routing_reconnect.awaiting_edit()
-            && self.view.desktop_settings.routing.pending.is_none()
+            && self.view.settings.routing.pending.is_none()
     }
 
     pub(in crate::view::widgets) fn routing_actions(
@@ -50,7 +50,7 @@ impl<'a> ViewFrame<'a> {
             .add_enabled(enabled, egui::Button::new(self.tr(Key::RoutingAddProfile)))
             .clicked()
         {
-            self.view.desktop_settings.routing.dialog = Some(if from_subscription {
+            self.view.settings.routing.dialog = Some(if from_subscription {
                 RoutingDialog::Title {
                     subscription_uuid: self.view.subscription_routing_uuid.clone(),
                     title: String::new(),
@@ -72,8 +72,7 @@ impl<'a> ViewFrame<'a> {
                 )
                 .clicked()
             {
-                self.view.desktop_settings.routing.dialog =
-                    Some(RoutingDialog::CopyFromSubscription(None));
+                self.view.settings.routing.dialog = Some(RoutingDialog::CopyFromSubscription(None));
                 ui.close();
             }
             unavailable_menu_item(ui, self.view.locale, Key::RoutingExportClipboard);
@@ -92,7 +91,7 @@ impl<'a> ViewFrame<'a> {
             .add_enabled(enabled, egui::Button::new(self.tr(Key::RoutingCopyProfile)))
             .clicked()
         {
-            self.open_routing_copy(profile, self.view.desktop_settings.routing.profile_parent());
+            self.open_routing_copy(profile, self.view.settings.routing.profile_parent());
             ui.close();
             return;
         }
@@ -100,7 +99,7 @@ impl<'a> ViewFrame<'a> {
             .add_enabled(enabled, egui::Button::new(self.tr(Key::Remove)))
             .clicked()
         {
-            self.view.desktop_settings.routing.dialog = Some(RoutingDialog::Remove {
+            self.view.settings.routing.dialog = Some(RoutingDialog::Remove {
                 profile_uuid: profile.uuid.clone(),
                 title: profile.input.title.clone(),
             });
@@ -118,20 +117,14 @@ impl<'a> ViewFrame<'a> {
 
     fn routing_status(&mut self, ui: &mut egui::Ui) {
         let routing = &self.snapshot.routing;
-        let active = match self.snapshot.active_mode {
-            Some(ConnectionMode::LocalProxy) => routing.local_proxy_available,
-            Some(ConnectionMode::Tun) => routing.tun_available,
-            _ => false,
-        };
+        let active = routing.active_mode_available;
         let saved = if active {
             routing.saved_for_active.as_ref()
         } else {
             routing.saved.as_ref()
         };
-        if routing.tun_available {
-            ui.weak(self.tr(Key::RoutingLocalProxyAndTun));
-        } else if routing.local_proxy_available {
-            ui.weak(self.tr(Key::RoutingLocalProxyOnly));
+        if routing.system_proxy_available {
+            ui.weak(self.tr(Key::RoutingSystemProxyScope));
         }
         group(ui, None, |ui| {
             setting_row(ui, self.tr(Key::RoutingSavedProfile), |ui| {
@@ -393,7 +386,7 @@ impl<'a> ViewFrame<'a> {
     fn selected_routing_profile(&self) -> Option<&'a RoutingProfile> {
         let uuid = self
             .view
-            .desktop_settings
+            .settings
             .routing
             .draft
             .as_ref()?
@@ -403,7 +396,7 @@ impl<'a> ViewFrame<'a> {
     }
 
     fn open_routing_editor(&mut self, draft: Option<RoutingProfileDraft>, from_subscription: bool) {
-        let settings = &mut self.view.desktop_settings.routing;
+        let settings = &mut self.view.settings.routing;
         if settings.pending.is_some() {
             return;
         }
@@ -425,7 +418,7 @@ impl<'a> ViewFrame<'a> {
     pub(super) fn routing_profile(&mut self, ui: &mut egui::Ui) {
         let enabled = self.routing_writable();
         let locale = self.view.locale;
-        let settings = &mut self.view.desktop_settings.routing;
+        let settings = &mut self.view.settings.routing;
         let Some(draft) = settings.draft.as_mut() else {
             built_in_profile(ui, locale, self.view.preview);
             return;
@@ -448,10 +441,10 @@ impl<'a> ViewFrame<'a> {
     }
 
     pub(super) fn routing_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(dialog) = self.view.desktop_settings.routing.dialog.take() else {
+        let Some(dialog) = self.view.settings.routing.dialog.take() else {
             return;
         };
-        self.view.desktop_settings.routing.dialog = match dialog {
+        self.view.settings.routing.dialog = match dialog {
             RoutingDialog::ChooseGroup { subscription_uuid } => {
                 self.routing_destination_dialog(ui, subscription_uuid)
             }

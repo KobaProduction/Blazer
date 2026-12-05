@@ -185,7 +185,7 @@ impl ViewFrame<'_> {
     }
 
     fn routing_profile_crumbs(&mut self, ui: &mut egui::Ui) {
-        let parent = self.view.desktop_settings.routing.profile_parent();
+        let parent = self.view.settings.routing.profile_parent();
         if parent == SettingsPage::SubscriptionRouting {
             self.crumb_link(ui, Screen::Home, self.tr(Screen::Home.key()));
             let name = self.subscription_title().to_owned();
@@ -200,10 +200,7 @@ impl ViewFrame<'_> {
         }
         title(
             ui,
-            self.view
-                .desktop_settings
-                .routing
-                .profile_title(self.view.locale),
+            self.view.settings.routing.profile_title(self.view.locale),
             true,
         );
     }

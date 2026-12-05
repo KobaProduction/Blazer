@@ -88,9 +88,14 @@ final class EguiSurface extends GLSurfaceView {
     }
 
     boolean postToActivity(Consumer<MainActivity> action) {
+        return postToActivity(action, () -> {});
+    }
+
+    boolean postToActivity(Consumer<MainActivity> action, Runnable rejected) {
         if (!drawing || closed) return false;
         return main.post(() -> {
             if (drawing && !closed && !activity.isFinishing()) action.accept(activity);
+            else rejected.run();
         });
     }
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ mod graph;
 use graph::GraphDto;
 
 const HEADER: &[u8] = b"VPNC01\0";
-const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENCRYPTED_BYTES: usize = MAX_CATALOG_BYTES + 65536;
 const SUBSCRIPTION_DEVICE_ID_FILE: &str = "subscription-device-id";
 
@@ -223,14 +223,10 @@ impl StateStorePort for SealedCatalogStore {
                 graph.validate()?;
             }
         }
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&StoredCatalog::from_catalog(catalog))
-                .map_err(|_| ClientError::StorageWrite)?,
-        );
-        if plaintext.len() > MAX_CATALOG_BYTES {
-            return Err(ClientError::PayloadTooLarge);
-        }
-        let ciphertext = self.protection.protect(&plaintext)?;
+        let mut plaintext = CatalogBuffer::default();
+        serde_json::to_writer(&mut plaintext, &StoredCatalog::from_catalog(catalog))
+            .map_err(|_| plaintext.error())?;
+        let ciphertext = self.protection.protect(&plaintext.bytes)?;
         if ciphertext.len() > MAX_ENCRYPTED_BYTES - HEADER.len() {
             return Err(ClientError::StorageWrite);
         }
@@ -244,6 +240,45 @@ impl StateStorePort for SealedCatalogStore {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+#[derive(Default)]
+struct CatalogBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+    exceeded_limit: bool,
+}
+
+impl CatalogBuffer {
+    fn error(&self) -> ClientError {
+        if self.exceeded_limit {
+            ClientError::PayloadTooLarge
+        } else {
+            ClientError::StorageWrite
+        }
+    }
+}
+
+impl Write for CatalogBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let length = self.bytes.len() + data.len();
+        if length > MAX_CATALOG_BYTES {
+            self.exceeded_limit = true;
+            return Err(io::Error::other("catalog size limit exceeded"));
+        }
+        let capacity = self.bytes.capacity();
+        if length > capacity {
+            let next = length.max(capacity * 2).min(MAX_CATALOG_BYTES);
+            let mut larger = Zeroizing::new(Vec::with_capacity(next));
+            larger.extend_from_slice(&self.bytes);
+            self.bytes = larger;
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1043,7 +1078,7 @@ impl StoredProfile {
                     server_name: server_name.clone(),
                     allow_insecure: *allow_insecure,
                     alpn: alpn.as_slice().to_vec(),
-                    fingerprint: fingerprint.map(|value| value.name().to_owned()),
+                    fingerprint: fingerprint.as_ref().map(|value| value.name().to_owned()),
                 },
                 ProxySecurity::Reality {
                     server_name,
@@ -1054,7 +1089,7 @@ impl StoredProfile {
                     server_name: server_name.clone(),
                     public_key: public_key.clone(),
                     short_id: short_id.clone(),
-                    fingerprint: fingerprint.map(|value| value.name().to_owned()),
+                    fingerprint: fingerprint.as_ref().map(|value| value.name().to_owned()),
                 },
             },
         }
@@ -1253,6 +1288,19 @@ mod compatibility_tests {
     use super::*;
 
     #[test]
+    fn catalog_serialization_stops_at_plaintext_limit() {
+        let mut output = CatalogBuffer::default();
+        let text = "a".repeat(MAX_CATALOG_BYTES - 2);
+        serde_json::to_writer(&mut output, &text).unwrap();
+        assert_eq!(output.bytes.len(), MAX_CATALOG_BYTES);
+
+        let mut output = CatalogBuffer::default();
+        assert!(serde_json::to_writer(&mut output, &[text]).is_err());
+        assert_eq!(output.error(), ClientError::PayloadTooLarge);
+        assert!(output.bytes.len() <= MAX_CATALOG_BYTES);
+    }
+
+    #[test]
     fn native_wireguard_secure_catalog_roundtrip_preserves_protocol_dns_and_source() {
         use vpn_application::client::ClientNormalizerPort;
         let input = b"[Interface]\nPrivateKey = KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=\nAddress = 10.77.0.2/32\nDNS = 10.77.0.1\n[Peer]\nPublicKey = F9firNML9eGdhhroCYjRf66PZi9dgLAFP2zHPNqx0mQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:51820";
@@ -1441,13 +1489,54 @@ mod compatibility_tests {
         assert!(alpn.is_empty());
         assert_eq!(*fingerprint, None);
         *alpn = AlpnProtocols::new(vec!["h2".into(), "http/1.1".into()]).unwrap();
-        *fingerprint = Some(TlsFingerprint::Firefox120);
+        *fingerprint = Some(TlsFingerprint::parse("firefox-120").unwrap());
         let bytes = serde_json::to_vec(&StoredProfile::from_profile(&profile)).unwrap();
         assert_eq!(
             serde_json::from_slice::<StoredProfile>(&bytes)
                 .unwrap()
                 .into_profile(),
             Ok(profile)
+        );
+    }
+
+    #[test]
+    fn catalog_with_unknown_fingerprint_still_loads() {
+        let stored = serde_json::from_str::<StoredCatalog>(
+            r#"{
+                "version":1,"subscriptions":[],"selected_profile_uuid":"tls-profile",
+                "language":"en","local_proxy_port":0,
+                "profiles":[
+                    {"profile_uuid":"tls-profile","name":"TLS fixture","host":"localhost","port":443,
+                     "protocol":{"type":"http","username":null,"password":null},
+                     "transport":{"type":"tcp"},
+                     "security":{"type":"tls","server_name":"localhost","allow_insecure":false,
+                                 "fingerprint":"future-browser-1"}},
+                    {"profile_uuid":"other-profile","name":"Other","host":"localhost","port":1080,
+                     "protocol":{"type":"socks5","username":null,"password":null},
+                     "transport":{"type":"tcp"},"security":{"type":"none"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let catalog = stored.into_catalog().unwrap();
+        assert_eq!(
+            catalog.selected_profile_uuid.as_deref(),
+            Some("tls-profile")
+        );
+        let [saved, other] = catalog.profiles.as_slice() else {
+            panic!("expected both profiles");
+        };
+        assert_eq!(
+            saved.profile.security.fingerprint().unwrap().name(),
+            "future-browser-1"
+        );
+        assert_eq!(
+            crate::client_engine::validate_profile(&saved.profile),
+            Err(ClientError::UnsupportedFeature)
+        );
+        assert_eq!(
+            crate::client_engine::validate_profile(&other.profile),
+            Ok(())
         );
     }
 

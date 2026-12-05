@@ -22,24 +22,21 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /** Android Activity that hosts the shared interface. */
 public final class MainActivity extends Activity {
     private static final int VPN_CONSENT = 201;
     private static final int QR_FILE = 202;
     private static final int QR_CAMERA = 203;
-    private static final int MAX_IMAGE_BYTES = 32 * 1024 * 1024;
     private static final int MAX_TEXT_UNITS = 1024 * 1024;
+    private static final long DISCARDED_QR_PICKER = -1;
 
     private FrameLayout root;
     private EguiSurface surface;
     private boolean consentPending;
-    private boolean pickingQr;
+    private long pickingQr;
+    private final QrImageReader qrImageReader = new QrImageReader();
+    private long cameraOperation;
     private String[] cameraRequest;
     private QrCameraScanner cameraScanner;
     private AndroidUpdates updates;
@@ -48,8 +45,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         if (state != null) {
             consentPending = state.getBoolean("vpnConsent");
-            pickingQr = state.getBoolean("qrPicker");
-            cameraRequest = state.getStringArray("qrCamera");
+            if (state.getBoolean("qrPicker")) pickingQr = DISCARDED_QR_PICKER;
         }
         updates = new AndroidUpdates(this);
         root = new FrameLayout(this);
@@ -97,7 +93,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         if (cameraScanner != null) {
-            cameraScanner.close();
+            cameraScanner.cancel();
             cameraScanner = null;
         }
         if (surface != null) surface.pauseDrawing();
@@ -116,6 +112,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        qrImageReader.cancel();
         updates.close();
         if (surface != null) surface.dispose();
         super.onDestroy();
@@ -123,8 +120,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("vpnConsent", consentPending);
-        state.putBoolean("qrPicker", pickingQr);
-        state.putStringArray("qrCamera", cameraRequest);
+        state.putBoolean("qrPicker", pickingQr != 0);
         super.onSaveInstanceState(state);
     }
 
@@ -154,26 +150,42 @@ public final class MainActivity extends Activity {
         }
     }
 
-    void pickQrImage(String title) {
-        if (pickingQr) return;
+    void pickQrImage(long operation, String title) {
+        qrImageReader.cancel();
+        if (pickingQr != 0) {
+            pickingQr = DISCARDED_QR_PICKER;
+            deliverQr(operation, EguiNative.QR_FAILED, null);
+            return;
+        }
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("image/*").putExtra(Intent.EXTRA_TITLE, title);
         try {
             startActivityForResult(picker, QR_FILE);
-            pickingQr = true;
-        } catch (ActivityNotFoundException failure) {
-            deliverQr(null);
+            pickingQr = operation;
+        } catch (RuntimeException failure) {
+            deliverQr(operation, EguiNative.QR_FAILED, null);
         }
     }
 
-    void scanQrCamera(String title, String hint, String cancel, String error) {
-        if (cameraRequest != null) return;
-        String[] labels = {title, hint, cancel, error};
+    void scanQrCamera(long operation, String title, String hint, String cancel) {
+        qrImageReader.cancel();
+        if (pickingQr != 0) pickingQr = DISCARDED_QR_PICKER;
+        if (cameraRequest != null) {
+            deliverQr(operation, EguiNative.QR_FAILED, null);
+            return;
+        }
+        String[] labels = {title, hint, cancel};
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            openQrCamera(labels);
+            openQrCamera(operation, labels);
         } else {
+            cameraOperation = operation;
             cameraRequest = labels;
-            requestPermissions(new String[] {Manifest.permission.CAMERA}, QR_CAMERA);
+            try {
+                requestPermissions(new String[] {Manifest.permission.CAMERA}, QR_CAMERA);
+            } catch (RuntimeException failure) {
+                cameraRequest = null;
+                deliverQr(operation, EguiNative.QR_FAILED, null);
+            }
         }
     }
 
@@ -181,16 +193,38 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request != QR_CAMERA || cameraRequest == null) return;
         String[] labels = cameraRequest;
+        long operation = cameraOperation;
         cameraRequest = null;
         if (isFinishing() || isDestroyed()) return;
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) openQrCamera(labels);
-        else showMessage(labels[3]);
+        if (results.length == 0) {
+            deliverQr(operation, EguiNative.QR_CANCELLED, null);
+        } else if (results[0] == PackageManager.PERMISSION_GRANTED) {
+            openQrCamera(operation, labels);
+        } else {
+            deliverQr(operation, EguiNative.QR_FAILED, null);
+        }
     }
 
-    private void openQrCamera(String[] labels) {
-        if (cameraScanner != null) cameraScanner.close();
-        cameraScanner = new QrCameraScanner(this, labels[0], labels[1], labels[2],
-            this::deliverQr, () -> showMessage(labels[3]));
+    private void openQrCamera(long operation, String[] labels) {
+        if (cameraScanner != null) cameraScanner.cancel();
+        cameraScanner = null;
+        try {
+            cameraScanner = new QrCameraScanner(this, labels[0], labels[1], labels[2],
+                text -> finishQrCamera(operation, EguiNative.QR_READ, text),
+                () -> finishQrCamera(operation, EguiNative.QR_FAILED, null),
+                () -> finishQrCamera(operation, EguiNative.QR_CANCELLED, null));
+        } catch (RuntimeException failure) {
+            deliverQr(operation, EguiNative.QR_FAILED, null);
+            return;
+        }
+        cameraOperation = operation;
+        cameraScanner.open();
+    }
+
+    private void finishQrCamera(long operation, int status, String text) {
+        if (operation != cameraOperation || cameraScanner == null) return;
+        cameraScanner = null;
+        deliverQr(operation, status, text);
     }
 
     void updateAction(int action) {
@@ -205,47 +239,32 @@ public final class MainActivity extends Activity {
         if (surface != null) surface.scheduleRender(0);
     }
 
-    private void showMessage(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
-    }
-
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == VPN_CONSENT) {
             consentPending = false;
             if (result == RESULT_OK) ClientVpnService.request(this);
         }
-        if (request == QR_FILE) {
-            pickingQr = false;
-            Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
-            if (uri == null) deliverQr(null);
-            else new Thread(() -> {
-                String text = qrText(uri);
-                runOnUiThread(() -> deliverQr(text));
-            }, "blazer-qr").start();
-        }
-    }
-
-    private String qrText(Uri uri) {
-        try (InputStream source = getContentResolver().openInputStream(uri)) {
-            if (source == null) return null;
-            ByteArrayOutputStream image = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            for (int count; (count = source.read(buffer)) != -1;) {
-                if (count > MAX_IMAGE_BYTES - image.size()) return null;
-                image.write(buffer, 0, count);
+        if (request == QR_FILE && pickingQr != 0) {
+            long operation = pickingQr;
+            pickingQr = 0;
+            if (operation == DISCARDED_QR_PICKER) return;
+            Uri uri = data == null ? null : data.getData();
+            if (result == RESULT_CANCELED) {
+                deliverQr(operation, EguiNative.QR_CANCELLED, null);
+            } else if (result != RESULT_OK || uri == null) {
+                deliverQr(operation, EguiNative.QR_FAILED, null);
+            } else {
+                qrImageReader.read(getApplicationContext().getContentResolver(), uri, text ->
+                    deliverQr(operation, text == null ? EguiNative.QR_FAILED : EguiNative.QR_READ, text));
             }
-            JSONObject result = new JSONObject(NativeSession.decodeQrImage(image.toByteArray()));
-            return result.optString("text", null);
-        } catch (IOException | SecurityException | JSONException failure) {
-            return null;
         }
     }
 
-    private void deliverQr(String text) {
+    private void deliverQr(long operation, int status, String text) {
         if (surface != null && !isDestroyed() && !isFinishing()) {
             EguiSurface view = surface;
-            view.submitInput(() -> EguiNative.importedQr(view.handle(), text));
+            view.submitInput(() -> EguiNative.importedQr(view.handle(), operation, status, text));
         }
     }
 

@@ -11,6 +11,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 
 /** Real ClientVpnService/JNI acceptance, packaged exclusively in local debug APKs. */
@@ -27,6 +28,18 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         File directory = null;
         try {
             Context context = getTargetContext();
+            if ("true".equals(arguments.getString("qrReader"))) {
+                QrReaderAcceptance.run(this);
+                result.putString("stream", "PASS Android QR document timeout and cancellation\n");
+                finish(0, result);
+                return;
+            }
+            if ("true".equals(arguments.getString("routeLoss"))) {
+                exerciseRouteLoss();
+                result.putString("stream", "PASS brief Android TUN recovery between polls\n");
+                finish(0, result);
+                return;
+            }
             if ("true".equals(arguments.getString("updater"))) {
                 UpdateAcceptance.run(context);
                 result.putString("stream", "PASS Android updater fixtures\n");
@@ -89,6 +102,26 @@ public final class AcceptanceInstrumentation extends Instrumentation {
 
     private static JSONObject state(String operation, String payload) throws Exception {
         return new JSONObject(AcceptanceBridge.execute(operation, payload));
+    }
+
+    private static void exerciseRouteLoss() {
+        AtomicLong clock = new AtomicLong();
+        ClientVpnService.RouteObserver observer = new ClientVpnService.RouteObserver(clock::get);
+        observer.update(42, true);
+        require(observer.lossMillis() == -1, "initial tunnel route missing");
+        observer.update(42, false);
+        clock.set(250);
+        require(observer.lossMillis() == 250, "wrong duration for the first route loss");
+        clock.set(800);
+        observer.update(42, true);
+        clock.set(850);
+        observer.update(42, false);
+        clock.set(900);
+        observer.update(42, false);
+        clock.set(1350);
+        require(observer.lossMillis() == 500, "short recovery between polls did not restart the loss window");
+        clock.set(1850);
+        require(observer.lossMillis() == 1000, "loss continued for one second after the last restoration");
     }
 
     private static void awaitImported(long request) throws Exception {

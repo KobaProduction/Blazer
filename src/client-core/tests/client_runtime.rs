@@ -9,17 +9,22 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client_core::{
-    ClientCommand, ClientCoreOptions, ClientError, ClientEventKind, ClientHandle, ClientSnapshot,
-    ConnectionMode, ConnectionStatus, ModeCapabilities, ProfileLatency, ProfileUnavailableReason,
+    ClientCommand, ClientCoreOptions, ClientError, ClientEventKind, ClientHandle,
+    ClientServiceOptions, ClientServices, ClientSnapshot, ComponentVersions, ConnectionMode,
+    ConnectionStatus, ModeCapabilities, ProfileLatency, ProfileUnavailableReason,
     ProviderChangeKind, ProviderKey, RefreshStatus, RequestId, Secret, SubmitError,
-    SubscriptionRefreshMode,
+    SubscriptionExpiry, SubscriptionRefreshMode,
 };
 use client_core::{
     DnsPolicy, RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingInput, RoutingProfile,
 };
 use vpn_application::client::{
     Cancellation, ClientEnginePort, EngineRuntime, ProxyProfile, RunningConnection, StateStorePort,
+    UuidPort,
 };
+use vpn_infrastructure::client_http::HttpSubscriptionSource;
+use vpn_infrastructure::client_normalize::SubscriptionNormalizer;
+use vpn_infrastructure::client_probe::TcpProfileProbe;
 use vpn_infrastructure::client_store::{SealedCatalogStore, UserSecretProtection};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -430,7 +435,7 @@ fn subscription_usage_projects_provider_counters_without_raw_metadata() {
         Some(&client_core::SubscriptionUsage {
             used_bytes: Some(42),
             total_bytes: Some(100),
-            expires_at_unix: Some(1_800_000_000),
+            expires_at: SubscriptionExpiry::from_unix_seconds(1_800_000_000),
         }),
     );
     backend.handle.shutdown().unwrap();
@@ -477,6 +482,73 @@ fn subscription_notices_are_visible_without_provider_id() {
         renamed.diagnostic_events.last().map(|event| event.kind),
         Some(ClientEventKind::SubscriptionSettingsSaved)
     );
+}
+
+#[test]
+fn idle_worker_publishes_expiry_warning_using_injected_services() {
+    struct FixtureUuids;
+
+    impl UuidPort for FixtureUuids {
+        fn new_uuid(&self) -> String {
+            "1d2286ee-7ac0-49f7-9c16-34ef847aff95".into()
+        }
+    }
+
+    let directory = TestDirectory::new();
+    let source = loopback_listener();
+    let hwid = Secret::new("fixture-subscription-device-id");
+    let handle = ClientHandle::spawn_with_services(
+        ClientServices {
+            store: Box::new(SealedCatalogStore::new(directory.path.clone()).unwrap()),
+            source: Box::new(HttpSubscriptionSource::new(directory.path.clone())),
+            normalizer: Box::new(SubscriptionNormalizer),
+            uuids: Box::new(FixtureUuids),
+            profile_probe: Box::new(TcpProfileProbe),
+            engine: Box::new(RoutingEngineFixture::default()),
+        },
+        ClientServiceOptions {
+            subscription_hwid: Some(hwid.clone()),
+            component_versions: ComponentVersions {
+                expected_blazecore: Some("fixture-core".into()),
+            },
+            ..ClientServiceOptions::default()
+        },
+    )
+    .unwrap();
+    let backend = TestBackend::from_handle(handle);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let usage = format!("expire={}", now + 5 + 3 * 86_400);
+    let added = provider_add(
+        &backend,
+        &source,
+        &[("subscription-userinfo", &usage), ("sub-expire", "true")],
+        "socks5://127.0.0.1:12345#Fixture",
+    );
+    assert_eq!(added.last_error, None);
+    assert_eq!(
+        added.subscriptions[0].subscription_uuid,
+        "1d2286ee-7ac0-49f7-9c16-34ef847aff95"
+    );
+    assert!(added.provider_subscriptions[0].display.expiry.is_none());
+    assert_eq!(added.subscription_hwid, Some(hwid));
+    assert_eq!(
+        added.component_versions.expected_blazecore.as_deref(),
+        Some("fixture-core")
+    );
+    assert!(!format!("{added:?}").contains("fixture-subscription-device-id"));
+
+    let warned = backend.wait_for_snapshot(
+        Duration::from_secs(15),
+        "idle worker expiry warning",
+        |snapshot| snapshot.provider_subscriptions[0].display.expiry.is_some(),
+    );
+    assert_eq!(warned.revision, added.revision + 1);
+    assert_eq!(warned.completed_request, added.completed_request);
+    assert_eq!(warned.diagnostic_events, added.diagnostic_events);
+    assert_listener_unused(&source);
 }
 
 #[test]
@@ -2331,7 +2403,16 @@ impl TestBackend {
     }
 
     fn wait_for_schedule(&self, predicate: impl Fn(&ClientSnapshot) -> bool) -> ClientSnapshot {
-        let deadline = Instant::now() + SOCKET_TIMEOUT;
+        self.wait_for_snapshot(SOCKET_TIMEOUT, "automatic refresh", predicate)
+    }
+
+    fn wait_for_snapshot(
+        &self,
+        timeout: Duration,
+        operation: &str,
+        predicate: impl Fn(&ClientSnapshot) -> bool,
+    ) -> ClientSnapshot {
+        let deadline = Instant::now() + timeout;
         loop {
             let snapshot = self.handle.snapshot();
             if predicate(&snapshot) {
@@ -2339,7 +2420,7 @@ impl TestBackend {
             }
             self.changed
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("automatic refresh completed");
+                .unwrap_or_else(|error| panic!("{operation}: {error}"));
         }
     }
 }

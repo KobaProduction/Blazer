@@ -9,7 +9,7 @@ use vpn_presentation::session::{
 use super::view_model::SettingsPage;
 
 #[derive(Default)]
-pub(super) struct DesktopSettings {
+pub(super) struct ViewSettings {
     pub interface: InterfaceSettings,
     pub tunnel: TunnelSettings,
     pub advanced: AdvancedSettings,

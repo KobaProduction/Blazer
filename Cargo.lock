@@ -240,6 +240,7 @@ dependencies = [
  "eframe",
  "egui-winit",
  "find-msvc-tools",
+ "getrandom 0.4.3",
  "image",
  "rfd",
  "serde",
@@ -250,10 +251,13 @@ dependencies = [
  "vpn-image-import",
  "vpn-infrastructure",
  "vpn-presentation",
+ "win-custody",
  "win-screenshot",
  "win32console",
+ "windows-dpapi",
  "windows-registry",
  "winit",
+ "zeroize",
 ]
 
 [[package]]

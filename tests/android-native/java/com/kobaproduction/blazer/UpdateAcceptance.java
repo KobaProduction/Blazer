@@ -260,25 +260,36 @@ final class UpdateAcceptance {
             .put(asset("release-manifest.json", "uploaded"))
             .put(asset("release-manifest.json.pending", "uploaded"))
             .put(asset(NIGHTLY + ".apk", "uploaded"));
-        require(UpdateFeed.select(assets, "nightly").name().equals("release-manifest.json"));
+        require(ReleaseNative.manifestUrl(nightlyListing(assets), true).equals(ROOT + "nightly/release-manifest.json"));
         assets.put(asset("release-manifest.json", "uploaded"));
-        reject(() -> UpdateFeed.select(assets, "nightly"));
+        reject(() -> ReleaseNative.manifestUrl(nightlyListing(assets), true));
     }
 
     private static void checkManifest() throws Exception {
-        var assets = new JSONArray().put(asset(NIGHTLY + ".apk", "uploaded"));
         String json = String.format(java.util.Locale.ROOT, """
             {"schema":3,"channel":"nightly","sequence":11,"version":"0.1","commit":"%s",
              "packages":{"android":{"name":"%s.apk","size":3,"sha256":"%s","version_code":1003}}}
             """, COMMIT, NIGHTLY, DIGEST);
-        UpdateFeed.Release release = UpdateFeed.readManifest(UpdateFeed.parseManifest(json), assets, "nightly", "nightly");
+        UpdateFeed.Release release = UpdateFeed.Release.from(verifyManifest(json));
         String old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         require(release.newerThan(new UpdateChannel("nightly", "github", 10, 1, old, "0.1", 1002)));
         require(!release.newerThan(new UpdateChannel("nightly", "github", 10, 1, old, "0.1", 1004)));
         require(!release.newerThan(new UpdateChannel("stable", "github", 10, 0, old, "0.1", 1002)));
-        reject(() -> UpdateFeed.parseManifest(json.replace("\"schema\":3", "\"schema\":3,\"schema\":3")));
-        reject(() -> UpdateFeed.readManifest(UpdateFeed.parseManifest(json.replace("\"android\"", "\"windows\"")),
-            assets, "nightly", "nightly"));
+        reject(() -> verifyManifest(json.replace("\"schema\":3", "\"schema\":3,\"schema\":3")));
+        reject(() -> verifyManifest(json.replace("\"android\"", "\"unknown\"")));
+        require(verifyManifest(new JSONObject(json).put("packages", new JSONObject()).toString()) == null);
+    }
+
+    private static ReleaseNative.Verified verifyManifest(String json) throws Exception {
+        byte[] manifest = json.getBytes(StandardCharsets.UTF_8);
+        var assets = new JSONArray().put(asset(NIGHTLY + ".apk", "uploaded"))
+            .put(asset("release-manifest.json", "nightly", manifest));
+        return ReleaseNative.verifyRelease(nightlyListing(assets), manifest, true);
+    }
+
+    private static byte[] nightlyListing(JSONArray assets) throws Exception {
+        return new JSONObject().put("tag_name", "nightly").put("draft", false).put("prerelease", true)
+            .put("assets", assets).toString().getBytes(StandardCharsets.UTF_8);
     }
     private static void checkDestinationsAndBytes() throws Exception {
         URI url = URI.create(ROOT + "nightly/" + NIGHTLY + ".apk");

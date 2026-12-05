@@ -9,7 +9,7 @@ use vpn_presentation::session::{
 };
 
 use super::import_source::ImportSource;
-use super::settings_state::DesktopSettings;
+use super::settings_state::ViewSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
@@ -366,7 +366,7 @@ pub struct ViewState {
     pub(super) subscription_errors: SubscriptionErrors,
     pub(super) dismissed_error: Option<(u64, ErrorNotice)>,
     pub(super) tun_start_notice: TunStartNotice,
-    pub(super) desktop_settings: DesktopSettings,
+    pub(super) settings: ViewSettings,
     pub subscription_routing_uuid: Option<String>,
     pub(super) preview: bool,
     pub(super) provider_settings: Option<ProviderSettingsDraft>,
@@ -395,7 +395,7 @@ impl Default for ViewState {
             subscription_errors: SubscriptionErrors::default(),
             dismissed_error: None,
             tun_start_notice: TunStartNotice::default(),
-            desktop_settings: DesktopSettings::default(),
+            settings: ViewSettings::default(),
             subscription_routing_uuid: None,
             preview: false,
             provider_settings: None,
@@ -405,6 +405,20 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    pub(super) fn accepts_import(&self) -> bool {
+        self.configuration.is_none()
+            && self.profile_editor.is_none()
+            && self.provider_settings.is_none()
+            && self.telemetry_settings.is_none()
+            && self.screen != Screen::Settings(SettingsPage::RoutingProfile)
+            && self.removal.is_none()
+            && self.routing_reconnect.confirmation.is_none()
+            && self.subscription_errors.current().is_none()
+            && self.tun_start_notice.current().is_none()
+            && self.settings.routing.dialog.is_none()
+            && !self.settings.confirm_reset
+    }
+
     pub(super) fn with_host(host: super::host::UiHost) -> Self {
         Self {
             host,

@@ -10,13 +10,18 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use client_core::{
-    ClientCommand, ClientCoreOptions, ClientError, ClientHandle, ClientSnapshot, ConnectionMode,
-    ConnectionStatus, SubmitError,
+    ClientCommand, ClientError, ClientSession, ClientSnapshot, ConnectionMode, ConnectionStatus,
+    SubmitError,
 };
 
 use command::Action;
 
-pub fn launch(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+type SessionNotifier = Arc<dyn Fn() + Send + Sync>;
+
+pub fn launch<S: ClientSession>(
+    arguments: impl Iterator<Item = OsString>,
+    open_session: impl FnOnce(SessionNotifier) -> Result<(S, bool), ClientError>,
+) -> ExitCode {
     let Ok(arguments) = arguments
         .map(OsString::into_string)
         .collect::<Result<Vec<_>, _>>()
@@ -36,7 +41,7 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(action) {
+    match run(action, open_session) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", render::error_message(error));
@@ -45,26 +50,15 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn options() -> ClientCoreOptions {
-    let mut options = ClientCoreOptions::default();
-    if let Some(path) = std::env::var_os("BLAZER_DATA_DIR") {
-        options.data_dir = path.into();
-    }
-    if let Some(path) = std::env::var_os("BLAZER_BLAZECORE_PATH") {
-        options.engine_path = path.into();
-    }
-    options
-}
-
-fn run(action: Action) -> Result<(), ClientError> {
-    let options = options();
-    let engine_present = options.engine_path.is_file();
-    let mut client = ClientHandle::spawn(options)?;
+fn run<S: ClientSession>(
+    action: Action,
+    open_session: impl FnOnce(SessionNotifier) -> Result<(S, bool), ClientError>,
+) -> Result<(), ClientError> {
     let (wakeup, updates) = mpsc::sync_channel(1);
     let client_wakeup = wakeup.clone();
-    client.set_notifier(Arc::new(move || {
+    let (mut client, engine_present) = open_session(Arc::new(move || {
         let _ = client_wakeup.try_send(());
-    }));
+    }))?;
 
     let result = run_action(action, &client, &updates, wakeup, engine_present);
     let shutdown = client.shutdown();
@@ -73,7 +67,7 @@ fn run(action: Action) -> Result<(), ClientError> {
 
 fn run_action(
     action: Action,
-    client: &ClientHandle,
+    client: &impl ClientSession,
     updates: &Receiver<()>,
     wakeup: SyncSender<()>,
     engine_present: bool,
@@ -99,7 +93,7 @@ fn run_action(
 }
 
 fn complete(
-    client: &ClientHandle,
+    client: &impl ClientSession,
     updates: &Receiver<()>,
     command: ClientCommand,
 ) -> Result<ClientSnapshot, ClientError> {
@@ -122,7 +116,7 @@ fn complete(
 }
 
 fn wait_for_probe(
-    client: &ClientHandle,
+    client: &impl ClientSession,
     updates: &Receiver<()>,
     request: client_core::RequestId,
     bulk: bool,
@@ -162,7 +156,7 @@ fn wait_for_probe(
 }
 
 fn wait_for(
-    client: &ClientHandle,
+    client: &impl ClientSession,
     updates: &Receiver<()>,
     ready: impl Fn(&ClientSnapshot) -> bool,
 ) -> Result<ClientSnapshot, ClientError> {
@@ -179,7 +173,7 @@ fn wait_for(
 }
 
 fn serve_connection(
-    client: &ClientHandle,
+    client: &impl ClientSession,
     updates: &Receiver<()>,
     wakeup: SyncSender<()>,
     mode: ConnectionMode,

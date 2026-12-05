@@ -1,0 +1,30 @@
+{
+  "schema": 3,
+  "version": "0.1",
+  "channel": "nightly",
+  "sequence": 11,
+  "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "packages": {
+    "windows-x86_64": {
+      "name": "Blazer-nightly-0.1.2-windows-x86_64-setup.exe",
+      "size": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    "android": {
+      "name": "Blazer-nightly-0.1.2-android.apk",
+      "size": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "version_code": 1003
+    },
+    "linux-x86_64": {
+      "name": "Blazer-nightly-0.1.2-linux-x86_64.deb",
+      "size": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    "linux-x86_64-rpm": {
+      "name": "Blazer-nightly-0.1.2-linux-x86_64.rpm",
+      "size": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+  }
+}

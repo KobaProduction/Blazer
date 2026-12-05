@@ -5,3 +5,6 @@ mod bridge;
 
 #[cfg(target_os = "android")]
 mod renderer;
+
+#[cfg(target_os = "android")]
+mod release_native;

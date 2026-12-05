@@ -153,6 +153,7 @@ impl ClientApplication {
             };
             settings.endpoint = Some(canonical.to_owned());
             settings.validate()?;
+            TelemetrySettings::validate_transport(canonical, settings.bearer_token.is_some())?;
             verify_manual(&settings, cancel)?;
         }
         cancel.check()?;

@@ -7,12 +7,15 @@ use vpn_domain::client::TcpProbeEndpoint;
 
 use super::subscription::{SubscriptionProfiles, is_tcp_transport, protocol_label};
 use super::{
-    AlpnProtocols, ClientError, MAX_PROFILES, ProxyProfile, blazecore, endpoint_host, links,
-    sing_box, xray, xray_graph,
+    AlpnProtocols, ClientError, MAX_PROFILES, NormalizationBudget, ProxyProfile, blazecore,
+    endpoint_host, links, sing_box, xray, xray_graph,
 };
 
-pub(super) fn parse_document(text: &str) -> Result<Vec<ProxyProfile>, ClientError> {
-    parse_document_value(parse_value(text)?)
+pub(super) fn parse_document(
+    text: &str,
+    budget: &mut NormalizationBudget,
+) -> Result<Vec<ProxyProfile>, ClientError> {
+    parse_document_value(parse_value(text)?, budget)
 }
 
 pub(super) fn recognizes_native_yaml(text: &str) -> bool {
@@ -28,11 +31,17 @@ pub(super) fn recognizes_native_yaml(text: &str) -> bool {
         })
 }
 
-pub(super) fn parse_native_yaml(text: &str) -> Result<Vec<ProxyProfile>, ClientError> {
-    parse_document_value(parse_yaml_value(text)?)
+pub(super) fn parse_native_yaml(
+    text: &str,
+    budget: &mut NormalizationBudget,
+) -> Result<Vec<ProxyProfile>, ClientError> {
+    parse_document_value(parse_yaml_value(text)?, budget)
 }
 
-fn parse_document_value(value: Value) -> Result<Vec<ProxyProfile>, ClientError> {
+fn parse_document_value(
+    value: Value,
+    budget: &mut NormalizationBudget,
+) -> Result<Vec<ProxyProfile>, ClientError> {
     if !value.is_array() && !value.is_object() {
         return Err(ClientError::UnsupportedFormat);
     }
@@ -43,7 +52,7 @@ fn parse_document_value(value: Value) -> Result<Vec<ProxyProfile>, ClientError> 
     let items = groups.as_deref().unwrap_or(items);
     let mut profiles = Vec::new();
     for item in items {
-        append_profiles(item, &mut profiles)?;
+        append_profiles(item, &mut profiles, budget)?;
     }
     if profiles.is_empty() {
         return Err(ClientError::InvalidSubscription);
@@ -51,24 +60,29 @@ fn parse_document_value(value: Value) -> Result<Vec<ProxyProfile>, ClientError> 
     Ok(profiles)
 }
 
-fn append_profiles(value: &Value, profiles: &mut Vec<ProxyProfile>) -> Result<(), ClientError> {
+fn append_profiles(
+    value: &Value,
+    profiles: &mut Vec<ProxyProfile>,
+    budget: &mut NormalizationBudget,
+) -> Result<(), ClientError> {
     if let Some(outbounds) = value.get("outbounds") {
-        return append_wrapped_outbounds(value, outbounds, profiles);
+        return append_wrapped_outbounds(value, outbounds, profiles, budget);
     }
     if profiles.len() == MAX_PROFILES {
         return Err(ClientError::PayloadTooLarge);
     }
-    profiles.push(match value.as_str() {
-        Some(link) => links::parse_share_link(link.trim())?,
+    let profile = match value.as_str() {
+        Some(link) => links::parse_share_link(link.trim(), budget)?,
         None => parse_outbound(value)?,
-    });
-    Ok(())
+    };
+    budget.retain(profile, profiles)
 }
 
 fn append_wrapped_outbounds(
     document: &Value,
     outbounds: &Value,
     profiles: &mut Vec<ProxyProfile>,
+    budget: &mut NormalizationBudget,
 ) -> Result<(), ClientError> {
     let outbounds = outbounds
         .as_array()
@@ -77,15 +91,13 @@ fn append_wrapped_outbounds(
         if profiles.len() == MAX_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
-        profiles.push(parse_wrapped_xhttp(document, outbound)?);
-        return Ok(());
+        return budget.retain(parse_wrapped_xhttp(document, outbound)?, profiles);
     }
     if xray_graph::recognizes(document) {
         if profiles.len() == MAX_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
-        profiles.push(xray_graph::parse(document)?);
-        return Ok(());
+        return budget.retain(xray_graph::parse(document)?, profiles);
     }
     fields(document, &["outbounds", "inbounds", "log"])?;
     if outbounds.is_empty() {
@@ -102,7 +114,7 @@ fn append_wrapped_outbounds(
         if static_xray_outbound(outbound, xray)? {
             continue;
         }
-        profiles.push(parse_outbound(outbound)?);
+        budget.retain(parse_outbound(outbound)?, profiles)?;
     }
     Ok(())
 }
@@ -130,16 +142,15 @@ fn static_xray_outbound(outbound: &Value, xray: bool) -> Result<bool, ClientErro
 }
 
 fn parse_outbound(value: &Value) -> Result<ProxyProfile, ClientError> {
-    let mut profile = if value.get("containers").is_some() {
-        super::amnezia::parse_bundle(value)
-    } else {
-        match (value.get("protocol"), value.get("type")) {
-            (Some(protocol), None) if protocol.is_string() => xray::parse_outbound(value),
-            (Some(protocol), None) if protocol.is_object() => blazecore::parse(value),
-            (None, Some(_)) => sing_box::parse_outbound(value),
-            (Some(_), Some(_)) => Err(ClientError::UnsupportedFeature),
-            (_, None) => Err(ClientError::UnsupportedFormat),
-        }
+    if value.get("containers").is_some() {
+        return super::amnezia::parse_bundle(value);
+    }
+    let mut profile = match (value.get("protocol"), value.get("type")) {
+        (Some(protocol), None) if protocol.is_string() => xray::parse_outbound(value),
+        (Some(protocol), None) if protocol.is_object() => blazecore::parse(value),
+        (None, Some(_)) => sing_box::parse_outbound(value),
+        (Some(_), Some(_)) => Err(ClientError::UnsupportedFeature),
+        (_, None) => Err(ClientError::UnsupportedFormat),
     }?;
     let source =
         serde_json::to_string_pretty(value).map_err(|_| ClientError::InvalidSubscription)?;

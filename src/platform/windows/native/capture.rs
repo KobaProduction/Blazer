@@ -289,7 +289,9 @@ pub(super) fn sample_catalog() -> ClientSnapshot {
             vpn_presentation::session::SubscriptionUsage {
                 used_bytes: Some(27_000_000_000),
                 total_bytes: Some(100_000_000_000),
-                expires_at_unix: Some(now + 14 * 86_400),
+                expires_at: vpn_presentation::session::SubscriptionExpiry::from_unix_seconds(
+                    now + 14 * 86_400,
+                ),
             },
         )]
         .into(),

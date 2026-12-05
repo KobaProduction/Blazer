@@ -1,6 +1,6 @@
-//! Xray v26.11.9 profile names supported by BlazeCore.
+//! Fingerprint aliases from import formats and identifiers supported by BlazeCore.
 
-pub(super) fn canonical_name(name: &str) -> Option<&'static str> {
+pub(crate) fn import_name(name: &str) -> Option<&'static str> {
     match name {
         "360" => Some("hello360_7_5"),
         "android" => Some("helloandroid_11_okhttp"),
@@ -8,6 +8,9 @@ pub(super) fn canonical_name(name: &str) -> Option<&'static str> {
         "chrome-120" => Some("hellochrome_120"),
         "chrome-155" => Some("hellochrome_155"),
         "edge" => Some("helloedge_85"),
+        "firefox-120" | "firefox_120" | "hellofirefox_120" => Some("firefox-120"),
+        "firefox" | "firefox-148" | "firefox_148" | "firefox_auto" | "hellofirefox_auto"
+        | "hellofirefox_148" => Some("firefox-148"),
         "hello360_11_0" => Some("hello360_11_0"),
         "hello360_7_5" => Some("hello360_7_5"),
         "hello360_auto" => Some("hello360_7_5"),
@@ -57,4 +60,8 @@ pub(super) fn canonical_name(name: &str) -> Option<&'static str> {
         "unsafe" => Some("unsafe"),
         _ => None,
     }
+}
+
+pub(crate) fn is_supported(name: &str) -> bool {
+    import_name(name) == Some(name)
 }

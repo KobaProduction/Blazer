@@ -11,7 +11,7 @@ pub use vpn_domain::client::{
     UnavailableProfile, validate_subscription_user_agent,
 };
 pub use vpn_domain::provider::{
-    ProviderChangeKind, ProviderKey, ProviderMetadataClass, SubscriptionUsage,
+    ProviderChangeKind, ProviderKey, ProviderMetadataClass, SubscriptionExpiry, SubscriptionUsage,
 };
 pub use vpn_domain::routing::{
     DnsPolicy, RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingCatalog,
@@ -370,8 +370,10 @@ pub struct RoutingSnapshot {
     pub saved: Option<RoutingSelection>,
     pub saved_for_active: Option<RoutingSelection>,
     pub active: Option<RoutingSelection>,
+    pub active_mode_available: bool,
     pub pending_reconnect: Option<RoutingReconnect>,
     pub local_proxy_available: bool,
+    pub system_proxy_available: bool,
     pub tun_available: bool,
     pub last_saved_profile_uuid: Option<String>,
 }

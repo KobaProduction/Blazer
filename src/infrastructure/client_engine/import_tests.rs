@@ -62,6 +62,8 @@ fn imported_wireguard_and_amneziawg_configs_carry_loopback_traffic() {
         else {
             panic!("WireGuard proxy did not publish its endpoint");
         };
+        let runtime = proxy.private_directory.as_ref().unwrap();
+        assert!(!runtime.0.join(private::RUNTIME_PROFILE).exists());
         proxy_echo(local);
         profile_probe_reuses_active_or_starts_own_client(&mut proxy, &profile, local);
     }

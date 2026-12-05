@@ -2,11 +2,15 @@ use std::{collections::BTreeMap, fmt::Write as _, net::IpAddr};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
+use vpn_application::MAX_SUBSCRIPTION_BYTES;
 
-use super::{ClientError, ProxyProfile, ProxyProtocol, ProxySecurity, Secret, make_profile};
+use super::{ClientError, ProxyProfile, ProxyProtocol, ProxySecurity, make_profile};
 use crate::native_profile;
 
 pub(super) type Section<'a> = BTreeMap<String, &'a str>;
+
+pub(super) const MAX_DNS_SERVERS: usize = 64;
+pub(super) const MAX_DNS_LIST_BYTES: usize = 4096;
 
 pub(super) fn recognizes(text: &str) -> bool {
     text.lines()
@@ -16,29 +20,28 @@ pub(super) fn recognizes(text: &str) -> bool {
 }
 
 pub(super) fn parse(text: &str) -> Result<ProxyProfile, ClientError> {
-    let (interface, peer) = sections(text)?;
-    let mut profile = parse_sections(interface, peer, false)?;
-    profile.source = Some(Secret::new(text));
-    Ok(profile)
-}
-
-pub(super) fn parse_sections(
-    mut interface: Section<'_>,
-    mut peer: Section<'_>,
-    amnezia_profile: bool,
-) -> Result<ProxyProfile, ClientError> {
-    let (host, port) = native_profile::endpoint(take_required(&mut peer, "endpoint")?)?;
+    let (mut interface, peer) = sections(text)?;
     let dns = interface
         .remove("dns")
         .map(dns_servers)
         .transpose()?
         .unwrap_or_default();
+    parse_sections(interface, peer, dns, false)
+}
+
+pub(super) fn parse_sections(
+    mut interface: Section<'_>,
+    mut peer: Section<'_>,
+    dns: Vec<IpAddr>,
+    amnezia_profile: bool,
+) -> Result<ProxyProfile, ClientError> {
+    let (host, port) = native_profile::endpoint(take_required(&mut peer, "endpoint")?)?;
     let mut protocol = json!({
         "type": "wireguard",
         "private_key": take_required(&mut interface, "privatekey")?,
         "public_key": take_required(&mut peer, "publickey")?,
-        "addresses": prefixes(take_required(&mut interface, "address")?),
-        "allowed_ips": prefixes(take_required(&mut peer, "allowedips")?),
+        "addresses": prefixes(take_required(&mut interface, "address")?)?,
+        "allowed_ips": prefixes(take_required(&mut peer, "allowedips")?)?,
     });
     if let Some(secret) = peer.remove("presharedkey") {
         protocol["pre_shared_key"] = Value::from(secret);
@@ -67,6 +70,7 @@ pub(super) fn sections(text: &str) -> Result<(Section<'_>, Section<'_>), ClientE
     let mut peer = Section::new();
     let mut seen_peer = false;
     let mut current = &mut interface;
+    let mut remaining = MAX_SUBSCRIPTION_BYTES;
     for line in text
         .lines()
         .map(clean_line)
@@ -84,8 +88,12 @@ pub(super) fn sections(text: &str) -> Result<(Section<'_>, Section<'_>), ClientE
         let (key, value) = line
             .split_once('=')
             .ok_or(ClientError::InvalidSubscription)?;
+        let key = key.trim();
+        remaining = remaining
+            .checked_sub(key.len() + size_of::<(String, &str)>())
+            .ok_or(ClientError::PayloadTooLarge)?;
         if current
-            .insert(key.trim().to_ascii_lowercase(), value.trim())
+            .insert(key.to_ascii_lowercase(), value.trim())
             .is_some()
         {
             return Err(ClientError::InvalidSubscription);
@@ -121,28 +129,53 @@ fn copy_u16(
     Ok(())
 }
 
-fn prefixes(value: &str) -> Vec<String> {
-    value
-        .split(',')
+pub(super) fn check_prefix_count(count: usize) -> Result<(), ClientError> {
+    if count > MAX_SUBSCRIPTION_BYTES / size_of::<Value>() {
+        return Err(ClientError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+fn prefixes(value: &str) -> Result<Vec<String>, ClientError> {
+    let entries = value.split(',');
+    check_prefix_count(entries.clone().count())?;
+    Ok(entries
         .map(str::trim)
         .map(|value| match value.parse::<IpAddr>() {
             Ok(IpAddr::V4(address)) => format!("{address}/32"),
             Ok(IpAddr::V6(address)) => format!("{address}/128"),
             Err(_) => value.to_owned(),
         })
-        .collect()
+        .collect())
 }
 
 fn dns_servers(value: &str) -> Result<Vec<IpAddr>, ClientError> {
-    value
-        .split(',')
-        .map(|value| {
-            value
-                .trim()
-                .parse()
-                .map_err(|_| ClientError::UnsupportedFeature)
-        })
-        .collect()
+    let mut servers = Vec::new();
+    append_dns(value, &mut servers)?;
+    Ok(servers)
+}
+
+pub(super) fn dns_entries(value: &str) -> Result<impl Iterator<Item = &str>, ClientError> {
+    let entries = value.split(',');
+    if value.len() > MAX_DNS_LIST_BYTES || entries.clone().count() > MAX_DNS_SERVERS {
+        return Err(ClientError::PayloadTooLarge);
+    }
+    Ok(entries.map(str::trim))
+}
+
+pub(super) fn append_dns(value: &str, servers: &mut Vec<IpAddr>) -> Result<(), ClientError> {
+    for entry in dns_entries(value)? {
+        push_dns(entry, servers)?;
+    }
+    Ok(())
+}
+
+pub(super) fn push_dns(value: &str, servers: &mut Vec<IpAddr>) -> Result<(), ClientError> {
+    if servers.len() == MAX_DNS_SERVERS {
+        return Err(ClientError::PayloadTooLarge);
+    }
+    servers.push(value.parse().map_err(|_| ClientError::UnsupportedFeature)?);
+    Ok(())
 }
 
 fn keepalive(value: Option<&str>, protocol: &mut Value) -> Result<Option<Value>, ClientError> {

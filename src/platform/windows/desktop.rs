@@ -10,7 +10,7 @@ mod window_state;
 
 pub use host::ui_host;
 #[cfg(windows)]
-pub use native::{run, run_import};
+pub use native::{run_cli, run_window};
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1014.0, 880.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [360.0, 420.0];
@@ -20,6 +20,8 @@ pub struct NativeView {
     persist_ui: bool,
     #[cfg(windows)]
     placement: Option<window_state::WindowPlacement>,
+    #[cfg(windows)]
+    imports: Option<native::ImportHandoff>,
 }
 
 impl NativeView {
@@ -29,6 +31,8 @@ impl NativeView {
             persist_ui,
             #[cfg(windows)]
             placement: None,
+            #[cfg(windows)]
+            imports: None,
         }
     }
 
@@ -37,15 +41,39 @@ impl NativeView {
         self.placement = window_state::WindowPlacement::new(creation);
         self
     }
+
+    #[cfg(windows)]
+    fn with_imports(mut self, imports: native::ImportHandoff) -> Self {
+        self.imports = Some(imports);
+        self
+    }
 }
 
 impl eframe::App for NativeView {
+    #[cfg(windows)]
+    fn logic(&mut self, context: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        if self
+            .imports
+            .as_ref()
+            .is_some_and(native::ImportHandoff::has_pending)
+        {
+            native::restore_import_window(
+                context,
+                client_ui::BlazerView::screen_capture_in_progress(context),
+            );
+        }
+    }
+
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         if let Some(placement) = &mut self.placement {
             placement.observe();
         }
         self.window.ui(ui);
+        #[cfg(windows)]
+        if let Some(imports) = &self.imports {
+            native::apply_import(&mut self.window, ui, imports);
+        }
     }
 
     #[cfg(windows)]
@@ -56,6 +84,10 @@ impl eframe::App for NativeView {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        if let Some(imports) = &mut self.imports {
+            imports.stop();
+        }
         self.window.close();
     }
 

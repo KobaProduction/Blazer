@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -20,7 +21,9 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{
     BatchConfigBuilder as SpanBatchConfig, BatchSpanProcessor, Sampler, SdkTracerProvider,
 };
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT,
+};
 use reqwest::{StatusCode, Url, blocking::Client, redirect::Policy};
 use vpn_application::client::{Cancellation, ClientError, TelemetrySettings};
 use vpn_application::session::TelemetryMode;
@@ -34,6 +37,7 @@ const MAX_BATCH: usize = 128;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const SIGNALS: [&str; 3] = ["TRACES", "METRICS", "LOGS"];
 const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+const EXPORT_USER_AGENT: &str = "Blazer-OTLP";
 const BUILD_ENDPOINT: Option<&str> = option_env!("OTEL_ENDPOINT");
 
 pub(super) struct ExportProviders {
@@ -102,6 +106,7 @@ pub(super) fn configure(
             .with_protocol(Protocol::HttpBinary)
             .with_endpoint(endpoint.url)
             .with_timeout(REQUEST_TIMEOUT)
+            .with_headers(export_headers())
             .with_http_client(transport(endpoint.headers))
             .with_retry_policy(RetryPolicy::disabled())
             .with_max_request_body_size(MAX_REQUEST_BYTES)
@@ -114,6 +119,7 @@ pub(super) fn configure(
             .with_protocol(Protocol::HttpBinary)
             .with_endpoint(endpoint.url)
             .with_timeout(REQUEST_TIMEOUT)
+            .with_headers(export_headers())
             .with_http_client(transport(endpoint.headers))
             .with_retry_policy(RetryPolicy::disabled())
             .with_max_request_body_size(MAX_REQUEST_BYTES)
@@ -126,6 +132,7 @@ pub(super) fn configure(
             .with_protocol(Protocol::HttpBinary)
             .with_endpoint(endpoint.url)
             .with_timeout(REQUEST_TIMEOUT)
+            .with_headers(export_headers())
             .with_http_client(transport(endpoint.headers))
             .with_retry_policy(RetryPolicy::disabled())
             .with_max_request_body_size(MAX_REQUEST_BYTES)
@@ -192,8 +199,31 @@ impl HttpClient for ExportTransport {
                 io::Error::new(io::ErrorKind::Interrupted, "telemetry export disabled").into(),
             );
         }
+        TelemetrySettings::validate_transport(
+            &request.uri().to_string(),
+            has_credentials(request.headers()),
+        )
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe telemetry transport",
+            )
+        })?;
         self.client.send_bytes(request).await
     }
+}
+
+fn export_headers() -> HashMap<String, String> {
+    HashMap::from([("User-Agent".into(), EXPORT_USER_AGENT.into())])
+}
+
+fn has_credentials(headers: &HeaderMap) -> bool {
+    // Exporter metadata may use any header name, including standard names.
+    headers.iter().any(|(name, value)| {
+        !((name == CONTENT_TYPE && value == PROTOBUF_CONTENT_TYPE)
+            || (name == CONTENT_ENCODING && matches!(value.to_str(), Ok("gzip" | "zstd")))
+            || (name == USER_AGENT && value == EXPORT_USER_AGENT))
+    })
 }
 
 fn configured_endpoints(settings: &TelemetrySettings) -> Option<[Option<Endpoint>; 3]> {
@@ -286,8 +316,13 @@ fn inherited_endpoint(endpoint: &str, signal: &str, path: Option<&str>) -> Optio
     {
         return None;
     }
+    let url = endpoint_url(endpoint, path)?;
+    let has_headers = env::var(format!("OTEL_EXPORTER_OTLP_{signal}_HEADERS"))
+        .or_else(|_| env::var("OTEL_EXPORTER_OTLP_HEADERS"))
+        .is_ok_and(|headers| !headers.trim().is_empty());
+    TelemetrySettings::validate_transport(&url, has_headers).ok()?;
     Some(Endpoint {
-        url: endpoint_url(endpoint, path)?,
+        url,
         headers: HeaderPolicy::Inherited,
     })
 }
@@ -297,8 +332,10 @@ fn isolated_endpoint(
     signal: &str,
     authorization: Option<HeaderValue>,
 ) -> Option<Endpoint> {
+    let url = endpoint_url(endpoint, Some(&signal.to_ascii_lowercase()))?;
+    TelemetrySettings::validate_transport(&url, authorization.is_some()).ok()?;
     Some(Endpoint {
-        url: endpoint_url(endpoint, Some(&signal.to_ascii_lowercase()))?,
+        url,
         headers: HeaderPolicy::Isolated(authorization),
     })
 }
@@ -472,5 +509,36 @@ mod tests {
         ] {
             assert!(endpoint_url(endpoint, Some("traces")).is_none());
         }
+    }
+
+    #[test]
+    fn operator_and_manual_bearers_require_https_or_literal_loopback() {
+        let bearer = || bearer_header("fixture-bearer");
+        for endpoint in [
+            "https://collector.invalid",
+            "http://127.0.0.1:4318",
+            "http://[::1]:4318",
+        ] {
+            assert!(isolated_endpoint(endpoint, "LOGS", bearer()).is_some());
+        }
+        let remote_http = "http://192.0.2.1:4318";
+        assert!(isolated_endpoint(remote_http, "LOGS", bearer()).is_none());
+        assert!(isolated_endpoint(remote_http, "LOGS", None).is_some());
+    }
+
+    #[test]
+    fn headers_on_built_requests_are_checked_for_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
+        );
+        headers.insert(USER_AGENT, HeaderValue::from_static(EXPORT_USER_AGENT));
+        assert!(!has_credentials(&headers));
+        headers.insert("x-provider-key", HeaderValue::from_static("fixture"));
+        assert!(has_credentials(&headers));
+        headers.remove("x-provider-key");
+        headers.insert(USER_AGENT, HeaderValue::from_static("fixture"));
+        assert!(has_credentials(&headers));
     }
 }

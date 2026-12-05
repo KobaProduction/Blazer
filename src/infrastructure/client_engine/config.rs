@@ -305,6 +305,13 @@ fn outer_vision(protocol: &ProxyProtocol) -> bool {
 }
 
 pub(crate) fn validate(profile: &ProxyProfile) -> Result<(), ClientError> {
+    if profile
+        .security
+        .fingerprint()
+        .is_some_and(|fingerprint| !crate::tls_fingerprint::is_supported(fingerprint.name()))
+    {
+        return Err(ClientError::UnsupportedFeature);
+    }
     if let ProxyProtocol::Graph(provider) = &profile.protocol {
         if profile.security != ProxySecurity::None || profile.transport != ProxyTransport::Tcp {
             return Err(ClientError::UnsupportedFeature);

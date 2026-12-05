@@ -1,5 +1,7 @@
 use super::*;
+use crate::release_feed::REPOSITORY;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 

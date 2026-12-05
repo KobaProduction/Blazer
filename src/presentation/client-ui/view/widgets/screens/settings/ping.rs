@@ -10,7 +10,7 @@ use crate::view::widgets::text_edit::TextActions;
 impl ViewFrame<'_> {
     pub(super) fn ping_settings(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
-        let ping = &mut self.view.desktop_settings.ping;
+        let ping = &mut self.view.settings.ping;
         let draft = ping
             .draft
             .get_or_insert_with(|| ProbeSettingsDraft::new(&self.snapshot.probe_settings));

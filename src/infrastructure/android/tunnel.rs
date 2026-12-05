@@ -16,6 +16,21 @@ use vpn_application::session::ModeCapabilities;
 
 use super::AndroidPlatform;
 
+const ROUTE_LOSS_GRACE_MS: i64 = 1_000;
+
+#[derive(Clone, Copy)]
+struct RouteHealth(i64);
+
+impl RouteHealth {
+    fn ready(self) -> bool {
+        self.0 == -1
+    }
+
+    fn lost(self) -> bool {
+        self.0 >= ROUTE_LOSS_GRACE_MS
+    }
+}
+
 pub struct AndroidEngine {
     hooks: Arc<AndroidPlatform>,
     available: bool,
@@ -105,12 +120,7 @@ impl AndroidEngine {
             if !self.is_running()? {
                 return Err(ClientError::EngineStopped);
             }
-            if self
-                .hooks
-                .boolean_hook(jni_str!("tunnelRouted"))
-                .map_err(|_| ClientError::EngineReadiness)?
-                && probe(address).is_ok()
-            {
+            if self.route_health()?.ready() && probe(address).is_ok() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(30));
@@ -122,6 +132,13 @@ impl AndroidEngine {
         self.hooks
             .boolean_hook(jni_str!("tunnelRunning"))
             .map_err(|_| ClientError::EngineStopped)
+    }
+
+    fn route_health(&self) -> Result<RouteHealth, ClientError> {
+        self.hooks
+            .tunnel_route_loss_millis()
+            .map(RouteHealth)
+            .map_err(|_| ClientError::EngineReadiness)
     }
 }
 
@@ -200,11 +217,26 @@ impl ClientEnginePort for AndroidEngine {
             return Err(error);
         }
         if self.started {
-            if self.is_running()? {
+            if self.is_running()? && !self.route_health()?.lost() {
                 return Ok(EngineRuntime::Running(RunningConnection::Tun));
             }
             self.stop()?;
         }
         Ok(EngineRuntime::Stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_restored_between_polls_restarts_the_loss_window() {
+        assert!(RouteHealth(-1).ready());
+        // The route disappears at 0 ms, returns at 800 ms and is lost again at 850 ms.
+        // Rust never samples the restored route. Java reports only the current loss.
+        assert!(!RouteHealth(250).lost()); // poll at 250 ms
+        assert!(!RouteHealth(500).lost()); // poll at 1,350 ms
+        assert!(RouteHealth(1_000).lost()); // poll at 1,850 ms
     }
 }

@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use serde_json::Value;
 
 use super::json::{fields, flag, optional_str, string};
 use super::{
     ClientError, MAX_PROFILES, ProxyProfile, ProxyProtocol, ProxySecurity, ProxyTransport,
-    make_profile, proxy_auth, shadowsocks, trojan, vless, vmess,
+    make_profile, proxy_auth, shadowsocks, trojan, vless, vmess, wireguard,
 };
 
 pub(super) fn parse(value: &Value) -> Result<ProxyProfile, ClientError> {
@@ -57,9 +58,9 @@ fn parse_native(upstream: &Value) -> Result<ProxyProfile, ClientError> {
     };
     let dns = settings
         .remove("dns_servers")
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| ClientError::InvalidSubscription)?
+        .as_ref()
+        .map(native_dns)
+        .transpose()?
         .unwrap_or_default();
     let (protocol, transport) = crate::native_profile::parse(Value::Object(settings), dns)?;
     make_profile(
@@ -70,6 +71,22 @@ fn parse_native(upstream: &Value) -> Result<ProxyProfile, ClientError> {
         transport,
         ProxySecurity::None,
     )
+}
+
+fn native_dns(value: &Value) -> Result<Vec<IpAddr>, ClientError> {
+    let entries = value.as_array().ok_or(ClientError::InvalidSubscription)?;
+    if entries.len() > wireguard::MAX_DNS_SERVERS {
+        return Err(ClientError::PayloadTooLarge);
+    }
+    let mut servers = Vec::new();
+    for entry in entries {
+        let address = entry.as_str().ok_or(ClientError::InvalidSubscription)?;
+        wireguard::push_dns(address, &mut servers).map_err(|error| match error {
+            ClientError::UnsupportedFeature => ClientError::InvalidSubscription,
+            error => error,
+        })?;
+    }
+    Ok(servers)
 }
 
 fn listener_upstream<'a>(value: &Value, rules: &'a Value) -> Result<&'a Value, ClientError> {

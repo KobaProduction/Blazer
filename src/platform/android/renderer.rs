@@ -6,7 +6,7 @@ mod textures;
 mod updates;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use client_ui::{BlazerView, UiHost};
@@ -21,6 +21,7 @@ use input::{InputEvent, InputQueue};
 
 static ACTIVE_SURFACE: Mutex<Option<Arc<Surface>>> = Mutex::new(None);
 static NEXT_SURFACE: AtomicI64 = AtomicI64::new(1);
+static NEXT_QR_OPERATION: AtomicI64 = AtomicI64::new(1);
 
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -58,7 +59,7 @@ const _: NativeMethod = native_method! {
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
     name = "importedQr",
-    static extern fn imported_qr(handle: jlong, value: JString),
+    static extern fn imported_qr(handle: jlong, operation: jlong, status: jint, value: JString),
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -84,6 +85,15 @@ struct JavaUi {
     handle: jlong,
     vm: JavaVM,
     class: Global<JClass<'static>>,
+    pending_qr: Mutex<Option<QrOperation>>,
+}
+
+type QrResult = Result<Option<String>, Key>;
+
+struct QrOperation {
+    id: jlong,
+    send: mpsc::Sender<QrResult>,
+    error: Key,
 }
 
 impl JavaUi {
@@ -116,38 +126,69 @@ impl JavaUi {
             .unwrap_or(false)
     }
 
-    fn pick_qr(&self, title: &str) -> bool {
+    fn start_qr(
+        &self,
+        send: mpsc::Sender<QrResult>,
+        error: Key,
+        start: impl FnOnce(jlong) -> bool,
+    ) -> bool {
+        let id = NEXT_QR_OPERATION.fetch_add(1, Ordering::Relaxed);
+        {
+            let Ok(mut pending) = self.pending_qr.lock() else {
+                return false;
+            };
+            *pending = Some(QrOperation { id, send, error });
+        }
+        let started = start(id);
+        if !started {
+            self.take_qr(id);
+        }
+        started
+    }
+
+    fn take_qr(&self, id: jlong) -> Option<QrOperation> {
+        let mut pending = self.pending_qr.lock().ok()?;
+        if pending.as_ref()?.id != id {
+            return None;
+        }
+        pending.take()
+    }
+
+    fn pick_qr(&self, operation: jlong, title: &str) -> bool {
         self.vm
             .attach_current_thread(|env| {
                 let title = env.new_string(title)?;
                 env.call_static_method(
                     &*self.class,
                     jni_str!("pickQrImage"),
-                    jni_sig!("(JLjava/lang/String;)Z"),
-                    &[JValue::Long(self.handle), JValue::Object(title.as_ref())],
+                    jni_sig!("(JJLjava/lang/String;)Z"),
+                    &[
+                        JValue::Long(self.handle),
+                        JValue::Long(operation),
+                        JValue::Object(title.as_ref()),
+                    ],
                 )?
                 .z()
             })
             .unwrap_or(false)
     }
 
-    fn scan_qr_camera(&self, title: &str, hint: &str, cancel: &str, error: &str) -> bool {
+    fn scan_qr_camera(&self, operation: jlong, title: &str, hint: &str, cancel: &str) -> bool {
         self.vm
             .attach_current_thread(|env| {
                 let title = env.new_string(title)?;
                 let hint = env.new_string(hint)?;
                 let cancel = env.new_string(cancel)?;
-                let error = env.new_string(error)?;
                 env.call_static_method(
                     &*self.class,
                     jni_str!("scanQrCamera"),
-                    jni_sig!("(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
+                    jni_sig!("(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
                     &[
                         JValue::Long(self.handle),
+                        JValue::Long(operation),
                         JValue::Object(title.as_ref()),
                         JValue::Object(hint.as_ref()),
                         JValue::Object(cancel.as_ref()),
-                        JValue::Object(error.as_ref()),
                     ],
                 )?
                 .z()
@@ -166,15 +207,15 @@ impl Surface {
         let camera = self.java.clone();
         let host = UiHost {
             request_tunnel_start: Some(Arc::new(move || tunnel.request_tunnel_start())),
-            pick_qr_image: Some(Arc::new(move |title| {
-                if qr.pick_qr(title) {
-                    Ok(None)
-                } else {
-                    Err(Key::QrUnreadableImage)
-                }
+            native_qr_picker: Some(Arc::new(move |title, send| {
+                qr.start_qr(send, Key::QrUnreadableImage, |operation| {
+                    qr.pick_qr(operation, title)
+                })
             })),
-            scan_qr_camera: Some(Arc::new(move |title, hint, cancel, error| {
-                camera.scan_qr_camera(title, hint, cancel, error)
+            scan_qr_camera: Some(Arc::new(move |title, hint, cancel, send| {
+                camera.start_qr(send, Key::QrCameraUnavailable, |operation| {
+                    camera.scan_qr_camera(operation, title, hint, cancel)
+                })
             })),
             app_updates: updates::controls(self),
             ..UiHost::default()
@@ -228,9 +269,6 @@ impl Renderer {
     fn render(&mut self, frame: Frame, mut incoming: InputQueue) -> Option<Vec<u8>> {
         let pixels_per_point = frame.density * self.context.zoom_factor();
         let raw = self.input.take_raw(&mut incoming, frame, pixels_per_point);
-        if let Some(qr) = incoming.qr {
-            self.view.prefill_import(qr);
-        }
         let mut output = self.context.run_ui(raw, |ui| self.view.ui(ui));
         if self.textures.prepare(&mut output.textures_delta).is_none() {
             output.textures_delta.clear();
@@ -264,6 +302,7 @@ fn create(
         handle,
         vm: env.get_java_vm()?,
         class: env.new_global_ref(&class)?,
+        pending_qr: Mutex::new(None),
     };
     let Ok(mut active) = ACTIVE_SURFACE.lock() else {
         return Ok(0);
@@ -452,20 +491,25 @@ fn imported_qr(
     env: &mut Env<'_>,
     _: JClass<'_>,
     handle: jlong,
+    operation: jlong,
+    status: jint,
     value: JString<'_>,
 ) -> jni::errors::Result<()> {
-    let Some(surface) = current_surface(handle) else {
+    let Some(pending) = current_surface(handle).and_then(|surface| surface.java.take_qr(operation))
+    else {
         return Ok(());
     };
-    if value.is_null() {
-        return Ok(());
-    }
-    let text = value.mutf8_chars(env)?.to_string();
-    if !text.is_empty()
-        && text.len() <= input::MAX_INPUT_BYTES
-        && let Ok(mut input) = surface.input.lock()
-    {
-        input.qr = Some(text);
-    }
+    let result = match status {
+        0 => Ok(None),
+        1 if !value.is_null() => value
+            .mutf8_chars(env)
+            .ok()
+            .map(|text| text.to_string())
+            .filter(|text| !text.is_empty() && text.len() <= input::MAX_INPUT_BYTES)
+            .map(Some)
+            .ok_or(pending.error),
+        _ => Err(pending.error),
+    };
+    let _ = pending.send.send(result);
     Ok(())
 }

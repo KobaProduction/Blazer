@@ -7,18 +7,15 @@ use vpn_domain::client::TcpProbeEndpoint;
 
 use super::json::{check_empty, optional_str, parse_value, port, string, zero};
 use super::{
-    AlpnProtocols, ClientError, ProxyProfile, ProxyProtocol, ProxySecurity, ProxyTransport,
-    decode_base64, make_profile, proxy_auth, reality, shadowsocks, trojan, verified_tls, vless,
-    vmess, with_tls_fingerprint, xhttp, xray_websocket,
+    AlpnProtocols, ClientError, NormalizationBudget, ProxyProfile, ProxyProtocol, ProxySecurity,
+    ProxyTransport, decode_base64, make_profile, proxy_auth, reality, shadowsocks, trojan,
+    verified_tls, vless, vmess, with_tls_fingerprint, xhttp, xray_websocket,
 };
 
-pub(super) fn parse_share_link(text: &str) -> Result<ProxyProfile, ClientError> {
-    let mut profile = parse_link(text)?;
-    profile.source = Some(vpn_domain::client::Secret::new(text));
-    Ok(profile)
-}
-
-fn parse_link(text: &str) -> Result<ProxyProfile, ClientError> {
+pub(super) fn parse_share_link(
+    text: &str,
+    budget: &mut NormalizationBudget,
+) -> Result<ProxyProfile, ClientError> {
     if has_unescaped_space_or_control(text) {
         return Err(ClientError::InvalidSubscription);
     }
@@ -26,8 +23,14 @@ fn parse_link(text: &str) -> Result<ProxyProfile, ClientError> {
         .split_once("://")
         .ok_or(ClientError::InvalidSubscription)?;
     if scheme.eq_ignore_ascii_case("vpn") {
-        return super::amnezia::parse_link(body);
+        return super::amnezia::parse_link(body, budget);
     }
+    let mut profile = parse_link(text, scheme, body)?;
+    profile.source = Some(vpn_domain::client::Secret::new(text));
+    Ok(profile)
+}
+
+fn parse_link(text: &str, scheme: &str, body: &str) -> Result<ProxyProfile, ClientError> {
     if scheme.eq_ignore_ascii_case("vmess") && !body.contains('@') {
         return parse_v2rayn(body);
     }

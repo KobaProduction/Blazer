@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use vpn_image_import::{Error, MAX_IMAGE_BYTES};
@@ -12,11 +12,21 @@ use vpn_presentation::localization::Key;
 
 use super::host::{CaptureQrImage, ImportResult, PickImportFile};
 
+const SCREEN_CAPTURE_ID: &str = "qr-screen-capture";
+
+pub(super) fn screen_capture_in_progress(context: &egui::Context) -> bool {
+    context
+        .data(|data| data.get_temp::<Weak<()>>(egui::Id::unique(SCREEN_CAPTURE_ID)))
+        .and_then(|capture| capture.upgrade())
+        .is_some()
+}
+
 #[derive(Default)]
 pub(super) struct ImportSource {
     clipboard: Option<Instant>,
     image: Option<mpsc::Receiver<ImportResult>>,
     worker_error: Option<Key>,
+    pub confirm_image: bool,
     pub screenshot_help: bool,
     pub error: Option<Key>,
 }
@@ -43,13 +53,37 @@ impl ImportSource {
         self.read_async(ctx, error, move || pick(title));
     }
 
+    pub fn start_native_qr(
+        &mut self,
+        error: Key,
+        start: impl FnOnce(mpsc::Sender<ImportResult>) -> bool,
+    ) {
+        let (send, receive) = mpsc::channel();
+        if start(send) {
+            self.error = None;
+            self.image = Some(receive);
+            self.worker_error = Some(error);
+            self.confirm_image = true;
+        } else {
+            self.error = Some(error);
+        }
+    }
+
     pub fn open_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.read_image(ctx, move || read_file(path).map(Some));
     }
 
     pub fn capture_screen(&mut self, ctx: &egui::Context, capture: CaptureQrImage) {
+        let in_progress = Arc::new(());
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::unique(SCREEN_CAPTURE_ID),
+                Arc::downgrade(&in_progress),
+            );
+        });
         let window = ctx.clone();
         self.read_image(ctx, move || {
+            let _in_progress = in_progress;
             std::thread::sleep(Duration::from_millis(300));
             let shot = capture();
             window.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -146,6 +180,7 @@ impl ImportSource {
     ) {
         self.error = None;
         let (send, receive) = mpsc::channel();
+        self.confirm_image = false;
         let ctx = ctx.clone();
         match std::thread::Builder::new()
             .name("read-import".to_owned())
@@ -192,4 +227,77 @@ fn read_screenshot(image: &egui::ColorImage) -> Result<String, Key> {
         })
         .collect();
     vpn_image_import::gray(image.size[0], image.size[1], &gray).map_err(Error::key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start_picker(source: &mut ImportSource) -> mpsc::Sender<ImportResult> {
+        let mut sender = None;
+        source.start_native_qr(Key::QrUnreadableImage, |send| {
+            sender = Some(send);
+            true
+        });
+        assert!(source.busy());
+        sender.unwrap()
+    }
+
+    #[test]
+    fn native_picker_distinguishes_cancel_from_failure() {
+        let mut source = ImportSource::default();
+        let context = egui::Context::default();
+        start_picker(&mut source).send(Ok(None)).unwrap();
+        assert!(source.poll(&context, true).is_none());
+        assert!(!source.busy());
+        assert!(source.error.is_none());
+
+        start_picker(&mut source)
+            .send(Err(Key::QrUnreadableImage))
+            .unwrap();
+        assert!(source.poll(&context, true).is_none());
+        assert!(!source.busy());
+        assert_eq!(source.error, Some(Key::QrUnreadableImage));
+    }
+
+    #[test]
+    fn native_result_belongs_to_the_draft_that_started_it() {
+        let mut source = ImportSource::default();
+        let old_picker = start_picker(&mut source);
+        source = ImportSource::default();
+        let current_picker = start_picker(&mut source);
+        let context = egui::Context::default();
+
+        assert!(old_picker.send(Ok(Some("old".into()))).is_err());
+        assert!(source.poll(&context, true).is_none());
+        assert!(source.busy());
+        current_picker.send(Ok(Some("current".into()))).unwrap();
+        assert_eq!(source.poll(&context, true).as_deref(), Some("current"));
+        assert!(source.confirm_image);
+    }
+
+    #[test]
+    fn handoff_capture_gate_tracks_the_qr_screenshot_worker() {
+        let context = egui::Context::default();
+        let mut source = ImportSource::default();
+        let (release, proceed) = mpsc::channel();
+        let proceed = std::sync::Mutex::new(proceed);
+        source.capture_screen(
+            &context,
+            Arc::new(move || {
+                proceed.lock().unwrap().recv().unwrap();
+                Ok(None)
+            }),
+        );
+        assert!(screen_capture_in_progress(&context));
+        release.send(()).unwrap();
+        source
+            .image
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(!screen_capture_in_progress(&context));
+    }
 }

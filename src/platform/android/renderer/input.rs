@@ -27,7 +27,6 @@ pub(super) struct InputQueue {
     events: Vec<InputEvent>,
     text_bytes: usize,
     reset_pointer: bool,
-    pub qr: Option<String>,
 }
 
 impl InputQueue {

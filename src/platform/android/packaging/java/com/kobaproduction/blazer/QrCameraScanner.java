@@ -25,9 +25,10 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
     private final Activity activity;
     private final Consumer<String> found;
     private final Runnable failed;
+    private final Runnable cancelled;
     private final HandlerThread thread = new HandlerThread("qr-camera");
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final Handler worker;
+    private Handler worker;
     private final Dialog dialog;
     private final QrCameraView page;
     private Camera camera;
@@ -36,14 +37,26 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
     private int displayAngle;
 
     QrCameraScanner(Activity activity, String title, String hint, String cancel,
-            Consumer<String> found, Runnable failed) {
+            Consumer<String> found, Runnable failed, Runnable cancelled) {
         this.activity = activity;
         this.found = found;
         this.failed = failed;
-        thread.start();
-        worker = new Handler(thread.getLooper());
+        this.cancelled = cancelled;
         dialog = new Dialog(activity, R.style.BlazerTheme);
-        page = new QrCameraView(activity, title, hint, cancel, this::close);
+        page = new QrCameraView(activity, title, hint, cancel, this::cancel);
+    }
+
+    void open() {
+        try {
+            thread.start();
+            worker = new Handler(thread.getLooper());
+            showPreview();
+        } catch (RuntimeException failure) {
+            finish(failed);
+        }
+    }
+
+    private void showPreview() {
         SurfaceView preview = page.preview();
         preview.getHolder().addCallback(this);
         page.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop,
@@ -55,6 +68,7 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         dialog.setContentView(page);
         dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnCancelListener(ignored -> cancel());
         dialog.setOnDismissListener(ignored -> release());
         dialog.show();
         dialog.getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT,
@@ -72,17 +86,29 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
         worker.post(this::stopPreview);
     }
 
-    void close() {
-        release();
-        dialog.dismiss();
+    void cancel() {
+        finish(cancelled);
     }
 
-    private void release() {
-        if (!closed.compareAndSet(false, true)) return;
-        worker.post(() -> {
-            stopPreview();
-            thread.quitSafely();
-        });
+    private void finish(Runnable outcome) {
+        if (!release()) return;
+        try {
+            dialog.dismiss();
+        } finally {
+            outcome.run();
+        }
+    }
+
+    private boolean release() {
+        if (!closed.compareAndSet(false, true)) return false;
+        if (worker == null || !worker.post(() -> {
+            try {
+                stopPreview();
+            } finally {
+                thread.quitSafely();
+            }
+        })) thread.quitSafely();
+        return true;
     }
 
     private void stopPreview() {
@@ -97,6 +123,9 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
         try {
             cameraIndex = cameraIndex();
             camera = Camera.open(cameraIndex);
+            camera.setErrorCallback((error, active) -> {
+                if (active == camera) reportFailure();
+            });
             Camera.Parameters settings = camera.getParameters();
             Camera.Size size = previewSize(settings);
             settings.setPreviewFormat(ImageFormat.NV21);
@@ -139,11 +168,7 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
     }
 
     private void reportFailure() {
-        activity.runOnUiThread(() -> {
-            if (closed.get()) return;
-            close();
-            failed.run();
-        });
+        activity.runOnUiThread(() -> finish(failed));
     }
 
     private void scan(byte[] frame, Camera.Size size, Camera active) {
@@ -155,11 +180,7 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
             }, SCAN_PERIOD_MS);
             return;
         }
-        activity.runOnUiThread(() -> {
-            if (closed.get()) return;
-            close();
-            found.accept(result);
-        });
+        activity.runOnUiThread(() -> finish(() -> found.accept(result)));
     }
 
     private static int cameraIndex() {

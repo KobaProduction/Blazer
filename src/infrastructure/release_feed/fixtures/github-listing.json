@@ -1,0 +1,42 @@
+{
+  "tag_name": "nightly",
+  "draft": false,
+  "prerelease": true,
+  "assets": [
+    {
+      "name": "Blazer-nightly-0.1.2-windows-x86_64-setup.exe",
+      "state": "uploaded",
+      "browser_download_url": "https://github.com/KobaProduction/Blazer/releases/download/nightly/Blazer-nightly-0.1.2-windows-x86_64-setup.exe",
+      "size": 3,
+      "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "Blazer-nightly-0.1.2-android.apk",
+      "state": "uploaded",
+      "browser_download_url": "https://github.com/KobaProduction/Blazer/releases/download/nightly/Blazer-nightly-0.1.2-android.apk",
+      "size": 3,
+      "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "Blazer-nightly-0.1.2-linux-x86_64.deb",
+      "state": "uploaded",
+      "browser_download_url": "https://github.com/KobaProduction/Blazer/releases/download/nightly/Blazer-nightly-0.1.2-linux-x86_64.deb",
+      "size": 3,
+      "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "Blazer-nightly-0.1.2-linux-x86_64.rpm",
+      "state": "uploaded",
+      "browser_download_url": "https://github.com/KobaProduction/Blazer/releases/download/nightly/Blazer-nightly-0.1.2-linux-x86_64.rpm",
+      "size": 3,
+      "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "release-manifest.json",
+      "state": "uploaded",
+      "browser_download_url": "https://github.com/KobaProduction/Blazer/releases/download/nightly/release-manifest.json",
+      "size": 924,
+      "digest": "sha256:5cb72f17a76c6161e001e49482abac62dee6c29b46595474ff97ad4b2fe7e666"
+    }
+  ]
+}

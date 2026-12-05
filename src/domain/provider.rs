@@ -1,5 +1,6 @@
 //! Subscription-provider metadata and private endpoints.
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use crate::client::{ClientError, Secret};
 
@@ -154,7 +155,25 @@ pub struct SubscriptionUsage {
     pub used_bytes: Option<u64>,
     /// Some(0) represents a provider that explicitly reports no quota limit.
     pub total_bytes: Option<u64>,
-    pub expires_at_unix: Option<u64>,
+    pub expires_at: Option<SubscriptionExpiry>,
+}
+
+/// A provider-reported expiry instant. A zero wire timestamp means no expiry is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptionExpiry(NonZeroU64);
+
+impl SubscriptionExpiry {
+    pub fn from_unix_seconds(seconds: u64) -> Option<Self> {
+        NonZeroU64::new(seconds).map(Self)
+    }
+
+    pub fn unix_seconds(self) -> u64 {
+        self.0.get()
+    }
+
+    pub fn notice_starts_at(self) -> u64 {
+        self.unix_seconds().saturating_sub(3 * 24 * 60 * 60)
+    }
 }
 
 impl ProviderMetadata {

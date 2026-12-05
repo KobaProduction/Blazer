@@ -2,7 +2,9 @@ use vpn_application::client::{
     NormalizedSubscription, ProfileUnavailableReason, UnavailableProfile,
 };
 
-use super::{ClientError, MAX_PROFILES, ProxyProfile, json, links, parse_input};
+use super::{
+    ClientError, MAX_PROFILES, NormalizationBudget, ProxyProfile, json, links, parse_input,
+};
 
 pub(super) fn parse(input: &[u8]) -> Result<NormalizedSubscription, ClientError> {
     parse_input(input, parse_document)
@@ -34,10 +36,12 @@ fn parse_document(text: &str) -> Result<NormalizedSubscription, ClientError> {
 pub(super) struct SubscriptionProfiles {
     result: NormalizedSubscription,
     has_candidate: bool,
+    budget: NormalizationBudget,
 }
 
 impl SubscriptionProfiles {
     pub(super) fn append_link(&mut self, link: &str) -> Result<(), ClientError> {
+        self.ensure_slot()?;
         let scheme = link_scheme(link);
         let protocol = scheme.and_then(protocol_label);
         let result = match (scheme, protocol) {
@@ -47,7 +51,7 @@ impl SubscriptionProfiles {
                     "vless" | "vmess" | "trojan" | "socks5" | "http" | "shadowsocks" | "hysteria2"
                     | "amnezia",
                 ),
-            ) => links::parse_share_link(link),
+            ) => links::parse_share_link(link, &mut self.budget),
             (Some(_), _) => Err(ClientError::UnsupportedFormat),
             _ => Err(ClientError::InvalidSubscription),
         };
@@ -71,11 +75,9 @@ impl SubscriptionProfiles {
         is_candidate: bool,
         metadata: impl FnOnce(ProfileUnavailableReason) -> UnavailableProfile,
     ) -> Result<(), ClientError> {
-        if self.result.profiles.len() + self.result.unavailable_profiles.len() == MAX_PROFILES {
-            return Err(ClientError::PayloadTooLarge);
-        }
+        self.ensure_slot()?;
         match result {
-            Ok(profile) => self.result.profiles.push(profile),
+            Ok(profile) => self.budget.retain(profile, &mut self.result.profiles)?,
             Err(error) => {
                 let reason = match error {
                     ClientError::UnsupportedFeature | ClientError::UnsupportedFormat => {
@@ -91,6 +93,13 @@ impl SubscriptionProfiles {
             }
         }
         self.has_candidate |= is_candidate;
+        Ok(())
+    }
+
+    fn ensure_slot(&self) -> Result<(), ClientError> {
+        if self.result.profiles.len() + self.result.unavailable_profiles.len() == MAX_PROFILES {
+            return Err(ClientError::PayloadTooLarge);
+        }
         Ok(())
     }
 }

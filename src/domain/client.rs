@@ -16,7 +16,6 @@ pub use graph::{
 pub use tun_conflict::{TunAdapterKind, TunConflict};
 mod xhttp;
 pub use probe::{ProbeHttpMethod, ProbeMethod, ProbeSettings, ProbeStrategy};
-mod xray_tls_profiles;
 pub use xhttp::{
     XhttpMetadata, XhttpPacketOptions, XhttpPacketRange, XhttpPlacement, XhttpWireField,
     XhttpWireOptions, XhttpWireValue,
@@ -330,39 +329,35 @@ pub enum ProxySecurity {
 }
 
 impl ProxySecurity {
-    pub fn fingerprint(&self) -> Option<TlsFingerprint> {
+    pub fn fingerprint(&self) -> Option<&TlsFingerprint> {
         match self {
-            Self::Tls { fingerprint, .. } | Self::Reality { fingerprint, .. } => *fingerprint,
+            Self::Tls { fingerprint, .. } | Self::Reality { fingerprint, .. } => {
+                fingerprint.as_ref()
+            }
             Self::None => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsFingerprint {
-    Firefox120,
-    Firefox148,
-    Xray(&'static str),
-}
+/// An opaque TLS fingerprint identifier. The connection adapter checks support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFingerprint(Arc<str>);
 
 impl TlsFingerprint {
-    pub fn parse(text: &str) -> Result<Self, ClientError> {
-        match text.to_ascii_lowercase().as_str() {
-            "firefox-120" | "firefox_120" | "hellofirefox_120" => Ok(Self::Firefox120),
-            "firefox" | "firefox-148" | "firefox_148" | "firefox_auto" | "hellofirefox_auto"
-            | "hellofirefox_148" => Ok(Self::Firefox148),
-            name => xray_tls_profiles::canonical_name(name)
-                .map(Self::Xray)
-                .ok_or(ClientError::UnsupportedFeature),
+    pub fn parse(identifier: &str) -> Result<Self, ClientError> {
+        if identifier.is_empty()
+            || identifier.len() > 64
+            || !identifier.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+        {
+            return Err(ClientError::InvalidInput);
         }
+        Ok(Self(Arc::from(identifier)))
     }
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Firefox120 => "firefox-120",
-            Self::Firefox148 => "firefox-148",
-            Self::Xray(name) => name,
-        }
+    pub fn name(&self) -> &str {
+        &self.0
     }
 }
 
@@ -622,6 +617,16 @@ impl TelemetrySettings {
         Ok(())
     }
 
+    pub fn validate_transport(endpoint: &str, has_credentials: bool) -> Result<(), ClientError> {
+        let (scheme, location) = endpoint.split_once("://").ok_or(ClientError::InvalidUrl)?;
+        let authority = location.split('/').next().unwrap_or_default();
+        if has_credentials && scheme.eq_ignore_ascii_case("http") && !telemetry_loopback(authority)
+        {
+            return Err(ClientError::InvalidUrl);
+        }
+        Ok(())
+    }
+
     pub fn validate_endpoint(endpoint: &str) -> Result<(), ClientError> {
         let (scheme, location) = endpoint.split_once("://").ok_or(ClientError::InvalidUrl)?;
         let authority = location.split('/').next().unwrap_or_default();
@@ -640,6 +645,20 @@ impl TelemetrySettings {
         }
         Ok(())
     }
+}
+
+fn telemetry_loopback(authority: &str) -> bool {
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        return ipv6
+            .split_once(']')
+            .and_then(|(host, _)| host.parse::<std::net::Ipv6Addr>().ok())
+            .is_some_and(|host| host.is_loopback());
+    }
+    authority
+        .split(':')
+        .next()
+        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+        .is_some_and(|host| host.is_loopback())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

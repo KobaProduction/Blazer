@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -181,7 +181,7 @@ impl BlazeCoreProcess {
             return Err(ClientError::EngineUntrusted);
         }
         cancel.check()?;
-        let directory = private::PrivateDirectory::create(&self.data_directory)?;
+        let mut directory = private::PrivateDirectory::create(&self.data_directory)?;
         let executable = directory.0.join(private::RUNTIME_EXECUTABLE);
         fs::copy(&spec.source_path, &executable).map_err(|_| ClientError::EngineNotFound)?;
         if file_sha256(&executable)? != spec.expected_sha256.to_ascii_uppercase() {
@@ -195,15 +195,7 @@ impl BlazeCoreProcess {
         }
         cancel.check()?;
         verify_version(&executable, &directory.0, &spec.expected_version, cancel)?;
-        let path = directory.0.join("profile.yaml");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|_| ClientError::StorageWrite)?;
-        file.write_all(document)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| ClientError::StorageWrite)?;
+        let path = directory.write_profile(document)?;
         let mut check = engine_command(&executable, &directory.0);
         check.arg("check").arg(&path);
         run_bounded(check, cancel, ClientError::EngineInvalid)?;
@@ -223,7 +215,7 @@ impl BlazeCoreProcess {
             self.pending_observer = None;
             return Err(error);
         }
-        let profile_path = directory.0.join("profile.yaml");
+        let profile_path = directory.0.join(private::RUNTIME_PROFILE);
         #[cfg(not(target_os = "android"))]
         let mut observer = self.pending_observer.take();
         #[cfg(not(target_os = "android"))]
@@ -243,8 +235,12 @@ impl BlazeCoreProcess {
             )
         });
         // The pinned engine has finished loading the config and reload is disabled.
-        let result = result
-            .and_then(|()| fs::remove_file(profile_path).map_err(|_| ClientError::StorageWrite));
+        let result = result.and_then(|()| {
+            self.private_directory
+                .as_mut()
+                .ok_or(ClientError::EngineStart)?
+                .release_profile()
+        });
         if let Err(error) = result {
             self.stop()?;
             return Err(error);

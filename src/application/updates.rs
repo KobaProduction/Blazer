@@ -1,4 +1,6 @@
-//! Version and immutable build identity policy for desktop releases.
+//! Version and immutable build identity policy for application releases.
+
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReleaseVersion([u32; 2]);
@@ -9,12 +11,39 @@ impl ReleaseVersion {
         let version = Self([component(parts.next()?)?, component(parts.next()?)?]);
         parts.next().is_none().then_some(version)
     }
+
+    pub fn fits_android(self) -> bool {
+        self.0[0] <= 2099 && self.0[1] <= 999
+    }
+}
+
+impl fmt::Display for ReleaseVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.0[0], self.0[1])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseChannel {
     Stable,
     Nightly,
+}
+
+impl ReleaseChannel {
+    pub fn parse(channel: &str) -> Option<Self> {
+        match channel {
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
 }
 
 pub fn nightly_version_label(version: &str, revision: u32) -> String {

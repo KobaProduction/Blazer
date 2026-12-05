@@ -71,7 +71,7 @@ final class NativeSession {
     static int openTunnel() { return ClientVpnService.openTunnel(); }
     static boolean startTunnel(String config) { return ClientVpnService.startTunnel(config); }
     static boolean tunnelRunning() { return ClientVpnService.tunnelRunning(); }
-    static boolean tunnelRouted() { return ClientVpnService.tunnelRouted(); }
+    static long tunnelRouteLossMillis() { return ClientVpnService.tunnelRouteLossMillis(); }
     static boolean stopTunnel() { return ClientVpnService.stopTunnel(); }
     static boolean selectorControlAvailable() { return BlazeCoreNative.selectorControlAvailable(); }
     static long tunnelHandle() { return ClientVpnService.tunnelHandle(); }

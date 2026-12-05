@@ -13,8 +13,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let mut arguments = std::env::args_os().skip(1);
     match arguments.next() {
         None => {
-            recover_proxy_for_window()?;
-            blazer::run()?;
+            blazer::run_window(None, recover_proxy_for_window)?;
         }
         Some(argument) if argument == "--system-proxy-guard" && arguments.len() == 0 => {
             return Ok(if client_core::run_system_proxy_guard().is_ok() {
@@ -33,20 +32,19 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 println!("error={error:?}");
                 return Ok(ExitCode::FAILURE);
             }
-            return Ok(client_cli::launch(arguments));
+            return Ok(blazer::run_cli(arguments));
         }
         #[cfg(all(debug_assertions, feature = "demo"))]
         Some(argument) if argument == "--demo" => demo_launch::run(arguments)?,
         Some(argument) => {
             let import = argument
                 .to_str()
-                .and_then(vpn_presentation::import::import_link);
+                .filter(|uri| vpn_presentation::import::import_link(uri).is_some());
             let Some(import) = import.filter(|_| arguments.next().is_none()) else {
                 attach_parent_console();
                 return Err("usage: blazer [--version | --cli | blazer://add/{url}]".into());
             };
-            recover_proxy_for_window()?;
-            blazer::run_import(import.into_owned())?;
+            blazer::run_window(Some(import), recover_proxy_for_window)?;
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -10,6 +10,7 @@ mod layout;
 mod screens;
 pub(crate) mod text_edit;
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use super::host::UiHost;
@@ -34,6 +35,7 @@ pub struct BlazerView {
     title_locale: Option<Locale>,
     interface_zoom: f32,
     platform_error: Option<ErrorNotice>,
+    rendered_diagnostic_modal: bool,
     #[cfg(all(debug_assertions, feature = "demo"))]
     demo_title: Option<Key>,
     #[cfg(all(debug_assertions, feature = "demo"))]
@@ -50,6 +52,7 @@ impl BlazerView {
             title_locale: None,
             interface_zoom: 1.0,
             platform_error: None,
+            rendered_diagnostic_modal: false,
             #[cfg(all(debug_assertions, feature = "demo"))]
             demo_title: None,
             #[cfg(all(debug_assertions, feature = "demo"))]
@@ -69,6 +72,14 @@ impl BlazerView {
         if let Some(draft) = &mut self.state.configuration {
             draft.input = input;
         }
+    }
+
+    pub fn can_prefill_import(&self, context: &egui::Context) -> bool {
+        accepts_import(&self.state, context, self.rendered_diagnostic_modal)
+    }
+
+    pub fn screen_capture_in_progress(context: &egui::Context) -> bool {
+        super::import_source::screen_capture_in_progress(context)
     }
 
     #[cfg(all(debug_assertions, feature = "demo"))]
@@ -110,14 +121,14 @@ impl BlazerView {
             && let Some(first) = snapshot.routing.catalog.profiles.first()
         {
             self.state
-                .desktop_settings
+                .settings
                 .routing
                 .open_profile(Some(RoutingProfileDraft::from_profile(first)), false);
         }
     }
 
     fn update_interface(&mut self, context: &egui::Context) {
-        let interface = &self.state.desktop_settings.interface;
+        let interface = &self.state.settings.interface;
         let preference = match interface.theme {
             DesktopTheme::System if self.state.preview => egui::ThemePreference::Dark,
             DesktopTheme::System => egui::ThemePreference::System,
@@ -160,7 +171,7 @@ impl BlazerView {
 
     #[cfg(all(debug_assertions, feature = "demo"))]
     pub fn preview_cidr(&mut self) {
-        self.state.desktop_settings.advanced.cidr_input = Some(String::new());
+        self.state.settings.advanced.cidr_input = Some(String::new());
     }
 
     #[cfg(all(debug_assertions, feature = "demo"))]
@@ -255,7 +266,7 @@ impl BlazerView {
             self.state.removal = None;
         }
         if let Some(pending) = request.zip(routing) {
-            self.state.desktop_settings.routing.pending = Some(pending);
+            self.state.settings.routing.pending = Some(pending);
         }
         if let Some(pending) = refresh.zip(request) {
             self.state.refreshed_subscription = None;
@@ -282,7 +293,7 @@ impl BlazerView {
         if telemetry && let Some(draft) = &mut self.state.telemetry_settings {
             draft.pending = request;
         }
-        if probe && let Some(draft) = &mut self.state.desktop_settings.ping.draft {
+        if probe && let Some(draft) = &mut self.state.settings.ping.draft {
             draft.pending = request;
         }
     }
@@ -346,12 +357,12 @@ impl BlazerView {
         }
         self.state.subscription_errors.update(
             &snapshot.diagnostic_events,
-            self.state.desktop_settings.subscriptions.notify_on_update,
+            self.state.settings.subscriptions.notify_on_update,
             refresh_error,
         );
         if let Some(page) = self
             .state
-            .desktop_settings
+            .settings
             .routing
             .acknowledge(self.controller.snapshot())
             && self.state.screen == Screen::Settings(SettingsPage::RoutingProfile)
@@ -367,10 +378,22 @@ impl BlazerView {
             self.platform_error.or(self.controller.error()),
         );
         view.render(ui);
+        self.rendered_diagnostic_modal = view.rendered_diagnostic_modal.get();
         if let Some(intent) = view.intent {
             self.handle_intent(ui.ctx(), intent);
         }
     }
+}
+
+fn accepts_import(
+    state: &ViewState,
+    context: &egui::Context,
+    rendered_diagnostic_modal: bool,
+) -> bool {
+    !rendered_diagnostic_modal
+        && state.accepts_import()
+        && !super::import_source::screen_capture_in_progress(context)
+        && context.memory(|memory| memory.top_modal_layer().is_none())
 }
 
 struct ViewFrame<'a> {
@@ -379,6 +402,7 @@ struct ViewFrame<'a> {
     saving_mode: bool,
     error: Option<ErrorNotice>,
     intent: Option<Intent>,
+    rendered_diagnostic_modal: Cell<bool>,
     layout: ViewportLayout,
 }
 
@@ -396,6 +420,7 @@ impl<'a> ViewFrame<'a> {
             saving_mode,
             error,
             intent: None,
+            rendered_diagnostic_modal: Cell::new(false),
             layout: ViewportLayout::Desktop,
         }
     }
@@ -476,6 +501,43 @@ impl<'a> ViewFrame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_waits_in_the_pass_that_opens_a_diagnostic_modal() {
+        let context = egui::Context::default();
+        let snapshot = ClientSnapshot::default();
+        let mut state = ViewState::default();
+        state.navigate(Screen::Settings(SettingsPage::Logs));
+        let modifiers = egui::Modifiers::CTRL;
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: egui::Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        };
+        context.begin_pass(input);
+        context.root_ui(|ui| {
+            assert!(accepts_import(&state, &context, false));
+            let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
+            view.render(ui);
+            assert!(context.memory(|memory| memory.top_modal_layer().is_none()));
+            assert!(view.rendered_diagnostic_modal.get());
+            assert!(!accepts_import(
+                view.view,
+                &context,
+                view.rendered_diagnostic_modal.get()
+            ));
+        });
+        let mut output = context.end_pass();
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn tun_conflict_modal_is_exclusive_and_reopens_only_for_a_new_failure() {

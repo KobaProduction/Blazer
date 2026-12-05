@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -59,14 +60,24 @@ fn canonicalize_protocol(value: &mut Value) -> Result<(), ClientError> {
 }
 
 pub(crate) fn set_wireguard_editor_source(profile: &mut ProxyProfile) -> Result<(), ClientError> {
+    set_wireguard_editor_source_with_limit(profile, None).map(|_| ())
+}
+
+pub(crate) fn set_wireguard_editor_source_with_limit(
+    profile: &mut ProxyProfile,
+    byte_limit: Option<usize>,
+) -> Result<usize, ClientError> {
     let ProxyProtocol::Native(native) = &profile.protocol else {
-        return Ok(());
+        return Ok(0);
     };
     if !matches!(
         native.kind,
         NativeProxyKind::WireGuard | NativeProxyKind::AmneziaWg
     ) {
-        return Ok(());
+        return Ok(0);
+    }
+    if byte_limit == Some(0) {
+        return Err(ClientError::PayloadTooLarge);
     }
     let address = format!(
         "{}:{}",
@@ -79,10 +90,46 @@ pub(crate) fn set_wireguard_editor_source(profile: &mut ProxyProfile) -> Result<
     }
     settings["name"] = Value::from(profile.name.clone());
     settings["dns_servers"] = serde_json::json!(native.dns_servers);
-    let text =
-        serde_json::to_string_pretty(&settings).map_err(|_| ClientError::InvalidSubscription)?;
+    let text = editor_json(&settings, byte_limit)?;
+    let length = text.len();
     profile.source = Some(Secret::new(text));
-    Ok(())
+    Ok(length)
+}
+
+fn editor_json(settings: &Value, byte_limit: Option<usize>) -> Result<String, ClientError> {
+    let Some(limit) = byte_limit else {
+        return serde_json::to_string_pretty(settings)
+            .map_err(|_| ClientError::InvalidSubscription);
+    };
+    // Measure the exact pretty JSON byte count without allocating a text buffer.
+    let mut remaining = JsonSizeLimit(limit);
+    serde_json::to_writer_pretty(&mut remaining, settings).map_err(|error| {
+        if error.is_io() {
+            ClientError::PayloadTooLarge
+        } else {
+            ClientError::InvalidSubscription
+        }
+    })?;
+    let mut output = Vec::with_capacity(limit - remaining.0);
+    serde_json::to_writer_pretty(&mut output, settings)
+        .map_err(|_| ClientError::InvalidSubscription)?;
+    String::from_utf8(output).map_err(|_| ClientError::InvalidSubscription)
+}
+
+struct JsonSizeLimit(usize);
+
+impl Write for JsonSizeLimit {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(data.len())
+            .ok_or_else(|| io::Error::other("WireGuard editor source size limit exceeded"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) fn restore(

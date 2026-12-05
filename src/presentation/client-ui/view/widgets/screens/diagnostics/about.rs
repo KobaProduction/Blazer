@@ -69,6 +69,7 @@ impl ViewFrame<'_> {
         });
 
         if licenses_open {
+            self.rendered_diagnostic_modal.set(true);
             licenses_open = !self.licenses_dialog(ui, licenses_id);
         }
         ui.ctx()
@@ -304,6 +305,7 @@ impl ViewFrame<'_> {
         });
         update_details(ui, action);
         if open {
+            self.rendered_diagnostic_modal.set(true);
             open = !self.release_notes_dialog(ui, id, release);
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, open));
