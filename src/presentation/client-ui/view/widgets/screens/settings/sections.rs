@@ -14,6 +14,7 @@ use super::{
 use crate::view::settings_state::{AdvancedSettings, PerAppMode, ServerSort, SubscriptionSettings};
 use crate::view::view_model::SettingsPage;
 use crate::view::widgets::controls::roomy_input;
+use crate::view::widgets::text_edit::TextActions;
 
 impl ViewFrame<'_> {
     pub(super) fn interface_rows(&mut self, ui: &mut egui::Ui) {
@@ -97,11 +98,16 @@ impl ViewFrame<'_> {
                 let add = ui
                     .add_enabled(enabled, egui::Button::new(tr(Key::Add)))
                     .clicked();
-                let input = ui.add(
+                let input = TextActions::Private.show(
+                    ui,
+                    locale,
                     roomy_input(&mut tunnel.app_input, ENTRY_WIDTH.min(ui.available_width()))
                         .id_salt(Key::PerAppExecutable.id()),
                 );
-                if add || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                if add
+                    || (input.response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
                     let path = std::mem::take(&mut tunnel.app_input);
                     let path = path.trim();
                     if !path.is_empty() && !tunnel.excluded_apps.iter().any(|app| app == path) {
@@ -304,11 +310,15 @@ fn cidr_row(ui: &mut egui::Ui, locale: Locale, advanced: &mut AdvancedSettings) 
             state.key_pressed(egui::Key::Escape),
         )
     });
-    let response = ui.add(
-        roomy_input(input, ui.available_width())
-            .id(input_id)
-            .hint_text(tr(Key::CidrInputHint)),
-    );
+    let response = TextActions::Private
+        .show(
+            ui,
+            locale,
+            roomy_input(input, ui.available_width())
+                .id(input_id)
+                .hint_text(tr(Key::CidrInputHint)),
+        )
+        .response;
     let focused = response.has_focus() || response.lost_focus();
     let mut cancel = focused && keys.1;
     if response.changed() {
@@ -437,13 +447,20 @@ fn subscription_user_agent(
     let mut input = draft.clone().unwrap_or_else(|| saved.to_owned());
     let mut enter = false;
     setting_row(ui, tr(Key::SubscriptionUserAgent), |ui| {
-        let response = ui.add_enabled(
-            enabled,
-            roomy_input(&mut input, 240.0)
-                .id_salt(Key::SubscriptionUserAgent.id())
-                .hint_text(DEFAULT_SUBSCRIPTION_USER_AGENT)
-                .char_limit(MAX_SUBSCRIPTION_USER_AGENT_BYTES),
-        );
+        let response = ui
+            .add_enabled_ui(enabled, |ui| {
+                TextActions::Private
+                    .show(
+                        ui,
+                        locale,
+                        roomy_input(&mut input, 240.0)
+                            .id_salt(Key::SubscriptionUserAgent.id())
+                            .hint_text(DEFAULT_SUBSCRIPTION_USER_AGENT)
+                            .char_limit(MAX_SUBSCRIPTION_USER_AGENT_BYTES),
+                    )
+                    .response
+            })
+            .inner;
         if response.changed() {
             *draft = Some(input.clone());
         }
@@ -484,14 +501,24 @@ fn inbound_port(
     let mut focused = false;
     setting_row(ui, tr(Key::InboundPort), |ui| {
         let response = ui
-            .add_enabled(
-                enabled,
-                roomy_input(&mut input, 96.0)
-                    .id_salt(Key::InboundPort.id())
-                    .hint_text(tr(Key::Automatic))
-                    .char_limit(5),
-            )
-            .on_disabled_hover_text(tr(Key::SettingUnavailable));
+            .add_enabled_ui(enabled, |ui| {
+                TextActions::Private
+                    .show(
+                        ui,
+                        locale,
+                        roomy_input(&mut input, 96.0)
+                            .id_salt(Key::InboundPort.id())
+                            .hint_text(tr(Key::Automatic))
+                            .char_limit(5),
+                    )
+                    .response
+            })
+            .inner;
+        if !enabled {
+            (*response)
+                .clone()
+                .on_disabled_hover_text(tr(Key::SettingUnavailable));
+        }
         if response.changed() {
             *draft = Some(input.clone());
         }

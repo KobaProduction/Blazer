@@ -5,6 +5,7 @@ use vpn_presentation::session::{TelemetryBearerChange, TelemetryMode, TelemetryS
 use super::{ENTRY_WIDTH, ViewFrame, choice_row, divider, group, setting_row};
 use crate::view::view_model::TelemetrySettingsDraft;
 use crate::view::widgets::controls::roomy_input;
+use crate::view::widgets::text_edit::TextActions;
 
 impl ViewFrame<'_> {
     pub(super) fn telemetry_settings(&mut self, ui: &mut egui::Ui) {
@@ -114,7 +115,9 @@ fn telemetry_endpoint(ui: &mut egui::Ui, locale: Locale, draft: &mut TelemetrySe
         ui,
         localization::text(locale, Key::TelemetryEndpoint),
         |ui| {
-            ui.add(
+            TextActions::Private.show(
+                ui,
+                locale,
                 roomy_input(&mut draft.endpoint, ENTRY_WIDTH.min(ui.available_width()))
                     .id_salt(Key::TelemetryEndpoint.id()),
             );
@@ -125,16 +128,22 @@ fn telemetry_endpoint(ui: &mut egui::Ui, locale: Locale, draft: &mut TelemetrySe
 fn telemetry_bearer(ui: &mut egui::Ui, locale: Locale, draft: &mut TelemetrySettingsDraft) {
     setting_row(ui, localization::text(locale, Key::TelemetryBearer), |ui| {
         ui.add_enabled_ui(!draft.clear_bearer, |ui| {
-            bearer_field(ui, &mut draft.bearer);
+            bearer_field(ui, locale, &mut draft.bearer);
         });
     });
 }
 
-fn bearer_field(ui: &mut egui::Ui, bearer: &mut String) -> egui::text_edit::TextEditOutput {
-    let mut field = roomy_input(bearer, ENTRY_WIDTH.min(ui.available_width()))
-        .id_salt(Key::TelemetryBearer.id())
-        .password(true)
-        .show(ui);
+fn bearer_field(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    bearer: &mut String,
+) -> egui::text_edit::TextEditOutput {
+    let mut field = TextActions::Masked.show(
+        ui,
+        locale,
+        roomy_input(bearer, ENTRY_WIDTH.min(ui.available_width()))
+            .id_salt(Key::TelemetryBearer.id()),
+    );
     field.state.clear_undoer();
     field.state.clone().store(ui.ctx(), field.response.id);
     field
@@ -165,7 +174,9 @@ mod tests {
         let context = egui::Context::default();
         let mut bearer = String::new();
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            bearer_field(ui, &mut bearer).response.request_focus();
+            bearer_field(ui, Locale::English, &mut bearer)
+                .response
+                .request_focus();
         });
         output.textures_delta.clear();
 
@@ -176,7 +187,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let field = bearer_field(ui, &mut bearer);
+                let field = bearer_field(ui, Locale::English, &mut bearer);
                 assert!(!field.galley.job.text.contains(sample));
             },
         );

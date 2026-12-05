@@ -8,6 +8,7 @@ mod flags;
 mod icons;
 mod layout;
 mod screens;
+pub(crate) mod text_edit;
 
 use std::time::Instant;
 

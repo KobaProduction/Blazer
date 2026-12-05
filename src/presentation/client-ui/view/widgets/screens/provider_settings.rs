@@ -5,7 +5,8 @@ use vpn_presentation::session::{
 use super::ViewFrame;
 use super::settings::group;
 use crate::view::view_model::ProviderSettingsDraft;
-use crate::view::widgets::controls::{paste_touch_menu, roomy_input};
+use crate::view::widgets::controls::roomy_input;
+use crate::view::widgets::text_edit::TextActions;
 use vpn_presentation::import;
 use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::Intent;
@@ -134,13 +135,15 @@ fn subscription_editor(
     let mut intent = None;
     group(ui, None, |ui| {
         ui.weak(tr(Key::SubscriptionName));
-        let response = ui.add_enabled(
-            enabled,
-            roomy_input(title, ui.available_width())
-                .id_salt("subscription-title")
-                .hint_text(&source.title),
-        );
-        paste_touch_menu(&response, locale);
+        ui.add_enabled_ui(enabled, |ui| {
+            TextActions::Searchable.show(
+                ui,
+                locale,
+                roomy_input(title, ui.available_width())
+                    .id_salt("subscription-title")
+                    .hint_text(&source.title),
+            );
+        });
         ui.weak(tr(Key::SubscriptionAutomaticName));
         ui.add_space(8.0);
         subscription_url_field(ui, locale, &mut input, &mut draft.url_visible, enabled);
@@ -224,12 +227,18 @@ fn url_input(
     hint: &str,
     masked: bool,
 ) {
-    let mut field = roomy_input(url, ui.available_width())
-        .id_salt(id_salt)
-        .password(masked)
-        .hint_text(hint)
-        .show(ui);
-    paste_touch_menu(&field.response, locale);
+    let actions = if masked {
+        TextActions::Masked
+    } else {
+        TextActions::Private
+    };
+    let mut field = actions.show(
+        ui,
+        locale,
+        roomy_input(url, ui.available_width())
+            .id_salt(id_salt)
+            .hint_text(hint),
+    );
     field.state.clear_undoer();
     field.state.store(ui.ctx(), field.response.id);
 }

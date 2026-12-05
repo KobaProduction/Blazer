@@ -4,6 +4,8 @@ mod view;
 
 pub const BLAZER_ICON_PNG: &[u8] = include_bytes!("assets/blazer.png");
 
+#[cfg(target_os = "android")]
+pub use view::take_web_search;
 pub use view::{
     AppBuildChannel, AppUpdateStatus, AppUpdates, BlazerView, CoreSelectionStatus,
     ProxyCoreSelection, UiHost, UpdateRelease, decode_qr_file,

@@ -5,6 +5,7 @@ use vpn_presentation::session::{ProbeHttpMethod, ProbeMethod, ProbeSettings, Pro
 use super::{ENTRY_WIDTH, ViewFrame, choice_row, divider, group, setting_row, toggle_row};
 use crate::view::settings_state::{PingDisplay, ProbeSettingsDraft};
 use crate::view::widgets::controls::{primary_action, roomy_input, selector, selector_option};
+use crate::view::widgets::text_edit::TextActions;
 
 impl ViewFrame<'_> {
     pub(super) fn ping_settings(&mut self, ui: &mut egui::Ui) {
@@ -137,7 +138,9 @@ fn http_rows(ui: &mut egui::Ui, locale: Locale, draft: &mut ProbeSettingsDraft) 
         );
         divider(ui);
         setting_row(ui, tr(Key::PingUrl), |ui| {
-            ui.add(
+            TextActions::Private.show(
+                ui,
+                locale,
                 roomy_input(&mut draft.value.url, ENTRY_WIDTH.min(ui.available_width()))
                     .id_salt(Key::PingUrl.id()),
             );

@@ -1,10 +1,9 @@
 use super::{DIALOG_WIDTH, FIELD_HEIGHT, FormAction, ViewFrame, dialog_frame};
 use crate::view::theme;
 use crate::view::view_model::ProfileEditor;
-use crate::view::widgets::controls::{
-    paste_touch_menu, primary_action, roomy_input, secondary_action,
-};
+use crate::view::widgets::controls::{primary_action, roomy_input, secondary_action};
 use crate::view::widgets::layout::modal_content_width;
+use crate::view::widgets::text_edit::TextActions;
 use vpn_presentation::import;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{ErrorNotice, Intent, Removal, profile_details_hidden};
@@ -74,14 +73,20 @@ impl ViewFrame<'_> {
         let writable =
             profile.subscription_uuid.is_none() && !profile_details_hidden(self.snapshot, profile);
         ui.weak(self.tr(Key::ConfigurationName));
-        if ui
-            .add_enabled(
-                writable && draft.pending.is_none(),
-                roomy_input(&mut draft.title, ui.available_width())
-                    .id_salt(("profile-title", &draft.uuid)),
-            )
-            .changed()
-        {
+        let changed = ui
+            .add_enabled_ui(writable && draft.pending.is_none(), |ui| {
+                TextActions::Searchable
+                    .show(
+                        ui,
+                        self.view.locale,
+                        roomy_input(&mut draft.title, ui.available_width())
+                            .id_salt(("profile-title", &draft.uuid)),
+                    )
+                    .response
+                    .changed()
+            })
+            .inner;
+        if changed {
             draft.feedback = None;
         }
         if !writable {
@@ -319,19 +324,24 @@ fn source_field(
     uuid: &str,
     locale: vpn_presentation::localization::Locale,
 ) -> bool {
-    let editable = source.is_mutable();
-    let response = ui.add(
-        egui::TextEdit::multiline(source)
-            .id_salt(("profile-source", uuid))
-            .code_editor()
-            .desired_rows(8)
-            .desired_width(ui.available_width())
-            .char_limit(import::MAX_TEXT_BYTES),
-    );
-    if editable {
-        paste_touch_menu(&response, locale);
-    }
-    response.changed()
+    let actions = if source.is_mutable() {
+        TextActions::Private
+    } else {
+        TextActions::ReadOnly
+    };
+    actions
+        .show(
+            ui,
+            locale,
+            egui::TextEdit::multiline(source)
+                .id_salt(("profile-source", uuid))
+                .code_editor()
+                .desired_rows(8)
+                .desired_width(ui.available_width())
+                .char_limit(import::MAX_TEXT_BYTES),
+        )
+        .response
+        .changed()
 }
 
 fn editor_source_changed(profile: &ProfileSummary, draft: &ProfileEditor) -> bool {

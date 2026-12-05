@@ -1,6 +1,7 @@
 package com.kobaproduction.blazer;
 
 import android.app.Activity;
+import android.app.SearchManager;
 import android.Manifest;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -15,6 +16,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.view.Gravity;
+import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -51,16 +54,16 @@ public final class MainActivity extends Activity {
         updates = new AndroidUpdates(this);
         root = new FrameLayout(this);
         root.setBackgroundResource(R.color.background);
-        configureInsets();
+        configureInsets(getWindow(), root);
         setContentView(root);
     }
 
-    private void configureInsets() {
+    static void configureInsets(Window window, View root) {
         if (Build.VERSION.SDK_INT < 30) {
             root.setFitsSystemWindows(true);
             return;
         }
-        getWindow().setDecorFitsSystemWindows(false);
+        window.setDecorFitsSystemWindows(false);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
                 | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
@@ -275,6 +278,15 @@ public final class MainActivity extends Activity {
             startActivity(new Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE));
         } catch (ActivityNotFoundException ignored) {
             // No browser is installed.
+        }
+    }
+
+    void searchSelectedText(String text) {
+        Intent search = new Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, text);
+        try {
+            startActivity(search);
+        } catch (ActivityNotFoundException ignored) {
+            Toast.makeText(this, R.string.web_search_unavailable, Toast.LENGTH_SHORT).show();
         }
     }
 }

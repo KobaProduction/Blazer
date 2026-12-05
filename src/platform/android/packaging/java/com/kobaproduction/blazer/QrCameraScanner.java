@@ -1,18 +1,15 @@
 package com.kobaproduction.blazer;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.graphics.ImageFormat;
 import android.hardware.Camera;
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
-import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.TextView;
+import android.view.WindowManager;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
@@ -31,48 +28,48 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
     private final HandlerThread thread = new HandlerThread("qr-camera");
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Handler worker;
-    private final AlertDialog dialog;
-    private final FrameLayout viewport;
-    private final SurfaceView preview;
-    private final int displayAngle;
+    private final Dialog dialog;
+    private final QrCameraView page;
     private Camera camera;
+    private Camera.Size cameraSize;
+    private int cameraIndex;
+    private int displayAngle;
 
     QrCameraScanner(Activity activity, String title, String hint, String cancel,
             Consumer<String> found, Runnable failed) {
         this.activity = activity;
         this.found = found;
         this.failed = failed;
-        displayAngle = displayAngle(activity);
         thread.start();
         worker = new Handler(thread.getLooper());
-
-        preview = new SurfaceView(activity);
+        dialog = new Dialog(activity, R.style.BlazerTheme);
+        page = new QrCameraView(activity, title, hint, cancel, this::close);
+        SurfaceView preview = page.preview();
         preview.getHolder().addCallback(this);
-        TextView caption = new TextView(activity);
-        caption.setText(hint);
-        int padding = (int) (16 * activity.getResources().getDisplayMetrics().density);
-        caption.setPadding(padding, padding, padding, padding);
-        LinearLayout content = new LinearLayout(activity);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.addView(caption);
-        viewport = new FrameLayout(activity);
-        viewport.setBackgroundColor(android.graphics.Color.BLACK);
-        viewport.addView(preview, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        content.addView(viewport, new LinearLayout.LayoutParams(-1, 16 * padding));
-        dialog = new AlertDialog.Builder(activity).setTitle(title).setView(content)
-            .setNegativeButton(cancel, null).create();
+        page.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop,
+                oldRight, oldBottom) -> {
+            int angle = displayAngle(activity);
+            worker.post(() -> updateDisplayAngle(angle));
+        });
+        MainActivity.configureInsets(dialog.getWindow(), page);
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        dialog.setContentView(page);
+        dialog.setCanceledOnTouchOutside(false);
         dialog.setOnDismissListener(ignored -> release());
         dialog.show();
+        dialog.getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT);
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
-        worker.post(() -> start(holder));
+        int angle = displayAngle(activity);
+        worker.post(() -> start(holder, angle));
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
-        close();
+        worker.post(this::stopPreview);
     }
 
     void close() {
@@ -83,19 +80,23 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
     private void release() {
         if (!closed.compareAndSet(false, true)) return;
         worker.post(() -> {
-            if (camera != null) {
-                camera.release();
-                camera = null;
-            }
+            stopPreview();
             thread.quitSafely();
         });
     }
 
-    private void start(SurfaceHolder holder) {
+    private void stopPreview() {
+        if (camera == null) return;
+        camera.release();
+        camera = null;
+        cameraSize = null;
+    }
+
+    private void start(SurfaceHolder holder, int rotation) {
         if (closed.get()) return;
         try {
-            int index = cameraIndex();
-            camera = Camera.open(index);
+            cameraIndex = cameraIndex();
+            camera = Camera.open(cameraIndex);
             Camera.Parameters settings = camera.getParameters();
             Camera.Size size = previewSize(settings);
             settings.setPreviewFormat(ImageFormat.NV21);
@@ -105,42 +106,52 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
                 settings.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
             }
             camera.setParameters(settings);
-            int angle = orientation(index);
-            camera.setDisplayOrientation(angle);
+            cameraSize = size;
+            applyDisplayAngle(rotation);
             camera.setPreviewDisplay(holder);
-            camera.setPreviewCallbackWithBuffer((frame, active) -> scan(frame, size.width, size.height));
+            camera.setPreviewCallbackWithBuffer((frame, active) -> scan(frame, size, active));
             camera.addCallbackBuffer(new byte[size.width * size.height * 3 / 2]);
             camera.startPreview();
-            activity.runOnUiThread(() -> fitPreview(size, angle));
         } catch (IOException | RuntimeException failure) {
-            activity.runOnUiThread(() -> {
-                if (closed.get()) return;
-                close();
-                failed.run();
-            });
+            reportFailure();
         }
     }
 
-    private void fitPreview(Camera.Size size, int angle) {
-        if (closed.get()) return;
+    private void updateDisplayAngle(int rotation) {
+        if (closed.get() || camera == null || displayAngle == rotation) return;
+        try {
+            applyDisplayAngle(rotation);
+        } catch (RuntimeException failure) {
+            reportFailure();
+        }
+    }
+
+    private void applyDisplayAngle(int rotation) {
+        int angle = orientation(cameraIndex, rotation);
+        camera.setDisplayOrientation(angle);
+        displayAngle = rotation;
         boolean rotated = angle % 180 != 0;
-        int frameWidth = rotated ? size.height : size.width;
-        int frameHeight = rotated ? size.width : size.height;
-        float scale = Math.min((float) viewport.getWidth() / frameWidth,
-            (float) viewport.getHeight() / frameHeight);
-        if (scale > 0) {
-            preview.setLayoutParams(new FrameLayout.LayoutParams(
-                Math.max(1, Math.round(frameWidth * scale)),
-                Math.max(1, Math.round(frameHeight * scale)), Gravity.CENTER));
-        }
+        int width = rotated ? cameraSize.height : cameraSize.width;
+        int height = rotated ? cameraSize.width : cameraSize.height;
+        activity.runOnUiThread(() -> {
+            if (!closed.get()) page.setPreviewSize(width, height);
+        });
     }
 
-    private void scan(byte[] frame, int width, int height) {
+    private void reportFailure() {
+        activity.runOnUiThread(() -> {
+            if (closed.get()) return;
+            close();
+            failed.run();
+        });
+    }
+
+    private void scan(byte[] frame, Camera.Size size, Camera active) {
         if (closed.get() || frame == null) return;
-        String result = NativeSession.decodeQrFrame(frame, width, height);
+        String result = NativeSession.decodeQrFrame(frame, size.width, size.height);
         if (result.isEmpty()) {
             worker.postDelayed(() -> {
-                if (!closed.get() && camera != null) camera.addCallbackBuffer(frame);
+                if (!closed.get() && camera == active) active.addCallbackBuffer(frame);
             }, SCAN_PERIOD_MS);
             return;
         }
@@ -175,13 +186,13 @@ final class QrCameraScanner implements SurfaceHolder.Callback {
         return chosen;
     }
 
-    private int orientation(int index) {
+    private static int orientation(int index, int rotation) {
         Camera.CameraInfo info = new Camera.CameraInfo();
         Camera.getCameraInfo(index, info);
         if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
-            return (720 - info.orientation - displayAngle) % 360;
+            return (720 - info.orientation - rotation) % 360;
         }
-        return (360 + info.orientation - displayAngle) % 360;
+        return (360 + info.orientation - rotation) % 360;
     }
 
     private static int displayAngle(Activity activity) {

@@ -12,9 +12,9 @@ import java.util.Map;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-/** GLES2 renderer for EGR1, the Rust bridge's little-endian egui frame packet. */
+/** GLES2 renderer for EGR2, the Rust bridge's little-endian egui frame packet. */
 final class EguiRenderer implements GLSurfaceView.Renderer {
-    private static final int MAGIC = 0x31524745;
+    private static final int MAGIC = 0x32524745;
     private static final int VERTEX_BYTES = 20;
     private static final int MAX_FRAME_BYTES = 32 * 1024 * 1024;
     private static final String VERTEX_SHADER = """
@@ -133,6 +133,7 @@ final class EguiRenderer implements GLSurfaceView.Renderer {
         int flags = data.getInt();
         String copied = readText();
         String url = readText();
+        String search = readText();
         for (int i = 0; i < updates; i++) uploadTexture();
         glUniform2f(screenSize, width, height);
         glEnable(GL_SCISSOR_TEST);
@@ -140,7 +141,7 @@ final class EguiRenderer implements GLSurfaceView.Renderer {
         glDisable(GL_SCISSOR_TEST);
         for (int i = 0; i < removals; i++) deleteTexture(data.getLong());
         require(!data.hasRemaining());
-        surface.publishOutput(flags, copied, url);
+        surface.publishOutput(flags, copied, url, search);
     }
 
     private void uploadTexture() {

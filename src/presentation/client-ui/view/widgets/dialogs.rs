@@ -6,11 +6,12 @@ use egui::class::HasClasses;
 
 use super::ViewFrame;
 use super::controls::{
-    ACTION_WIDTH, SELECTOR_HEIGHT, destructive_action, feedback, paint_spinner, paste_touch_menu,
+    ACTION_WIDTH, SELECTOR_HEIGHT, action_button, destructive_action, feedback, paint_spinner,
     primary_action, roomy_input, secondary_action,
 };
 use super::layout::{ViewportLayout, modal_content_width};
 use super::screens::{toggle, toggle_width};
+use super::text_edit::TextActions;
 use crate::view::view_model::{ConfigurationDraft, ConfigurationKind};
 use vpn_presentation::import::{self, ImportKind};
 use vpn_presentation::localization::{Key, Locale};
@@ -20,6 +21,49 @@ const DIALOG_WIDTH: f32 = 728.0;
 const DIALOG_PADDING: i8 = 28;
 const FIELD_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 36.0;
+
+struct ImportDialogLayout {
+    size: egui::Vec2,
+    padding: i8,
+    fill: bool,
+}
+
+impl ImportDialogLayout {
+    fn new(ui: &egui::Ui, kind: ConfigurationKind) -> Self {
+        let viewport = ui.ctx().content_rect().size();
+        let fill = ViewportLayout::from_width(viewport.x) == ViewportLayout::Mobile;
+        let padding = if fill || viewport.y < 420.0 {
+            14
+        } else {
+            DIALOG_PADDING
+        };
+        let margin = if fill { 0.0 } else { 24.0 };
+        let max_width = match kind {
+            ConfigurationKind::Qr | ConfigurationKind::Clipboard if !fill => 480.0,
+            _ => DIALOG_WIDTH,
+        };
+        let reserved = 2.0 * f32::from(padding) + margin;
+        let size = (viewport - egui::Vec2::splat(reserved))
+            .clamp(egui::Vec2::splat(1.0), egui::vec2(max_width, f32::INFINITY));
+        Self {
+            size,
+            padding,
+            fill,
+        }
+    }
+
+    fn frame(&self, ui: &egui::Ui) -> egui::Frame {
+        let frame = dialog_frame(ui, self.padding);
+        if self.fill {
+            frame
+                .corner_radius(0)
+                .stroke(egui::Stroke::NONE)
+                .shadow(egui::Shadow::NONE)
+        } else {
+            frame
+        }
+    }
+}
 
 impl ViewFrame<'_> {
     pub(super) fn tun_start_error_dialog(&mut self, ui: &egui::Ui) {
@@ -103,18 +147,17 @@ impl ViewFrame<'_> {
             return;
         };
         let automatic = self.read_import_source(ui, &mut draft);
-        let title = draft.kind.key();
         let pending = draft.pending.is_some();
-        let viewport = ui.ctx().content_rect();
-        let padding = if self.layout == ViewportLayout::Mobile || viewport.height() < 420.0 {
-            14
-        } else {
-            DIALOG_PADDING
-        };
-        let modal = egui::Modal::new(egui::Id::unique("configuration-dialog"))
-            .frame(dialog_frame(ui, padding))
+        let layout = ImportDialogLayout::new(ui, draft.kind);
+        let id = egui::Id::unique("configuration-dialog");
+        let modal = egui::Modal::new(id)
+            .area(
+                egui::Modal::default_area(id)
+                    .default_width(layout.size.x + 2.0 * f32::from(layout.padding)),
+            )
+            .frame(layout.frame(ui))
             .show(ui.ctx(), |ui| {
-                self.configuration_contents(ui, &mut draft, title, padding)
+                self.configuration_contents(ui, &mut draft, &layout)
             });
         if !pending && (modal.inner == FormAction::Close || modal.should_close()) {
             if draft.feedback.is_some() {
@@ -169,49 +212,32 @@ impl ViewFrame<'_> {
         &self,
         ui: &mut egui::Ui,
         draft: &mut ConfigurationDraft,
-        title: Key,
-        padding: i8,
+        layout: &ImportDialogLayout,
     ) -> FormAction {
-        let viewport = ui.ctx().content_rect();
-        let width = modal_content_width(ui, DIALOG_WIDTH, 2.0 * f32::from(padding) + 24.0);
-        ui.set_width(width);
+        ui.set_width(layout.size.x);
+        if layout.fill {
+            ui.set_height(layout.size.y);
+        } else {
+            ui.set_max_height(layout.size.y);
+        }
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         let pending = draft.pending.is_some();
-        let close = ui
-            .horizontal(|ui| {
-                let close_width = 35.0 + ui.spacing().item_spacing.x;
-                ui.allocate_ui_with_layout(
-                    egui::vec2((ui.available_width() - close_width).max(0.0), FIELD_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(self.tr(title)).size(22.0).strong(),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled(
-                        !pending,
-                        egui::Button::new(egui::RichText::new("×").size(23.0)).frame(false),
-                    )
-                    .on_hover_text(self.tr(Key::Close))
-                    .clicked()
-                })
-                .inner
-            })
-            .inner;
-        if close {
+        if self.configuration_header(ui, draft.kind.key(), pending) {
             return FormAction::Close;
         }
-        let gap = if padding == DIALOG_PADDING { 16.0 } else { 8.0 };
-        let chrome_height = FIELD_HEIGHT + FOOTER_HEIGHT + 2.0 * (f32::from(padding) + gap) + 26.0;
+        let gap = if layout.fill { 12.0 } else { 16.0 };
+        let has_footer = draft.kind.import_kind().is_some();
+        let footer_space = if has_footer {
+            FOOTER_HEIGHT + gap + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
         ui.add_space(gap);
         egui::ScrollArea::vertical()
-            .max_height((viewport.height() - chrome_height).max(38.0))
-            .auto_shrink([false, true])
+            .id_salt(draft.kind.key().id())
+            .max_height((ui.available_height() - footer_space).max(1.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, !layout.fill])
             .show(ui, |ui| {
                 ui.add_enabled_ui(!pending, |ui| self.configuration_fields(ui, draft));
                 if let Some(message) = self.configuration_error(draft) {
@@ -219,11 +245,39 @@ impl ViewFrame<'_> {
                     feedback(ui, &message, None);
                 }
             });
-        if draft.kind.import_kind().is_none() {
+        if !has_footer {
             return FormAction::None;
         }
         ui.add_space(gap);
         self.configuration_footer(ui, draft)
+    }
+
+    fn configuration_header(&self, ui: &mut egui::Ui, title: Key, pending: bool) -> bool {
+        ui.horizontal(|ui| {
+            let close_size = 40.0;
+            let title_width =
+                (ui.available_width() - close_size - ui.spacing().item_spacing.x).max(0.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(title_width, close_size),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(title_width);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(self.tr(title)).size(22.0).strong())
+                            .wrap(),
+                    );
+                },
+            );
+            ui.add_enabled(
+                !pending,
+                egui::Button::new(egui::RichText::new("×").size(23.0))
+                    .frame(false)
+                    .min_size(egui::Vec2::splat(close_size)),
+            )
+            .on_hover_text(self.tr(Key::Close))
+            .clicked()
+        })
+        .inner
     }
 
     fn configuration_fields(&self, ui: &mut egui::Ui, draft: &mut ConfigurationDraft) {
@@ -234,13 +288,14 @@ impl ViewFrame<'_> {
                 self.form_field(ui, Key::ConfigurationName, &mut draft.title, false);
                 ui.add_space(8.0);
                 ui.label(self.tr(Key::ConfigurationText));
-                let response = ui.add(
+                TextActions::Private.show(
+                    ui,
+                    self.view.locale,
                     egui::TextEdit::multiline(&mut draft.input)
                         .desired_width(f32::INFINITY)
                         .desired_rows(8)
                         .char_limit(import::MAX_TEXT_BYTES),
                 );
-                paste_touch_menu(&response, self.view.locale);
             }
             ConfigurationKind::Clipboard => self.clipboard_fields(ui, draft),
             ConfigurationKind::Qr => self.qr_fields(ui, draft),
@@ -297,41 +352,14 @@ impl ViewFrame<'_> {
         }) {
             draft.source.open_file(ui.ctx(), path);
         }
-        ui.horizontal_wrapped(|ui| {
-            if let Some(scan) = &self.view.host.scan_qr_camera
-                && ui.button(self.tr(Key::QrCamera)).clicked()
-            {
-                let opened = scan(
-                    self.tr(Key::QrCamera),
-                    self.tr(Key::QrCameraHelp),
-                    self.tr(Key::Cancel),
-                    self.tr(Key::QrCameraUnavailable),
-                );
-                draft.source.error = (!opened).then_some(Key::QrCameraUnavailable);
-            }
-            if let Some(pick) = &self.view.host.pick_qr_image
-                && ui.button(self.tr(Key::QrOpenFile)).clicked()
-            {
-                draft.source.pick_file(
-                    ui.ctx(),
-                    self.tr(Key::QrOpenFile),
-                    Key::QrUnreadableImage,
-                    pick.clone(),
-                );
-            }
-            if let Some(capture) = &self.view.host.capture_qr_image
-                && ui.button(self.tr(Key::QrScreenshot)).clicked()
-            {
-                draft.source.screenshot_help = true;
-                draft.source.capture_screen(ui.ctx(), capture.clone());
-            }
-        });
+        self.qr_import_actions(ui, draft);
         if draft.source.screenshot_help {
             ui.add_space(8.0);
             ui.weak(self.tr(Key::QrScreenshotHelp));
         }
-        if (draft.source.screenshot_help || self.view.host.capture_qr_image.is_none())
-            && ui.button(self.tr(Key::PasteQrImage)).clicked()
+        if !cfg!(target_os = "android")
+            && (draft.source.screenshot_help || self.view.host.capture_qr_image.is_none())
+            && qr_action(ui, self.tr(Key::PasteQrImage), false)
         {
             draft.source.paste(ui.ctx());
         }
@@ -343,6 +371,37 @@ impl ViewFrame<'_> {
                 self.view.locale,
             );
             draft.title = self.tr(Key::QrDemoServer).to_owned();
+        }
+    }
+
+    fn qr_import_actions(&self, ui: &mut egui::Ui, draft: &mut ConfigurationDraft) {
+        let host = &self.view.host;
+        if let Some(scan) = &host.scan_qr_camera
+            && qr_action(ui, self.tr(Key::QrCamera), true)
+        {
+            let opened = scan(
+                self.tr(Key::QrCamera),
+                self.tr(Key::QrCameraHelp),
+                self.tr(Key::Cancel),
+                self.tr(Key::QrCameraUnavailable),
+            );
+            draft.source.error = (!opened).then_some(Key::QrCameraUnavailable);
+        }
+        if let Some(pick) = &host.pick_qr_image
+            && qr_action(ui, self.tr(Key::QrOpenFile), host.scan_qr_camera.is_none())
+        {
+            draft.source.pick_file(
+                ui.ctx(),
+                self.tr(Key::QrOpenFile),
+                Key::QrUnreadableImage,
+                pick.clone(),
+            );
+        }
+        if let Some(capture) = &host.capture_qr_image
+            && qr_action(ui, self.tr(Key::QrScreenshot), false)
+        {
+            draft.source.screenshot_help = true;
+            draft.source.capture_screen(ui.ctx(), capture.clone());
         }
     }
 
@@ -394,12 +453,16 @@ impl ViewFrame<'_> {
 
     fn form_field(&self, ui: &mut egui::Ui, key: Key, value: &mut String, password: bool) {
         ui.weak(self.tr(key));
-        let response = ui.add(
-            roomy_input(value, ui.available_width())
-                .id(form_field_id(key))
-                .password(password),
+        let actions = if password {
+            TextActions::Masked
+        } else {
+            TextActions::Searchable
+        };
+        actions.show(
+            ui,
+            self.view.locale,
+            roomy_input(value, ui.available_width()).id(form_field_id(key)),
         );
-        paste_touch_menu(&response, self.view.locale);
     }
 
     fn configuration_footer(
@@ -527,6 +590,13 @@ fn dialog_frame(ui: &egui::Ui, padding: i8) -> egui::Frame {
         .inner_margin(padding)
 }
 
+fn qr_action(ui: &mut egui::Ui, label: &str, primary: bool) -> bool {
+    let mut button = action_button(ui, label, ui.available_width())
+        .min_size(egui::vec2(ui.available_width(), 44.0));
+    button.set_class(crate::view::theme::SECONDARY_BUTTON, !primary);
+    ui.add(button).clicked()
+}
+
 fn form_field_id(key: Key) -> egui::Id {
     egui::Id::unique(("configuration-dialog-field", key.id()))
 }
@@ -576,7 +646,7 @@ mod tests {
 
     #[test]
     fn configuration_footer_keeps_file_open_beside_add_at_desktop_and_narrow_widths() {
-        for width in [360.0, 1100.0] {
+        for (width, height) in [(360.0, 640.0), (288.0, 260.0), (1100.0, 640.0)] {
             let context = egui::Context::default();
             context.global_style_mut(|style| style.animation_time = 0.0);
             let mut state = ViewState::default();
@@ -594,7 +664,7 @@ mod tests {
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
-                            egui::vec2(width, 640.0),
+                            egui::vec2(width, height),
                         )),
                         ..Default::default()
                     },
@@ -620,6 +690,12 @@ mod tests {
             assert!(open.right() < add.left());
             assert!(open.top() > field.bottom());
             assert!(open.left() >= 0.0 && add.right() <= width);
+            assert!(add.bottom() <= height);
+            let close = labels
+                .clone()
+                .find_map(|shape| label_rect(shape, "×"))
+                .unwrap();
+            assert!(close.top() >= 0.0 && close.left() >= add.left());
         }
     }
 

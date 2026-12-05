@@ -14,6 +14,7 @@ use crate::view::settings_state::{DesktopSettings, DesktopTheme, PreferredIp};
 use crate::view::view_model::{Screen, SettingsPage};
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, roomy_input, select_value, selector};
 use crate::view::widgets::layout::modal_content_width;
+use crate::view::widgets::text_edit::TextActions;
 
 pub(super) const ROW_HEIGHT: f32 = 44.0;
 const GROUP_GAP: f32 = 14.0;
@@ -459,7 +460,9 @@ fn choice_row<T: Copy + PartialEq>(
 fn text_row(ui: &mut egui::Ui, locale: Locale, key: Key, value: &mut String) {
     let label = localization::text(locale, key);
     setting_row(ui, label, |ui| {
-        ui.add(
+        TextActions::Private.show(
+            ui,
+            locale,
             roomy_input(value, ENTRY_WIDTH.min(ui.available_width()))
                 .id_salt(key.id())
                 .hint_text(label),

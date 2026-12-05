@@ -180,14 +180,14 @@ impl ViewFrame<'_> {
     }
 
     fn subscription_crumbs(&mut self, ui: &mut egui::Ui) {
-        self.crumb_link(ui, Screen::Home, self.tr(Key::Servers));
+        self.crumb_link(ui, Screen::Home, self.tr(Screen::Home.key()));
         title(ui, self.subscription_title(), true);
     }
 
     fn routing_profile_crumbs(&mut self, ui: &mut egui::Ui) {
         let parent = self.view.desktop_settings.routing.profile_parent();
         if parent == SettingsPage::SubscriptionRouting {
-            self.crumb_link(ui, Screen::Home, self.tr(Key::Servers));
+            self.crumb_link(ui, Screen::Home, self.tr(Screen::Home.key()));
             let name = self.subscription_title().to_owned();
             self.crumb_link(ui, Screen::Settings(parent), &name);
         } else {

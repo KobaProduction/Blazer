@@ -106,18 +106,29 @@ final class EguiSurface extends GLSurfaceView {
         scheduleRender(0);
     }
 
-    void publishOutput(int flags, String copied, String url) {
+    void publishOutput(int flags, String copied, String url, String search) {
         boolean wantsKeyboard = (flags & 1) != 0;
         boolean requestPaste = (flags & 2) != 0;
+        boolean requestCut = (flags & 4) != 0;
         boolean updateIme = imeWanted.getAndSet(wantsKeyboard) != wantsKeyboard
             || wantsKeyboard && recheckIme;
         recheckIme = false;
-        if (!updateIme && !requestPaste && copied.isEmpty() && url.isEmpty()) return;
+        if (!updateIme && !requestPaste && !requestCut
+            && copied.isEmpty() && url.isEmpty() && search.isEmpty()) return;
         postToActivity(activity -> {
             if (updateIme && imeWanted.get() == wantsKeyboard) showKeyboard(wantsKeyboard);
             if (!copied.isEmpty()) activity.copyToClipboard(copied);
             if (requestPaste) activity.readClipboard();
+            if (requestCut) editShortcut(KeyEvent.KEYCODE_X);
             if (!url.isEmpty()) activity.openUrl(url);
+            if (!search.isEmpty()) activity.searchSelectedText(search);
+        });
+    }
+
+    private void editShortcut(int key) {
+        submitInput(() -> {
+            EguiNative.key(handle, key, true, KeyEvent.META_CTRL_ON);
+            EguiNative.key(handle, key, false, 0);
         });
     }
 
@@ -259,8 +270,23 @@ final class EguiSurface extends GLSurfaceView {
         }
 
         @Override public boolean performContextMenuAction(int id) {
-            if (id != android.R.id.paste && id != android.R.id.pasteAsPlainText) return false;
-            activity.readClipboard();
+            switch (id) {
+                case android.R.id.paste:
+                case android.R.id.pasteAsPlainText:
+                    activity.readClipboard();
+                    break;
+                case android.R.id.cut:
+                    editShortcut(KeyEvent.KEYCODE_X);
+                    break;
+                case android.R.id.copy:
+                    editShortcut(KeyEvent.KEYCODE_C);
+                    break;
+                case android.R.id.selectAll:
+                    editShortcut(KeyEvent.KEYCODE_A);
+                    break;
+                default:
+                    return super.performContextMenuAction(id);
+            }
             return true;
         }
 

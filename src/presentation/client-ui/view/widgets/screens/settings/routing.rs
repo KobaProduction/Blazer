@@ -12,6 +12,7 @@ use super::{
 use crate::view::settings_state::{DnsType, RoutingDialog, RoutingProfileDraft};
 use crate::view::view_model::{Screen, SettingsPage};
 use crate::view::widgets::controls::{roomy_input, select_value, selector};
+use crate::view::widgets::text_edit::TextActions;
 
 const ROUTING_DIALOG_WIDTH: f32 = 360.0;
 const PROFILE_TITLE_LIMIT: usize = 127;
@@ -530,7 +531,9 @@ impl<'a> ViewFrame<'a> {
         let modal = egui::Modal::new(ui.make_persistent_id("routing-title")).show(ui.ctx(), |ui| {
             ui.set_width(routing_dialog_width(ui));
             ui.heading(self.tr(Key::RoutingProfileTitle));
-            ui.add(
+            TextActions::Searchable.show(
+                ui,
+                self.view.locale,
                 roomy_input(&mut title, ui.available_width())
                     .id_salt("new-routing-profile-title")
                     .char_limit(PROFILE_TITLE_LIMIT),
@@ -781,7 +784,9 @@ fn profile_editor(
                 ui,
                 localization::text(locale, Key::RoutingProfileTitle),
                 |ui| {
-                    ui.add(
+                    TextActions::Searchable.show(
+                        ui,
+                        locale,
                         roomy_input(
                             &mut draft.title,
                             super::ENTRY_WIDTH.min(ui.available_width()),

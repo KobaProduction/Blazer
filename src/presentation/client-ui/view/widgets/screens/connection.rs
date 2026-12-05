@@ -38,7 +38,6 @@ impl<'a> ViewFrame<'a> {
 
     fn connection_pane(&mut self, ui: &mut egui::Ui) {
         self.connection_mode_row(ui);
-        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             let diameter = (ui.available_height() - 210.0).clamp(100.0, 196.0);
             self.primary_control(ui, diameter);
@@ -46,7 +45,7 @@ impl<'a> ViewFrame<'a> {
             self.connection_status(ui);
         });
         ui.add_space((ui.available_height() - 128.0).max(8.0));
-        ui.vertical_centered(|ui| self.selected_server(ui, true));
+        ui.vertical_centered(|ui| self.selected_server(ui));
     }
 
     fn compact_connection(&mut self, ui: &mut egui::Ui) {
@@ -54,11 +53,16 @@ impl<'a> ViewFrame<'a> {
         layout.scroll_frame().show(ui, |ui| {
             layout.vertical_scroll(ui, "compact-server-screen", |ui| {
                 self.connection_mode_row(ui);
+                ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
-                    self.primary_control(ui, ui.available_width().min(76.0));
+                    let width = ui.available_width();
+                    let diameter = (width * 0.28).clamp(76.0, 120.0).min(width);
+                    self.primary_control(ui, diameter);
+                    ui.add_space(8.0);
                     self.connection_status(ui);
-                    self.selected_server(ui, false);
+                    self.selected_server_name(ui, self.current_profile());
                 });
+                ui.add_space(14.0);
                 ui.separator();
                 self.catalog_header(ui);
                 self.catalog_contents(ui);
@@ -67,10 +71,7 @@ impl<'a> ViewFrame<'a> {
     }
 
     fn connection_mode_row(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.label(self.tr(Key::Mode));
-            self.mode_picker(ui);
-        });
+        ui.vertical_centered(|ui| self.mode_picker(ui));
     }
 
     fn connection_status(&self, ui: &mut egui::Ui) {
@@ -91,9 +92,9 @@ impl<'a> ViewFrame<'a> {
         self.connection_details(ui);
     }
 
-    fn selected_server(&mut self, ui: &mut egui::Ui, show_flag: bool) {
+    fn selected_server(&mut self, ui: &mut egui::Ui) {
         let profile = self.current_profile();
-        if show_flag && let Some(profile) = profile {
+        if let Some(profile) = profile {
             let (badge, _) = ui.allocate_exact_size(egui::vec2(42.0, 34.0), egui::Sense::hover());
             paint_server_flag(ui, badge.center(), 38.0, &profile.name);
         }

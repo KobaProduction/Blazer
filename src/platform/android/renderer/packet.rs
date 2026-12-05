@@ -1,4 +1,4 @@
-//! EGR1 wire format for the Android GLES host. Fields are little-endian.
+//! EGR2 wire format for the Android GLES host. Fields are little-endian.
 
 use egui::epaint::{ImageDelta, Mesh16, Primitive};
 use egui::{FullOutput, OutputCommand, Pos2, Rect, TextureId, ViewportCommand, ViewportId};
@@ -17,13 +17,15 @@ pub(super) fn encode(
     let texture_sets = std::mem::take(&mut output.textures_delta.set);
     let texture_frees = std::mem::take(&mut output.textures_delta.free);
     let ui = UiOutput::new(&output, keyboard_paste);
-    let mut packet = Packet(b"EGR1".to_vec());
+    let search = client_ui::take_web_search(context);
+    let mut packet = Packet(b"EGR2".to_vec());
     packet.length(texture_sets.values().map(|changes| changes.len()).sum())?;
     packet.u32(0); // Patched with the count of emitted u16 meshes.
     packet.length(texture_frees.len())?;
     packet.u32(ui.flags);
     packet.string(ui.copy)?;
     packet.string(ui.url)?;
+    packet.string(search.as_deref().unwrap_or_default())?;
     for (texture, changes) in texture_sets {
         for change in &changes {
             packet.texture(texture, change)?;
@@ -61,18 +63,15 @@ struct UiOutput<'a> {
 
 impl<'a> UiOutput<'a> {
     fn new(output: &'a FullOutput, keyboard_paste: bool) -> Self {
-        let paste = keyboard_paste
-            || output
-                .viewport_output
-                .get(&ViewportId::ROOT)
-                .is_some_and(|viewport| {
-                    viewport
-                        .commands
-                        .iter()
-                        .any(|command| matches!(command, ViewportCommand::RequestPaste))
-                });
+        let commands = output.viewport_output.get(&ViewportId::ROOT);
+        let requested =
+            |action| commands.is_some_and(|viewport| viewport.commands.contains(&action));
+        let paste = keyboard_paste || requested(ViewportCommand::RequestPaste);
+        let cut = requested(ViewportCommand::RequestCut);
         let mut result = Self {
-            flags: u32::from(output.platform_output.ime.is_some()) | (u32::from(paste) << 1),
+            flags: u32::from(output.platform_output.ime.is_some())
+                | (u32::from(paste) << 1)
+                | (u32::from(cut) << 2),
             copy: "",
             url: "",
         };

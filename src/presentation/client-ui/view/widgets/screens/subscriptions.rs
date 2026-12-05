@@ -11,9 +11,10 @@ use vpn_presentation::session::{
 use super::ViewFrame;
 use crate::view::settings_state::{PingDisplay, ServerSort};
 use crate::view::theme;
-use crate::view::view_model::ConfigurationKind;
+use crate::view::view_model::{ConfigurationKind, Screen};
 use crate::view::widgets::controls::{SELECTOR_HEIGHT, more_button, paint_spinner, roomy_input};
 use crate::view::widgets::icons::{Icon, paint_failure_badge};
+use crate::view::widgets::text_edit::TextActions;
 use vpn_presentation::localization::{Key, Locale};
 use vpn_presentation::model::{self as viewmodel, Intent, Removal};
 
@@ -50,12 +51,28 @@ impl<'a> ViewFrame<'a> {
             egui::vec2(ui.available_width(), TOOL_SIZE),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
+                ui.spacing_mut().item_spacing.x = TOOL_GAP;
+                let show_ping = ui.available_width() >= 245.0;
                 self.catalog_add(ui);
+                let groups_closed = self.catalog_groups_closed();
+                if groups_closed.is_some() || !show_ping {
+                    catalog_menu_button(ui, self.tr(Key::ConfigurationCatalogActions), |ui| {
+                        self.catalog_menu(ui, !show_ping, groups_closed)
+                    });
+                }
+                if show_ping {
+                    self.ping_icon(ui, Key::PingAll, None);
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let size = if ui.available_width() < 200.0 {
+                        20.0
+                    } else {
+                        26.0
+                    };
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(self.tr(Key::Servers))
-                                .size(26.0)
+                            egui::RichText::new(self.tr(Screen::Home.key()))
+                                .size(size)
                                 .strong(),
                         )
                         .truncate(),
@@ -64,7 +81,7 @@ impl<'a> ViewFrame<'a> {
             },
         );
         ui.add_space(8.0);
-        self.catalog_toolbar(ui);
+        self.catalog_search(ui);
         ui.add_space(8.0);
         self.error_banner(ui);
     }
@@ -89,42 +106,51 @@ impl<'a> ViewFrame<'a> {
         self.catalog_groups(ui, &groups, !query.is_empty());
     }
 
-    fn catalog_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = TOOL_GAP;
-            let hint = self.tr(Key::SearchServers);
-            let show_ping = ui.available_width() >= 185.0;
-            let action_count = if show_ping { 2.0 } else { 1.0 };
-            let search_width =
-                (ui.available_width() - action_count * (TOOL_SIZE + TOOL_GAP)).max(1.0);
-            ui.add(
-                roomy_input(&mut self.view.search, search_width)
-                    .id_salt("servers-search")
-                    .hint_text(hint)
-                    .suffix(egui::Atom::paint(egui::Vec2::splat(16.0), |ui, args| {
-                        let stroke = egui::Stroke::new(1.25, ui.visuals().weak_text_color());
-                        let center = args.rect.center() - egui::Vec2::splat(1.0);
-                        ui.painter().circle_stroke(center, 5.0, stroke);
-                        ui.painter().line_segment(
-                            [
-                                center + egui::Vec2::splat(3.5),
-                                center + egui::Vec2::splat(7.0),
-                            ],
-                            stroke,
-                        );
-                    })),
-            );
-            if show_ping {
-                self.ping_icon(ui, Key::PingAll, None);
-            }
-            catalog_menu_button(ui, self.tr(Key::ServerCatalogActions), |ui| {
-                self.catalog_menu(ui)
-            });
-        });
+    fn catalog_search(&mut self, ui: &mut egui::Ui) {
+        let hint = self.tr(Key::SearchConfigurations);
+        TextActions::Searchable.show(
+            ui,
+            self.view.locale,
+            roomy_input(&mut self.view.search, ui.available_width())
+                .id_salt("servers-search")
+                .hint_text(hint)
+                .suffix(egui::Atom::paint(egui::Vec2::splat(16.0), |ui, args| {
+                    let stroke = egui::Stroke::new(1.25, ui.visuals().weak_text_color());
+                    let center = args.rect.center() - egui::Vec2::splat(1.0);
+                    ui.painter().circle_stroke(center, 5.0, stroke);
+                    ui.painter().line_segment(
+                        [
+                            center + egui::Vec2::splat(3.5),
+                            center + egui::Vec2::splat(7.0),
+                        ],
+                        stroke,
+                    );
+                })),
+        );
     }
 
-    fn catalog_menu(&mut self, ui: &mut egui::Ui) {
-        self.ping_menu_item(ui, Key::PingAll, None);
+    fn catalog_menu(&mut self, ui: &mut egui::Ui, include_ping: bool, groups_closed: Option<bool>) {
+        if include_ping {
+            self.ping_menu_item(ui, Key::PingAll, None);
+        }
+        let Some(all_closed) = groups_closed else {
+            return;
+        };
+        if include_ping {
+            ui.separator();
+        }
+        let key = if all_closed {
+            Key::ShowGroups
+        } else {
+            Key::HideGroups
+        };
+        if ui.button(self.tr(key)).clicked() {
+            self.set_groups_collapsed(!all_closed);
+            ui.close();
+        }
+    }
+
+    fn catalog_groups_closed(&self) -> Option<bool> {
         let has_manual_profiles = self
             .snapshot
             .profiles
@@ -138,21 +164,13 @@ impl<'a> ViewFrame<'a> {
             .filter(|uuid| !self.keep_subscription_expanded(uuid))
             .peekable();
         if !has_manual_profiles && collapsible.peek().is_none() {
-            return;
+            return None;
         }
-        ui.separator();
         let manual_closed = !has_manual_profiles || self.view.manual_group_collapsed;
-        let all_closed = manual_closed
-            && collapsible.all(|uuid| self.view.collapsed_subscriptions.contains(uuid));
-        let key = if all_closed {
-            Key::ShowGroups
-        } else {
-            Key::HideGroups
-        };
-        if ui.button(self.tr(key)).clicked() {
-            self.set_groups_collapsed(!all_closed);
-            ui.close();
-        }
+        Some(
+            manual_closed
+                && collapsible.all(|uuid| self.view.collapsed_subscriptions.contains(uuid)),
+        )
     }
 
     fn set_groups_collapsed(&mut self, collapsed: bool) {
@@ -272,7 +290,7 @@ impl<'a> ViewFrame<'a> {
 
     fn catalog_groups(&mut self, ui: &mut egui::Ui, groups: &ServerGroups<'_>, searching: bool) {
         if searching && groups.is_empty() {
-            ui.weak(self.tr(Key::NoMatchingServers));
+            ui.weak(self.tr(Key::NoMatchingConfigurations));
             return;
         }
         let manual = groups.get(&None).map(Vec::as_slice).unwrap_or_default();
@@ -485,10 +503,14 @@ impl<'a> ViewFrame<'a> {
         show_ping: bool,
     ) {
         catalog_menu_button(ui, self.tr(Key::SubscriptionActions), |ui| {
-            self.subscription_menu(ui, subscription)
+            self.subscription_menu(ui, subscription, !show_ping)
         });
         if show_ping {
-            self.ping_icon(ui, Key::PingTest, Some(&subscription.subscription_uuid));
+            self.ping_icon(
+                ui,
+                Key::PingSubscription,
+                Some(&subscription.subscription_uuid),
+            );
         }
         if self.refresh_button(ui, subscription).clicked() {
             self.emit(Intent::RefreshSubscription(
@@ -497,7 +519,12 @@ impl<'a> ViewFrame<'a> {
         }
     }
 
-    fn subscription_menu(&mut self, ui: &mut egui::Ui, subscription: &SubscriptionSummary) {
+    fn subscription_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        subscription: &SubscriptionSummary,
+        include_ping: bool,
+    ) {
         let uuid = &subscription.subscription_uuid;
         let change_blocked = self.subscription_change_blocked(uuid);
         if ui.button(self.tr(Key::Routing)).clicked() {
@@ -511,7 +538,9 @@ impl<'a> ViewFrame<'a> {
             self.emit(Intent::RefreshSubscription(uuid.clone()));
             ui.close();
         }
-        self.ping_menu_item(ui, Key::PingTest, Some(uuid));
+        if include_ping {
+            self.ping_menu_item(ui, Key::PingSubscription, Some(uuid));
+        }
         self.subscription_pin_action(ui, uuid);
         if ui.button(self.tr(Key::CopySubscriptionUrl)).clicked() {
             ui.ctx().copy_text(subscription.url.expose().to_owned());
@@ -1217,7 +1246,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| view.subscription_menu(ui, &subscription),
+                |ui| view.subscription_menu(ui, &subscription, false),
             );
             output.textures_delta.clear();
             output

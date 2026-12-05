@@ -76,7 +76,7 @@ fn decode(width: usize, height: usize, pixels: &[u8]) -> Result<String, Error> {
     let mut texts = decoder
         .identify(width, height, pixels)
         .filter_map(Result::ok)
-        .filter_map(|code| code.decode().ok())
+        .filter_map(|code| code.decode().ok().or_else(|| decode_mirrored(code)))
         .filter_map(|decoded| String::from_utf8(decoded.payload).ok())
         .filter(|text| !vpn_presentation::import::payload(text).is_empty());
     let first = texts.next().ok_or(Error::Missing)?;
@@ -84,6 +84,25 @@ fn decode(width: usize, height: usize, pixels: &[u8]) -> Result<String, Error> {
         return Err(Error::Multiple);
     }
     Ok(first)
+}
+
+fn decode_mirrored(code: quircs::Code) -> Option<quircs::Data> {
+    let size = usize::try_from(code.size).ok()?;
+    if size.checked_mul(size)? > code.cell_bitmap.len() * 8 {
+        return None;
+    }
+    // Finder positions already orient the grid. A reflection transposes its modules.
+    let mut transposed = code;
+    transposed.cell_bitmap.fill(0);
+    for row in 0..size {
+        for column in 0..size {
+            let source = row * size + column;
+            let target = column * size + row;
+            let module = (code.cell_bitmap[source / 8] >> (source % 8)) & 1;
+            transposed.cell_bitmap[target / 8] |= module << (target % 8);
+        }
+    }
+    transposed.decode().ok()
 }
 
 #[cfg(test)]
@@ -107,5 +126,20 @@ mod tests {
         );
         assert_eq!(gray(64, 64, &[255; 64 * 64]), Err(Error::Missing));
         assert_eq!(gray(8192, 8192, &[]), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn reads_mirrored_camera_frames() {
+        let fixture = include_bytes!("tests/socks-qr.png");
+        let original = ::image::load_from_memory(fixture).unwrap().into_luma8();
+        let mirrored = ::image::imageops::flip_horizontal(&original);
+        assert_eq!(
+            gray(
+                mirrored.width() as usize,
+                mirrored.height() as usize,
+                mirrored.as_raw()
+            ),
+            Ok("socks5://example.test:1080#QR".to_owned())
+        );
     }
 }

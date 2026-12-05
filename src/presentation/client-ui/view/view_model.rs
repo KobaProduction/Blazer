@@ -21,7 +21,7 @@ pub enum Screen {
 impl Screen {
     pub fn key(self) -> Key {
         match self {
-            Self::Home => Key::Servers,
+            Self::Home => Key::ConfigurationCatalog,
             Self::Statistics => Key::Statistics,
             Self::Settings(page) => page.key(),
         }

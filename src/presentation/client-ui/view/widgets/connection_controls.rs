@@ -9,12 +9,12 @@ pub(super) const CONNECTION_CONTROL_WIDTH: f32 = 296.0;
 
 impl ViewFrame<'_> {
     pub(super) fn mode_picker(&mut self, ui: &mut egui::Ui) {
-        let selected = self.tr(picker_mode_key(self.snapshot.selected_mode));
         let modes = picker_modes(self.snapshot.mode_capabilities);
-        if modes.is_empty() || (modes.len() == 1 && modes.contains(&self.snapshot.selected_mode)) {
-            ui.label(selected);
+        if modes.len() < 2 {
             return;
         }
+        let selected = self.tr(picker_mode_key(self.snapshot.selected_mode));
+        ui.label(self.tr(Key::Mode));
         selector(
             ui,
             "connection-mode",
@@ -26,6 +26,7 @@ impl ViewFrame<'_> {
                 }
             },
         );
+        ui.add_space(10.0);
     }
 
     fn mode_option(&mut self, ui: &mut egui::Ui, mode: ConnectionMode) {
