@@ -1,4 +1,5 @@
 use egui::class::HasClasses;
+use vpn_presentation::localization::{self, Key, Locale};
 
 use crate::view::theme::{BUTTON_TEXT, DISABLED_BUTTON};
 
@@ -147,6 +148,23 @@ pub(super) fn roomy_input(input: &mut String, width: f32) -> egui::TextEdit<'_> 
         .min_size(egui::vec2(width, SELECTOR_HEIGHT))
         .margin(egui::Margin::symmetric(10, 4))
         .align(egui::Align2::LEFT_CENTER)
+}
+
+pub(super) fn paste_touch_menu(response: &egui::Response, locale: Locale) {
+    if !response.enabled() || !response.ctx.input(|input| input.has_touch_screen()) {
+        return;
+    }
+    egui::Popup::context_menu(response)
+        .anchor(response.rect)
+        .align(egui::RectAlign::TOP_START)
+        .show(|ui| {
+            if ui.button(localization::text(locale, Key::Paste)).clicked() {
+                response.request_focus();
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+        });
 }
 
 pub(super) fn feedback(ui: &mut egui::Ui, message: &str, dismiss: Option<&str>) -> bool {

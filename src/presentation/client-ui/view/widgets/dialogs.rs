@@ -6,8 +6,8 @@ use egui::class::HasClasses;
 
 use super::ViewFrame;
 use super::controls::{
-    ACTION_WIDTH, SELECTOR_HEIGHT, destructive_action, feedback, paint_spinner, primary_action,
-    roomy_input, secondary_action,
+    ACTION_WIDTH, SELECTOR_HEIGHT, destructive_action, feedback, paint_spinner, paste_touch_menu,
+    primary_action, roomy_input, secondary_action,
 };
 use super::layout::{ViewportLayout, modal_content_width};
 use super::screens::{toggle, toggle_width};
@@ -234,12 +234,13 @@ impl ViewFrame<'_> {
                 self.form_field(ui, Key::ConfigurationName, &mut draft.title, false);
                 ui.add_space(8.0);
                 ui.label(self.tr(Key::ConfigurationText));
-                ui.add(
+                let response = ui.add(
                     egui::TextEdit::multiline(&mut draft.input)
                         .desired_width(f32::INFINITY)
                         .desired_rows(8)
                         .char_limit(import::MAX_TEXT_BYTES),
                 );
+                paste_touch_menu(&response, self.view.locale);
             }
             ConfigurationKind::Clipboard => self.clipboard_fields(ui, draft),
             ConfigurationKind::Qr => self.qr_fields(ui, draft),
@@ -393,11 +394,12 @@ impl ViewFrame<'_> {
 
     fn form_field(&self, ui: &mut egui::Ui, key: Key, value: &mut String, password: bool) {
         ui.weak(self.tr(key));
-        ui.add(
+        let response = ui.add(
             roomy_input(value, ui.available_width())
                 .id(form_field_id(key))
                 .password(password),
         );
+        paste_touch_menu(&response, self.view.locale);
     }
 
     fn configuration_footer(

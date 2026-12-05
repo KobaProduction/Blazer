@@ -124,8 +124,12 @@ impl BlazerView {
             DesktopTheme::Light => egui::ThemePreference::Light,
         };
         context.set_theme(preference);
-        let native_scale = context.native_pixels_per_point().unwrap_or(1.0);
-        let zoom = interface.zoom_factor(native_scale);
+        let scale_reference = if cfg!(target_os = "android") {
+            1.0
+        } else {
+            context.native_pixels_per_point().unwrap_or(1.0)
+        };
+        let zoom = interface.zoom_factor(scale_reference);
         #[cfg(all(debug_assertions, feature = "demo"))]
         let zoom = self.preview_zoom.unwrap_or(zoom);
         if self.interface_zoom != zoom {

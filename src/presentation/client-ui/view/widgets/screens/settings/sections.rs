@@ -19,26 +19,8 @@ impl ViewFrame<'_> {
     pub(super) fn interface_rows(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         let tr = |key| localization::text(locale, key);
-        let system_label = system_scale_label(ui.ctx(), locale);
         let interface = &mut self.view.desktop_settings.interface;
-        setting_row(ui, tr(Key::DesktopScale), |ui| {
-            choice(
-                ui,
-                Key::DesktopScale.id(),
-                &mut interface.scale_percent,
-                &[
-                    (None, &system_label),
-                    (Some(75), "75%"),
-                    (Some(90), "90%"),
-                    (Some(100), "100%"),
-                    (Some(110), "110%"),
-                    (Some(125), "125%"),
-                    (Some(150), "150%"),
-                    (Some(175), "175%"),
-                    (Some(200), "200%"),
-                ],
-            );
-        });
+        scale_row(ui, locale, &mut interface.scale_percent);
         divider(ui);
         setting_row(ui, tr(Key::GraphicsBackend), |ui| {
             ui.label("OpenGL")
@@ -252,6 +234,36 @@ impl ViewFrame<'_> {
             ui.weak(tr(Key::InboundAuthUnavailable));
         }
     }
+}
+
+fn scale_row(ui: &mut egui::Ui, locale: Locale, scale_percent: &mut Option<u16>) {
+    let android = cfg!(target_os = "android");
+    let (label, system_label) = if android {
+        (
+            Key::AndroidScale,
+            localization::text(locale, Key::AndroidScaleSystem).to_owned(),
+        )
+    } else {
+        (Key::DesktopScale, system_scale_label(ui.ctx(), locale))
+    };
+    let mut options = vec![(None, system_label.as_str())];
+    options.extend(
+        [
+            (Some(75), "75%"),
+            (Some(90), "90%"),
+            (Some(100), "100%"),
+            (Some(110), "110%"),
+            (Some(125), "125%"),
+            (Some(150), "150%"),
+            (Some(175), "175%"),
+            (Some(200), "200%"),
+        ]
+        .into_iter()
+        .filter(|(percent, _)| !android || *percent != Some(100)),
+    );
+    setting_row(ui, localization::text(locale, label), |ui| {
+        choice(ui, Key::DesktopScale.id(), scale_percent, &options);
+    });
 }
 
 fn system_scale_label(context: &egui::Context, locale: Locale) -> String {

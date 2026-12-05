@@ -1,7 +1,9 @@
 use super::{DIALOG_WIDTH, FIELD_HEIGHT, FormAction, ViewFrame, dialog_frame};
 use crate::view::theme;
 use crate::view::view_model::ProfileEditor;
-use crate::view::widgets::controls::{primary_action, roomy_input, secondary_action};
+use crate::view::widgets::controls::{
+    paste_touch_menu, primary_action, roomy_input, secondary_action,
+};
 use crate::view::widgets::layout::modal_content_width;
 use vpn_presentation::import;
 use vpn_presentation::localization::Key;
@@ -128,10 +130,10 @@ impl ViewFrame<'_> {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let changed = if editable {
-                    source_field(ui, &mut draft.text, &draft.uuid)
+                    source_field(ui, &mut draft.text, &draft.uuid, self.view.locale)
                 } else {
                     let mut source = draft.text.as_str();
-                    source_field(ui, &mut source, &draft.uuid)
+                    source_field(ui, &mut source, &draft.uuid, self.view.locale)
                 };
                 if changed {
                     draft.feedback = None;
@@ -311,16 +313,25 @@ impl ViewFrame<'_> {
     }
 }
 
-fn source_field(ui: &mut egui::Ui, source: &mut dyn egui::TextBuffer, uuid: &str) -> bool {
-    ui.add(
+fn source_field(
+    ui: &mut egui::Ui,
+    source: &mut dyn egui::TextBuffer,
+    uuid: &str,
+    locale: vpn_presentation::localization::Locale,
+) -> bool {
+    let editable = source.is_mutable();
+    let response = ui.add(
         egui::TextEdit::multiline(source)
             .id_salt(("profile-source", uuid))
             .code_editor()
             .desired_rows(8)
             .desired_width(ui.available_width())
             .char_limit(import::MAX_TEXT_BYTES),
-    )
-    .changed()
+    );
+    if editable {
+        paste_touch_menu(&response, locale);
+    }
+    response.changed()
 }
 
 fn editor_source_changed(profile: &ProfileSummary, draft: &ProfileEditor) -> bool {

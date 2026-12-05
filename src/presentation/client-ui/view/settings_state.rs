@@ -36,9 +36,9 @@ pub(super) struct InterfaceSettings {
 }
 
 impl InterfaceSettings {
-    pub fn zoom_factor(&self, native_scale: f32) -> f32 {
+    pub fn zoom_factor(&self, scale_reference: f32) -> f32 {
         self.scale_percent
-            .map_or(1.0, |scale| f32::from(scale) / (100.0 * native_scale))
+            .map_or(1.0, |scale| f32::from(scale) / (100.0 * scale_reference))
     }
 }
 

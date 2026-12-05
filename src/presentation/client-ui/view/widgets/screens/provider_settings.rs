@@ -5,7 +5,7 @@ use vpn_presentation::session::{
 use super::ViewFrame;
 use super::settings::group;
 use crate::view::view_model::ProviderSettingsDraft;
-use crate::view::widgets::controls::roomy_input;
+use crate::view::widgets::controls::{paste_touch_menu, roomy_input};
 use vpn_presentation::import;
 use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::Intent;
@@ -134,12 +134,13 @@ fn subscription_editor(
     let mut intent = None;
     group(ui, None, |ui| {
         ui.weak(tr(Key::SubscriptionName));
-        ui.add_enabled(
+        let response = ui.add_enabled(
             enabled,
             roomy_input(title, ui.available_width())
                 .id_salt("subscription-title")
                 .hint_text(&source.title),
         );
+        paste_touch_menu(&response, locale);
         ui.weak(tr(Key::SubscriptionAutomaticName));
         ui.add_space(8.0);
         subscription_url_field(ui, locale, &mut input, &mut draft.url_visible, enabled);
@@ -186,6 +187,7 @@ fn subscription_url_field(
     ui.add_enabled_ui(editable, |ui| {
         url_input(
             ui,
+            locale,
             input,
             "subscription-primary-url",
             tr(Key::SubscriptionUrlHint),
@@ -214,12 +216,20 @@ fn subscription_url_field(
     });
 }
 
-fn url_input(ui: &mut egui::Ui, url: &mut String, id_salt: &str, hint: &str, masked: bool) {
+fn url_input(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    url: &mut String,
+    id_salt: &str,
+    hint: &str,
+    masked: bool,
+) {
     let mut field = roomy_input(url, ui.available_width())
         .id_salt(id_salt)
         .password(masked)
         .hint_text(hint)
         .show(ui);
+    paste_touch_menu(&field.response, locale);
     field.state.clear_undoer();
     field.state.store(ui.ctx(), field.response.id);
 }
@@ -244,6 +254,7 @@ fn fallback_form(
         ui.add_enabled_ui(enabled, |ui| {
             url_input(
                 ui,
+                locale,
                 &mut draft.fallback_url,
                 "subscription-fallback-url",
                 tr(Key::SubscriptionUrlHint),
