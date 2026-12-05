@@ -386,7 +386,6 @@ messages! {
     GeneralSettings => ("settings.general", "Общие", "General"),
     NetworkSettings => ("settings.network", "Настройки сети", "Network settings"),
     About => ("settings.about", "О программе", "About"),
-    AboutCompact => ("settings.about.compact", "О Blazer", "About"),
     SettingsApplicationGroup => ("settings.group.application", "Приложение", "Application"),
     SettingsConnectionGroup => ("settings.group.connection", "Подключение", "Connection"),
     SettingsUpdateGroup => ("settings.group.update", "Обновление", "Update"),

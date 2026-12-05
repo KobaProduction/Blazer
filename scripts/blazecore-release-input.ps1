@@ -56,10 +56,9 @@ function Assert-BlazeCorePin {
         throw "Invalid BlazeCore $Channel release pin."
     }
     $prefix = if ($Channel -ceq 'stable') { 'stable-' } else { 'nightly-' }
-    $firstStable = $Channel -ceq 'stable' -and $Pin['tag'] -ceq 'v0.1' -and $Pin['version'] -ceq '0.1'
     $numbered = $Pin['version'] -cmatch '^(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.[1-9][0-9]{0,9}$' -and
         $Pin['tag'] -ceq ($prefix + $Pin['version'])
-    if ((-not $firstStable -and -not $numbered) -or $Pin['commit'] -cnotmatch '^[a-f0-9]{40}$' -or
+    if (-not $numbered -or $Pin['commit'] -cnotmatch '^[a-f0-9]{40}$' -or
         $Pin['archive_sha256'] -cnotmatch '^[a-f0-9]{64}$' -or
         $Pin['executable_sha256'] -cnotmatch '^[a-f0-9]{64}$') {
         throw "Invalid BlazeCore $Channel release pin."

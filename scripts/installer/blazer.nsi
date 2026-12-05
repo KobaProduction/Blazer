@@ -292,14 +292,14 @@ Function ${Prefix}Initialize
   ${EndIf}
   ; The original medium-token process remains alive, preserving its SID even
   ; when UAC uses another administrator's credentials. It never shows a wizard.
-!if "${Prefix}" S== "un."
   StrCpy $0 ""
   ${If} ${Silent}
     StrCpy $0 "/S"
   ${EndIf}
+!if "${Prefix}" S== "un."
   StrCpy $9 '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $0 _?=$INSTDIR'
 !else
-  StrCpy $9 '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $UpdateMode'
+  StrCpy $9 '/ELEVATED=1 /OPERATORSID=$OperatorSid /BOOTSTRAPPID=$BootstrapPid /TRANSACTION=$Transaction $0 $UpdateMode'
 !endif
   Call ${Prefix}RunElevated
   ${If} $ElevatedExit == 1602

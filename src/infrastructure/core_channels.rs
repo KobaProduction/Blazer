@@ -65,10 +65,6 @@ impl Pin {
     }
 
     fn valid_tag(&self, channel: ReleaseChannel) -> bool {
-        // The first published Stable is still pinned until the next Stable is approved.
-        if channel == ReleaseChannel::Stable && self.tag == "v0.1" && self.version == "0.1" {
-            return true;
-        }
         let prefix = match channel {
             ReleaseChannel::Stable => "stable-",
             ReleaseChannel::Nightly => "nightly-",
@@ -281,6 +277,14 @@ fn write_atomic(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
+
+    #[test]
+    fn both_channels_resolve_to_numbered_releases() {
+        for channel in [ReleaseChannel::Stable, ReleaseChannel::Nightly] {
+            let version = approved_version(channel).expect("approved release");
+            assert!(numeric_version(&version));
+        }
+    }
 
     fn bundle(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));

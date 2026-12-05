@@ -8,7 +8,6 @@ pub(super) enum Icon {
     Servers,
     Settings,
     Statistics,
-    Logs,
     About,
     Link,
 }
@@ -29,7 +28,6 @@ impl Icon {
             Self::Servers => paint_servers(painter, center, stroke),
             Self::Settings => paint_settings(painter, center, stroke),
             Self::Statistics => paint_statistics(painter, center, stroke),
-            Self::Logs => paint_logs(painter, center, stroke),
             Self::About => paint_info(painter, center, color),
             Self::Link => paint_link(painter, center, stroke),
         }
@@ -108,18 +106,6 @@ fn paint_statistics(painter: &Painter, center: Pos2, stroke: Stroke) {
         .to_vec(),
         stroke,
     ));
-}
-
-fn paint_logs(painter: &Painter, center: Pos2, stroke: Stroke) {
-    painter.rect_stroke(
-        Rect::from_center_size(center, egui::vec2(13.0, 16.0)),
-        3,
-        stroke,
-        StrokeKind::Inside,
-    );
-    for offset in [-3.5, 0.0, 3.5] {
-        painter.hline(center.x - 3.1..=center.x + 3.1, center.y + offset, stroke);
-    }
 }
 
 pub(crate) fn paint_info(painter: &Painter, center: Pos2, color: Color32) {

@@ -1,24 +1,20 @@
 use super::ViewFrame;
-use super::controls::paint_spinner;
 use super::icons::Icon;
 use super::layout::ViewportLayout;
 use crate::view::view_model::{Screen, SettingsPage};
 use vpn_presentation::localization::Key;
-use vpn_presentation::session::ConnectionStatus;
 
 const NAV_COLLAPSED: f32 = 70.0;
 const NAV_EXPANDED: f32 = 166.0;
 const TABLET_RAIL_WIDTH: f32 = 56.0;
 const NAV_ROW_HEIGHT: f32 = 40.0;
-const NAV_ROWS: f32 = NAV_LINKS.len() as f32 + 3.0;
 const MOBILE_BAR_HEIGHT: f32 = 54.0;
 const HEADING_SIZE: f32 = 24.0;
 
-const NAV_LINKS: [(Screen, Icon); 4] = [
+const NAV_LINKS: [(Screen, Icon); 3] = [
     (Screen::Home, Icon::Servers),
-    (Screen::Settings(SettingsPage::Index), Icon::Settings),
     (Screen::Statistics, Icon::Statistics),
-    (Screen::Settings(SettingsPage::Logs), Icon::Logs),
+    (Screen::Settings(SettingsPage::Index), Icon::Settings),
 ];
 
 #[derive(Clone, Copy)]
@@ -56,24 +52,16 @@ impl ViewFrame<'_> {
             )
             .show(ui, |ui| {
                 let spacing = ui.spacing().item_spacing.y;
-                let height = ((ui.available_height() - spacing * (NAV_ROWS - 1.0)) / NAV_ROWS)
+                let rows = (NAV_LINKS.len() + usize::from(can_expand)) as f32;
+                let height = ((ui.available_height() - spacing * (rows - 1.0)) / rows)
                     .clamp(20.0, NAV_ROW_HEIGHT);
                 ui.spacing_mut().interact_size.y = height;
                 if can_expand {
                     self.sidebar_toggle(ui, expanded);
                 }
-                self.add_navigation_button(ui, style);
                 for (screen, icon) in NAV_LINKS {
                     self.navigation_link(ui, screen, icon, style);
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    self.navigation_link(
-                        ui,
-                        Screen::Settings(SettingsPage::About),
-                        Icon::About,
-                        style,
-                    );
-                });
             });
     }
 
@@ -85,7 +73,7 @@ impl ViewFrame<'_> {
         };
         if nav_button(
             ui,
-            Some(icon),
+            icon,
             self.tr(label),
             NavStyle::Rail { expanded: false },
             false,
@@ -111,70 +99,21 @@ impl ViewFrame<'_> {
                 ui.spacing_mut().interact_size.y = MOBILE_BAR_HEIGHT - 8.0;
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let style = NavStyle::Bottom {
-                    width: ui.available_width() / (NAV_LINKS.len() + 2) as f32,
+                    width: ui.available_width() / NAV_LINKS.len() as f32,
                 };
                 ui.horizontal(|ui| {
-                    self.add_navigation_button(ui, style);
                     for (screen, icon) in NAV_LINKS {
                         self.navigation_link(ui, screen, icon, style);
                     }
-                    self.navigation_link(
-                        ui,
-                        Screen::Settings(SettingsPage::About),
-                        Icon::About,
-                        style,
-                    );
                 });
             });
-    }
-
-    fn add_navigation_button(&mut self, ui: &mut egui::Ui, style: NavStyle) {
-        let busy = self.snapshot.busy || self.saving_mode;
-        let icon = (!self.show_sidebar_progress()).then_some(Icon::Add);
-        let add_button = ui
-            .add_enabled_ui(!busy, |ui| {
-                nav_button(ui, icon, self.tr(Key::Add), style, false)
-            })
-            .inner
-            .on_disabled_hover_text(self.tr(Key::Working));
-        let popup = egui::Popup::menu(&add_button);
-        let popup = if matches!(style, NavStyle::Bottom { .. }) {
-            popup.align(egui::RectAlign::TOP_START)
-        } else {
-            popup
-        };
-        popup.show(|ui| self.add_menu(ui));
-    }
-
-    fn show_sidebar_progress(&self) -> bool {
-        let home_action_pending = self.view.screen == Screen::Home
-            && (self.view.subscription_refresh.is_some()
-                || self.saving_mode
-                || matches!(
-                    self.snapshot.connection,
-                    ConnectionStatus::Connecting | ConnectionStatus::Disconnecting
-                ));
-        (self.snapshot.busy || self.saving_mode)
-            && !home_action_pending
-            && self
-                .view
-                .configuration
-                .as_ref()
-                .is_none_or(|draft| draft.pending.is_none())
     }
 
     fn navigation_link(&mut self, ui: &mut egui::Ui, screen: Screen, icon: Icon, style: NavStyle) {
         let active = self.view.screen == screen
             || screen == Screen::Settings(SettingsPage::Index)
-                && matches!(self.view.screen, Screen::Settings(page) if !matches!(page, SettingsPage::Logs | SettingsPage::About));
-        let label = if matches!(style, NavStyle::Bottom { .. })
-            && screen == Screen::Settings(SettingsPage::About)
-        {
-            Key::AboutCompact
-        } else {
-            screen.key()
-        };
-        if nav_button(ui, Some(icon), self.tr(label), style, active).clicked() {
+                && matches!(self.view.screen, Screen::Settings(_));
+        if nav_button(ui, icon, self.tr(screen.key()), style, active).clicked() {
             self.view.navigate(screen);
         }
     }
@@ -203,10 +142,10 @@ impl ViewFrame<'_> {
     }
 
     fn settings_crumbs(&mut self, ui: &mut egui::Ui, page: SettingsPage) {
-        use SettingsPage::{About, Index, Logs, RoutingProfile, Subscription, SubscriptionRouting};
+        use SettingsPage::{Index, RoutingProfile, Subscription, SubscriptionRouting};
         let screen = Screen::Settings(page);
         match page {
-            Index | Logs | About => title(ui, self.tr(screen.key()), false),
+            Index => title(ui, self.tr(screen.key()), false),
             SubscriptionRouting => self.subscription_crumbs(ui),
             RoutingProfile => self.routing_profile_crumbs(ui),
             _ => {
@@ -316,7 +255,7 @@ fn title(ui: &mut egui::Ui, label: &str, current: bool) {
 
 fn nav_button(
     ui: &mut egui::Ui,
-    icon: Option<Icon>,
+    icon: Icon,
     label: &str,
     style: NavStyle,
     active: bool,
@@ -345,11 +284,7 @@ fn nav_button(
         NavStyle::Rail { expanded: false } => center,
         NavStyle::Bottom { .. } => center - egui::vec2(0.0, 7.0),
     };
-    if let Some(icon) = icon {
-        icon.paint(painter, icon_center, color);
-    } else {
-        paint_spinner(ui, icon_center, 16.0);
-    }
+    icon.paint(painter, icon_center, color);
     match style {
         NavStyle::Rail { expanded: true } => {
             painter.text(

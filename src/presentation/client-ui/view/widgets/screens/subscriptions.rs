@@ -46,15 +46,41 @@ impl<'a> ViewFrame<'a> {
     }
 
     pub(super) fn catalog_header(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new(self.tr(Key::Servers))
-                .size(26.0)
-                .strong(),
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), TOOL_SIZE),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                self.catalog_add(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(self.tr(Key::Servers))
+                                .size(26.0)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                });
+            },
         );
         ui.add_space(8.0);
         self.catalog_toolbar(ui);
         ui.add_space(8.0);
         self.error_banner(ui);
+    }
+
+    fn catalog_add(&mut self, ui: &mut egui::Ui) {
+        let enabled = !self.snapshot.busy && !self.saving_mode;
+        let button = catalog_icon_button(ui, self.tr(Key::Add), enabled)
+            .on_disabled_hover_text(self.tr(Key::Working));
+        Icon::Add.paint(
+            ui.painter(),
+            button.rect.center(),
+            ui.style().interact(&button).fg_stroke.color,
+        );
+        egui::Popup::menu(&button)
+            .align(egui::RectAlign::BOTTOM_END)
+            .show(|ui| self.add_menu(ui));
     }
 
     pub(super) fn catalog_contents(&mut self, ui: &mut egui::Ui) {
@@ -98,8 +124,6 @@ impl<'a> ViewFrame<'a> {
     }
 
     fn catalog_menu(&mut self, ui: &mut egui::Ui) {
-        self.add_menu(ui);
-        ui.separator();
         self.ping_menu_item(ui, Key::PingAll, None);
         let has_manual_profiles = self
             .snapshot
@@ -116,6 +140,7 @@ impl<'a> ViewFrame<'a> {
         if !has_manual_profiles && collapsible.peek().is_none() {
             return;
         }
+        ui.separator();
         let manual_closed = !has_manual_profiles || self.view.manual_group_collapsed;
         let all_closed = manual_closed
             && collapsible.all(|uuid| self.view.collapsed_subscriptions.contains(uuid));

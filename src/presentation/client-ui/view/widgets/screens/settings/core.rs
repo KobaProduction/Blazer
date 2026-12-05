@@ -30,7 +30,7 @@ impl ViewFrame<'_> {
                     divider(ui);
                 }
                 let label =
-                    version.map_or_else(|| name.into(), |version| format!("{name} {version}"));
+                    version.map_or_else(|| name.to_owned(), |version| format!("{name} {version}"));
                 setting_row(ui, &label, |ui| {
                     if self.core_action(ui, &status, channel, version.is_some(), ready) {
                         (core.select)(channel);

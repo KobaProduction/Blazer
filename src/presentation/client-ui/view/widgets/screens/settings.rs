@@ -143,7 +143,9 @@ impl ViewFrame<'_> {
                 self.view.desktop_settings.confirm_reset = true;
             }
         });
-        group(ui, Some(self.tr(Key::About)), |ui| {
+        group(ui, None, |ui| {
+            self.page_link(ui, Key::About, SettingsPage::About);
+            divider(ui);
             if link_row(ui, self.tr(Key::Faq)) {
                 let url = match self.view.locale {
                     Locale::Russian => "https://www.happ.su/main/ru/faq",
@@ -153,8 +155,6 @@ impl ViewFrame<'_> {
             }
             divider(ui);
             self.page_link(ui, Key::UrlSchemes, SettingsPage::UrlSchemes);
-            divider(ui);
-            self.page_link(ui, Key::About, SettingsPage::About);
         });
         self.reset_settings_dialog(ui);
     }
