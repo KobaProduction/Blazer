@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use uuid::{Uuid, Variant, Version};
+use uuid::Uuid;
 use vpn_domain::client::{ClientError, ProxyProfile, ProxyProtocol, ProxySecurity, ProxyTransport};
 use vpn_domain::client::{WebSocketEarlyData, XhttpMetadata, XhttpPacketOptions, XhttpPlacement};
 use vpn_domain::routing::RoutingProfile;
@@ -554,11 +554,9 @@ fn validate_hysteria2_credentials(
 }
 
 fn validate_user_uuid(value: &str) -> Result<(), ClientError> {
-    let uuid = Uuid::parse_str(value).map_err(|_| ClientError::InvalidInput)?;
-    if uuid.get_version() != Some(Version::Random) || uuid.get_variant() != Variant::RFC4122 {
-        return Err(ClientError::UnsupportedFeature);
-    }
-    Ok(())
+    Uuid::parse_str(value)
+        .map(|_| ())
+        .map_err(|_| ClientError::InvalidInput)
 }
 
 fn protocol(protocol: &ProxyProtocol) -> Value {
@@ -740,18 +738,17 @@ mod tests {
     }
 
     #[test]
-    fn vless_and_vmess_reject_uuid_forms_the_pinned_engine_cannot_use() {
+    fn vless_and_vmess_preserve_xray_uuid_identifiers_on_windows_and_android() {
         for protocol in ["vless", "vmess"] {
-            for (id, expected) in [
-                ("a5c41b77-fc31-4ab0-a275-1c67aa9aab31", Ok(())),
-                (
-                    "feb54431-301b-52bb-a6dd-e1e93e81bb9e",
-                    Err(ClientError::UnsupportedFeature),
-                ),
-                (
-                    "a5c41b77-fc31-4ab0-c275-1c67aa9aab31",
-                    Err(ClientError::UnsupportedFeature),
-                ),
+            for id in [
+                "a5c41b77-fc31-4ab0-a275-1c67aa9aab31",
+                "a5c41b77-fc31-1ab0-a275-1c67aa9aab31",
+                "feb54431-301b-52bb-a6dd-e1e93e81bb9e",
+                "a5c41b77-fc31-7ab0-a275-1c67aa9aab31",
+                "a5c41b77-fc31-4ab0-0275-1c67aa9aab31",
+                "a5c41b77-fc31-4ab0-c275-1c67aa9aab31",
+                "00000000-0000-0000-0000-000000000000",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
             ] {
                 let document = json!({
                     "protocol":protocol,
@@ -760,7 +757,47 @@ mod tests {
                 let profiles = SubscriptionNormalizer
                     .normalize(document.to_string().as_bytes())
                     .unwrap();
-                assert_eq!(validate(&profiles[0]), expected, "{protocol}");
+                let profile = &profiles[0];
+                assert_eq!(validate(profile), Ok(()), "{protocol}");
+                let windows: Value =
+                    serde_json::from_slice(&render(profile, 1080, None).unwrap()).unwrap();
+                assert_eq!(
+                    windows[0]["rules"][0]["client_chain"]["protocol"]["user_id"],
+                    id
+                );
+                assert_eq!(
+                    super::super::android_profile::validate_android_profile(profile, false),
+                    Ok(())
+                );
+                let android = render_android_tunnel_records(profile, 42, 1080).unwrap();
+                assert_eq!(
+                    android[0]["rules"][0]["client_chain"]["protocol"]["user_id"],
+                    id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vless_and_vmess_still_reject_malformed_uuid_identifiers() {
+        for kind in ["vless", "vmess"] {
+            let document = json!({
+                "protocol":kind,
+                "settings":{"id":"a5c41b77-fc31-4ab0-a275-1c67aa9aab31","address":"localhost","port":7443}
+            });
+            let mut profile = SubscriptionNormalizer
+                .normalize(document.to_string().as_bytes())
+                .unwrap()
+                .remove(0);
+            for id in ["", "not-a-uuid", "a5c41b77-fc31-4ab0-a275-1c67aa9aab3g"] {
+                match &mut profile.protocol {
+                    ProxyProtocol::Vless { user_uuid, .. }
+                    | ProxyProtocol::Vmess { user_uuid, .. } => {
+                        *user_uuid = vpn_domain::client::Secret::new(id);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(validate(&profile), Err(ClientError::InvalidInput));
             }
         }
     }

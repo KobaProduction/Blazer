@@ -380,10 +380,14 @@ VLESS `encryption` сохраняется из Xray JSON и URI, включая 
 `encryption=none` Vision требует TCP с TLS или REALITY. [Формат Xray VLESS](https://xtls.github.io/en/config/outbounds/vless.html),
 [контракт BlazeCore](https://github.com/ArthurKoba/BlazeCore/blob/cce97a2c4c1c3bd0a07807f37a7caf3876c79110/docs/src/content/docs/protocols/vless-encryption.md).
 
-Закреплённый BlazeCore принимает для VLESS и VMess UUIDv4 варианта RFC 4122.
-Адаптер проверяет это при импорте до изменения каталога. Текстовые
-идентификаторы Xray преобразуются в UUIDv5 по формату Xray. Их поддержка
-требует версии BlazeCore, принимающей UUIDv5.
+Адаптер Blazer принимает для VLESS и VMess UUID без ограничения версии и
+варианта, сохраняя исходные 16 байт идентификатора. Для подключения требуется
+BlazeCore с такой же проверкой: прежние выпуски ядра отклоняют UUID, отличные
+от UUIDv4 варианта RFC 4122. Исправление исходников соседнего BlazeCore само
+по себе не обновляет закреплённые выпуски Windows/Linux или библиотеку Android;
+после выпуска исправленного ядра нужно обновить каталог закреплений.
+Текстовые идентификаторы Xray, требующие преобразования в UUIDv5, пока не
+поддерживаются нормализатором Blazer.
 [Спецификация Xray UUID](https://github.com/XTLS/Xray-core/issues/158),
 [валидатор закреплённого BlazeCore](https://github.com/ArthurKoba/BlazeCore/blob/cce97a2c4c1c3bd0a07807f37a7caf3876c79110/src/uuid_util.rs).
 
