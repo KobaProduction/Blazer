@@ -1,21 +1,14 @@
 use serde_json::{Value, json};
-use vpn_domain::routing::{DnsPolicy, RouteAction, RouteRule, RouteTarget, RoutingInput};
+use vpn_domain::routing::{DnsPolicy, RouteAction, RouteRule, RouteTarget};
 
-pub(super) const PROXY_GROUP: &str = "blazer-outbound";
+pub(super) const PROXY_OUTBOUND: &str = "blazer-outbound";
 
-pub(super) fn proxy_group(proxy: Value) -> Value {
-    json!({"client_group": PROXY_GROUP, "client_chains": [{"chain": [proxy]}]})
+pub(super) fn route(target: &str) -> Value {
+    json!({"type": "route", "target": target})
 }
 
-pub(super) fn configure_listener(listener: &mut Value, routing: &RoutingInput) {
-    let mut rules: Vec<_> = routing.rules.iter().map(render_rule).collect();
-    rules.push(json!({
-        "conditions": {"any_destination": true}, "action": "allow", "client_chain": PROXY_GROUP
-    }));
-    listener["rules"] = json!(rules);
-    if let Some(server) = dns_server(&routing.dns) {
-        listener["dns"] = json!({"servers": [server]});
-    }
+pub(super) fn reject() -> Value {
+    json!({"type": "reject"})
 }
 
 pub(super) fn render_rule(rule: &RouteRule) -> Value {
@@ -24,16 +17,12 @@ pub(super) fn render_rule(rule: &RouteRule) -> Value {
         RouteTarget::DomainSuffix(name) => json!({"domain_suffix": [name]}),
         RouteTarget::Cidr(cidr) => json!({"ip_cidr": [cidr]}),
     };
-    match rule.action {
-        RouteAction::Proxy => json!({
-            "conditions": target, "action": "allow", "client_chain": PROXY_GROUP
-        }),
-        RouteAction::Direct => json!({
-            "conditions": target, "action": "allow",
-            "client_chain": {"protocol": {"type": "direct"}}
-        }),
-        RouteAction::Block => json!({"conditions": target, "action": "block"}),
-    }
+    let action = match rule.action {
+        RouteAction::Proxy => route(PROXY_OUTBOUND),
+        RouteAction::Direct => route("direct"),
+        RouteAction::Block => reject(),
+    };
+    json!({"match": target, "action": action})
 }
 
 pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
@@ -58,9 +47,10 @@ pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vpn_domain::routing::RoutingInput;
 
     #[test]
-    fn routing_preserves_rule_order_and_an_unmatched_proxy_route() {
+    fn routing_preserves_match_order_and_route_actions() {
         let policy = RoutingInput {
             title: "Route fixture".into(),
             rules: vec![
@@ -83,18 +73,15 @@ mod tests {
             ],
             dns: DnsPolicy::Automatic,
         };
-        let mut listener = json!({});
-        configure_listener(&mut listener, &policy);
+        let rules: Vec<_> = policy.rules.iter().map(render_rule).collect();
         assert_eq!(
-            listener,
-            json!({"rules": [
-                {"conditions": {"domain": ["blocked.example"]}, "action": "block"},
-                {"conditions": {"domain_suffix": ["example"]}, "action": "allow",
-                    "client_chain": {"protocol": {"type": "direct"}}},
-                {"conditions": {"ip_cidr": ["192.0.2.0/24"]}, "action": "allow", "client_chain": PROXY_GROUP},
-                {"conditions": {"ip_cidr": ["::/0"]}, "action": "block"},
-                {"conditions": {"any_destination": true}, "action": "allow", "client_chain": PROXY_GROUP}
-            ]})
+            json!(rules),
+            json!([
+                {"match": {"domain": ["blocked.example"]}, "action": {"type": "reject"}},
+                {"match": {"domain_suffix": ["example"]}, "action": {"type": "route", "target": "direct"}},
+                {"match": {"ip_cidr": ["192.0.2.0/24"]}, "action": {"type": "route", "target": PROXY_OUTBOUND}},
+                {"match": {"ip_cidr": ["::/0"]}, "action": {"type": "reject"}}
+            ])
         );
     }
 

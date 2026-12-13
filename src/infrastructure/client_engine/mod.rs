@@ -50,7 +50,7 @@ pub use android_profile::validate_android_profile;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use apple_tunnel::render_apple_tunnel;
 #[cfg(target_os = "android")]
-pub use config::{render_android_tunnel, render_android_tunnel_records};
+pub use config::{render_android_tunnel, render_android_tunnel_document};
 
 pub fn validate_profile(profile: &ProxyProfile) -> Result<(), ClientError> {
     config::validate(profile)
@@ -144,11 +144,11 @@ impl BlazeCoreProcess {
     ) -> Result<private::PrivateDirectory, ClientError> {
         #[cfg(not(target_os = "android"))]
         if let Some(prepared) = least_ping::Prepared::for_profile(profile)? {
-            let mut records: Vec<serde_json::Value> =
+            let mut configuration: serde_json::Value =
                 serde_json::from_slice(document).map_err(|_| ClientError::EngineInvalid)?;
-            prepared.decorate(&mut records)?;
+            prepared.decorate(&mut configuration)?;
             let document = Zeroizing::new(
-                serde_json::to_vec(&records).map_err(|_| ClientError::EngineInvalid)?,
+                serde_json::to_vec(&configuration).map_err(|_| ClientError::EngineInvalid)?,
             );
             let directory = self.prepare_using(spec, &document, cancel)?;
             self.pending_observer = Some(prepared);

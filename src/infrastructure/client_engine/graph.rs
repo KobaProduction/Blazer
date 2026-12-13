@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vpn_domain::client::{
     ClientError, GraphMatch, GraphNetwork, GraphOutboundKind, GraphStrategy, GraphTarget,
     ProxyGraph, ProxyProtocol, select_least_ping,
@@ -105,22 +105,34 @@ pub(super) fn configure(
     mut listener: Value,
     graph: &ProxyGraph,
     user_routing: Option<&RoutingProfile>,
-) -> Result<Vec<Value>, ClientError> {
+) -> Result<Value, ClientError> {
     validate(graph)?;
     let names = Names::new(graph);
-    let mut document = outbound_records(graph, &names)?;
-    document.extend(group_records(graph, &names)?);
-    listener["rules"] = Value::Array(render_rules(graph, user_routing, &names)?);
+    let mut document = json!({
+        "version": 1,
+        "outbounds": render_outbounds(graph, &names)?,
+        "groups": render_groups(graph, &names)?,
+    });
+    let rules = render_rules(graph, user_routing, &names)?;
     apply_dns(&mut listener, &graph.dns);
     if let Some(user_routing) = user_routing {
         apply_dns(&mut listener, &user_routing.input.dns);
     }
-    document.push(listener);
+    config::add_ingress(
+        &mut document,
+        config::MAIN_INGRESS,
+        listener,
+        rules,
+        routing::reject(),
+    );
     Ok(document)
 }
 
-fn outbound_records(graph: &ProxyGraph, names: &Names<'_>) -> Result<Vec<Value>, ClientError> {
-    let mut records = Vec::new();
+fn render_outbounds(
+    graph: &ProxyGraph,
+    names: &Names<'_>,
+) -> Result<Map<String, Value>, ClientError> {
+    let mut outbounds = Map::new();
     for outbound in &graph.outbounds {
         let chain = match &outbound.kind {
             GraphOutboundKind::Proxy(profile) => config::client_chain(profile)?,
@@ -132,12 +144,12 @@ fn outbound_records(graph: &ProxyGraph, names: &Names<'_>) -> Result<Vec<Value>,
             .get(outbound.tag.as_str())
             .ok_or(ClientError::InvalidInput)?
             .0;
-        records.push(json!({"client_group": name, "client_chain": chain}));
+        outbounds.insert(name.clone(), config::json_outbound(chain));
     }
-    Ok(records)
+    Ok(outbounds)
 }
 
-fn group_records(graph: &ProxyGraph, names: &Names<'_>) -> Result<Vec<Value>, ClientError> {
+fn render_groups(graph: &ProxyGraph, names: &Names<'_>) -> Result<Map<String, Value>, ClientError> {
     graph
         .groups
         .iter()
@@ -156,12 +168,11 @@ fn group_records(graph: &ProxyGraph, names: &Names<'_>) -> Result<Vec<Value>, Cl
                 .groups
                 .get(group.tag.as_str())
                 .ok_or(ClientError::InvalidInput)?;
-            let mut record =
-                json!({"client_group": name, "type": strategy, "client_chains": members});
+            let mut group = json!({"type": strategy, "client_chains": members});
             if let Some(initial) = initial {
-                record["default"] = json!(initial);
+                group["default"] = json!(initial);
             }
-            Ok(record)
+            Ok((name.clone(), group))
         })
         .collect()
 }
@@ -207,7 +218,7 @@ fn render_rules(
         for rule in &user.input.rules {
             let rendered = routing::render_rule(rule);
             if rule.action == RouteAction::Proxy {
-                append_provider_rules(&mut rules, graph, names, Some(&rendered["conditions"]))?;
+                append_provider_rules(&mut rules, graph, names, Some(&rendered["match"]))?;
             } else {
                 push_rule(&mut rules, rendered)?;
             }
@@ -246,12 +257,10 @@ fn push_rule(rules: &mut Vec<Value>, rule: Value) -> Result<(), ClientError> {
 }
 
 fn action(condition: Value, target: &GraphTarget, names: &Names<'_>) -> Result<Value, ClientError> {
-    Ok(match names.target(target)? {
-        Some(chain) => {
-            json!({"conditions": condition, "action": "allow", "client_chain": chain, "no_resolve": true})
-        }
-        None => json!({"conditions": condition, "action": "block", "no_resolve": true}),
-    })
+    let action = names
+        .target(target)?
+        .map_or_else(routing::reject, |target| routing::route(&target));
+    Ok(json!({"match": condition, "action": action, "no_resolve": true}))
 }
 
 fn condition(value: &GraphMatch) -> Value {

@@ -94,23 +94,30 @@ impl Prepared {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub(super) fn decorate(&self, records: &mut Vec<Value>) -> Result<(), ClientError> {
+    pub(super) fn decorate(&self, document: &mut Value) -> Result<(), ClientError> {
         let address = self.controller.ok_or(ClientError::UnsupportedFeature)?;
-        records.push(
-            json!({"clash_api_address": address.to_string(), "secret": self.secret.expose()}),
-        );
-        self.decorate_embedded(records)
+        document["management"]["listeners"]["blazer-observer"] =
+            json!({"listen": address.to_string(), "secret": self.secret.expose()});
+        self.decorate_embedded(document)
     }
 
-    pub fn decorate_embedded(&self, records: &mut Vec<Value>) -> Result<(), ClientError> {
-        for endpoint in &self.endpoints {
+    pub fn decorate_embedded(&self, document: &mut Value) -> Result<(), ClientError> {
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
             let Some(address) = endpoint.address else {
                 continue;
             };
-            let chain = graph::member_name(&self.graph, &endpoint.tag)?;
-            records.push(json!({"address": address.to_string(),
-                "protocol": {"type": "socks", "username": "observer", "password": self.secret.expose()},
-                "rules": [{"conditions": {"any_destination": true}, "action": "allow", "client_chain": chain}]}));
+            let target = graph::member_name(&self.graph, &endpoint.tag)?;
+            let listener = json!({
+                "listen": address.to_string(),
+                "protocol": {"type": "socks", "username": "observer", "password": self.secret.expose()}
+            });
+            super::config::add_ingress(
+                document,
+                &format!("blazer-observer-{index}"),
+                listener,
+                Vec::new(),
+                super::routing::route(&target),
+            );
         }
         Ok(())
     }

@@ -97,13 +97,13 @@ fn prepare(payload: &[u8]) -> Result<ObserverPreparation, i32> {
     let prepared = PreparedObservatory::for_embedded_profile(&profile)
         .map_err(|_| -6)?
         .ok_or(-6)?;
-    let mut records = request
-        .get("records")
-        .and_then(serde_json::Value::as_array)
+    let mut document = request
+        .get("configuration")
+        .filter(|value| value["version"] == 1)
         .cloned()
         .ok_or(-1)?;
-    prepared.decorate_embedded(&mut records).map_err(|_| -8)?;
-    let configuration = serde_json::to_vec(&records).map_err(|_| -8)?;
+    prepared.decorate_embedded(&mut document).map_err(|_| -8)?;
+    let configuration = serde_json::to_vec(&document).map_err(|_| -8)?;
     if configuration.len() > MAX_PAYLOAD {
         return Err(-1);
     }
@@ -252,7 +252,7 @@ mod tests {
             "observatory":{"subjectSelector":["proxy"],"probeURL":"http://check.invalid/","probeInterval":"60s","enableConcurrency":true}
         });
         serde_json::to_vec(
-            &serde_json::json!({"records":[], "observatoryProfile":source.to_string()}),
+            &serde_json::json!({"configuration":{"version": 1}, "observatoryProfile":source.to_string()}),
         )
         .unwrap()
     }
@@ -265,9 +265,12 @@ mod tests {
         assert_ne!(prepared.handle, 0);
         let records: serde_json::Value =
             serde_json::from_slice(prepared.configuration.as_ref().as_ref()).unwrap();
-        assert_eq!(records.as_array().unwrap().len(), 1);
-        assert!(records[0].get("clash_api_address").is_none());
-        assert_eq!(records[0]["protocol"]["username"], "observer");
+        assert_eq!(records["inbounds"].as_object().unwrap().len(), 1);
+        assert!(records.get("management").is_none());
+        assert_eq!(
+            records["inbounds"]["blazer-observer-0"]["protocol"]["username"],
+            "observer"
+        );
         blazer_observer_free_configuration(prepared.configuration);
         assert_eq!(blazer_observer_status(prepared.handle), 0);
         assert_eq!(blazer_observer_release_ports(prepared.handle), 0);

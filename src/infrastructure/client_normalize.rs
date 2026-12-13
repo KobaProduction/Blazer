@@ -93,11 +93,7 @@ fn parse_input<T>(
     parse_document: impl FnOnce(&str) -> Result<T, ClientError>,
 ) -> Result<T, ClientError> {
     let text = document_text(input)?;
-    if text.starts_with(['{', '['])
-        || text.contains("://")
-        || wireguard::recognizes(text)
-        || json::recognizes_native_yaml(text)
-    {
+    if text.starts_with(['{', '[']) || text.contains("://") || wireguard::recognizes(text) {
         return parse_document(text);
     }
     parse_document(document_text(&decode_base64(text)?)?)
@@ -124,9 +120,6 @@ fn parse_document(text: &str) -> Result<Vec<ProxyProfile>, ClientError> {
     }
     if text.starts_with(['{', '[']) {
         return json::parse_document(text, &mut budget);
-    }
-    if json::recognizes_native_yaml(text) {
-        return json::parse_native_yaml(text, &mut budget);
     }
     collect_link_profiles(
         text.lines().map(str::trim).filter(|line| !line.is_empty()),

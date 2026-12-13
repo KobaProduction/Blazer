@@ -219,6 +219,9 @@ ARM64; этот compile-check не заменяет сетевой тест на
 
 ## Повторение проверок
 
+Для проверки нативного графа задайте в `$coreSha256` и `$coreVersion` значения
+из метаданных выбранной сборки BlazeCore с поддержкой JSON v1.
+
 ```powershell
 $env:BLAZER_TEST_BLAZECORE_EXE = (Resolve-Path dist/windows/client/blazecore.exe).Path
 cargo test --locked --target x86_64-pc-windows-msvc -p blazer --features demo --test status routing::routing_commands_drive_localproxy_dns_and_first_match -- --ignored --exact
@@ -227,7 +230,7 @@ cargo test --locked --target x86_64-pc-windows-msvc -p vpn-domain client::graph
 cargo test --locked --target x86_64-pc-windows-msvc -p vpn-infrastructure client_store::graph
 cargo test --locked --target x86_64-pc-windows-msvc -p vpn-infrastructure client_engine::graph
 cargo test --locked --target x86_64-pc-windows-msvc -p vpn-infrastructure xray_round_robin_graph
-python scripts/probe-balancer-contract.py
+python scripts/probe-balancer-contract.py --executable $env:BLAZER_TEST_BLAZECORE_EXE --sha256 $coreSha256 --version $coreVersion
 python scripts/test-xray-balancer.py
 python scripts/test-xray-leastping.py
 # Только последовательное наблюдение и очистка на финальном пакете:

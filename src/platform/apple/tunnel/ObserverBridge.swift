@@ -4,7 +4,7 @@ import Foundation
 /// Native callbacks call the core directly and never reenter the provider queue.
 final class ObserverBridge {
     private var handle: UInt64
-    let records: [[String: Any]]
+    let configuration: [String: Any]
 
     init(payload: Data) throws {
         guard blazer_core_selector_capabilities() & 1 != 0 else {
@@ -18,12 +18,12 @@ final class ObserverBridge {
         defer { blazer_observer_free_configuration(prepared.configuration) }
         guard prepared.code == 0, prepared.handle > 0 else { throw TunnelError.observerStart }
         let data = Data(bytes: prepared.configuration.ptr, count: prepared.configuration.len)
-        guard let records = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+        guard let configuration = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             _ = blazer_observer_stop(prepared.handle)
             throw TunnelError.invalidConfiguration
         }
         self.handle = prepared.handle
-        self.records = records
+        self.configuration = configuration
     }
 
     func releasePorts() throws {

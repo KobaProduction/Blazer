@@ -40,10 +40,7 @@ mod windows {
             pick_configuration: Some(Arc::new(|title| {
                 rfd::FileDialog::new()
                     .set_title(title)
-                    .add_filter(
-                        "VPN",
-                        &["conf", "vpn", "vpnuri", "json", "yaml", "yml", "txt"],
-                    )
+                    .add_filter("VPN", &["conf", "vpn", "vpnuri", "json", "txt"])
                     .pick_file()
                     .map(read_configuration)
                     .transpose()

@@ -22,8 +22,6 @@ import threading
 import time
 
 
-VERSION = "0.3.7+gb90121c0406c"
-SHA256 = "CCA53DEC21570B841D2CBC9F414410CA5CB84F1209865296B31DCB89837E5DCF"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -124,36 +122,48 @@ def member(name):
 
 
 def config(port, controller, secret, a, b, dead):
-    def client(name, address):
-        return {"client_group": name, "client_chain": {"name": name + "-leaf", "address": address, "protocol": {"type": "socks"}}}
+    def rule(match, target=None):
+        action = {"type": "reject"} if target is None else {"type": "route", "target": target}
+        return {"match": match, "action": action, "no_resolve": True}
 
-    def rule(conditions, group=None, block=False):
-        value = {"conditions": conditions, "action": "block" if block else "allow", "no_resolve": True}
-        if group is not None:
-            value["client_chain"] = group
-        return value
-
-    return [
-        client("a", f"127.0.0.1:{a}"), client("b", f"127.0.0.1:{b}"),
-        client("dead", f"127.0.0.1:{dead}"),
-        {"client_group": "balanced", "type": "round-robin", "client_chains": [member("a"), member("b")]},
-        {"client_group": "weighted", "type": "round-robin", "client_chains": [member("a"), member("a"), member("b")]},
-        {"client_group": "manual", "type": "selector", "default": "b", "client_chains": [member("a"), member("b")]},
-        {"client_group": "automatic", "type": "url-test", "url": "http://connectivitycheck.gstatic.com/generate_204", "interval": 1, "timeout": 750, "tolerance": 0, "lazy": False, "client_chains": [member("a"), member("b")]},
-        {"client_group": "failure", "type": "round-robin", "client_chains": [member("dead"), member("b")]},
-        {"clash_api_address": f"127.0.0.1:{controller}", "secret": secret},
-        {"address": f"127.0.0.1:{port}", "protocol": {"type": "socks"}, "rules": [
-            rule({"domain": ["blocked.route.invalid"]}, block=True),
-            rule({"domain": ["first.route.invalid"]}, "a"),
-            rule({"domain": ["manual.route.invalid"]}, "manual"),
-            rule({"domain": ["auto.route.invalid"]}, "automatic"),
-            rule({"domain": ["weighted.route.invalid"]}, "weighted"),
-            rule({"domain": ["failure.route.invalid"]}, "failure"),
-            rule({"domain_suffix": ["route.invalid"]}, "b"),
-            rule({"ip_cidr": ["198.51.100.0/24"]}, "a"),
-            rule({"any_destination": True}, "balanced"),
-        ]},
-    ]
+    return {
+        "version": 1,
+        "inbounds": {"probe": {
+            "listen": f"127.0.0.1:{port}", "protocol": {"type": "socks"}, "routing": "main",
+        }},
+        "outbounds": {
+            name: {"server": f"127.0.0.1:{outbound}", "protocol": {"type": "socks"}}
+            for name, outbound in [("a", a), ("b", b), ("dead", dead)]
+        },
+        "groups": {
+            "balanced": {"type": "round-robin", "client_chains": [member("a"), member("b")]},
+            "weighted": {"type": "round-robin", "client_chains": [member("a"), member("a"), member("b")]},
+            "manual": {"type": "selector", "default": "b", "client_chains": [member("a"), member("b")]},
+            "automatic": {
+                "type": "url-test", "probe": "health", "client_chains": [member("a"), member("b")],
+            },
+            "failure": {"type": "round-robin", "client_chains": [member("dead"), member("b")]},
+        },
+        "probes": {"health": {
+            "url": "http://connectivitycheck.gstatic.com/generate_204", "interval": 1,
+            "timeout": 750, "tolerance": 0, "lazy": False,
+        }},
+        "management": {"listeners": {"controller": {"listen": f"127.0.0.1:{controller}", "secret": secret}}},
+        "routing": {"main": {
+            "rules": [
+                rule({"domain": ["blocked.route.invalid"]}),
+                rule({"domain": ["first.route.invalid"]}, "a"),
+                rule({"domain": ["manual.route.invalid"]}, "manual"),
+                rule({"domain": ["auto.route.invalid"]}, "automatic"),
+                rule({"domain": ["weighted.route.invalid"]}, "weighted"),
+                rule({"domain": ["failure.route.invalid"]}, "failure"),
+                rule({"domain_suffix": ["route.invalid"]}, "b"),
+                rule({"ip_cidr": ["198.51.100.0/24"]}, "a"),
+                rule({"any_destination": True}, "balanced"),
+            ],
+            "default": {"type": "reject"},
+        }},
+    }
 
 
 def core_check(executable, directory, document):
@@ -289,13 +299,15 @@ def check_runtime(port, controller, secret, a, b):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--executable", type=Path, default=Path("dist/windows/client/blazecore.exe"))
+    parser.add_argument("--executable", type=Path, required=True)
+    parser.add_argument("--sha256", required=True, help="SHA-256 of the approved JSON v1 build")
+    parser.add_argument("--version", required=True, help="Version displayed by the approved build")
     options = parser.parse_args()
     executable = options.executable.resolve(strict=True)
-    assert hashlib.sha256(executable.read_bytes()).hexdigest().upper() == SHA256, "core pin mismatch"
-    version = subprocess.run([str(executable), "-V"], capture_output=True, text=True,
+    assert hashlib.sha256(executable.read_bytes()).hexdigest() == options.sha256.lower(), "core pin mismatch"
+    version = subprocess.run([str(executable), "-V"], capture_output=True, text=True, check=True,
                              creationflags=NO_WINDOW, timeout=5).stdout.strip()
-    assert version == "BlazeCore " + VERSION, version
+    assert version == "BlazeCore " + options.version, version
     with tempfile.TemporaryDirectory(prefix="blazer-balancer-contract-") as temporary:
         directory = Path(temporary)
         with upstream("A", 0.005) as a, upstream("B", 0.15) as b, socket.socket() as dead:
@@ -306,9 +318,9 @@ def main():
             assert checked.returncode == 0, checked.stdout + checked.stderr
             for kind in ("random", "fallback", "failover", "leastPing", "leastLoad"):
                 invalid = json.loads(json.dumps(document))
-                invalid[3]["type"] = kind
+                invalid["groups"]["balanced"]["type"] = kind
                 assert core_check(executable, directory, invalid).returncode != 0, kind
-            print(f"PASS pinned {VERSION}: native graph check; unsupported policy names rejected")
+            print(f"PASS pinned {options.version}: native graph check; unsupported policy names rejected")
             with running_core(executable, directory, document):
                 check_runtime(port, controller, secret, a, b)
 

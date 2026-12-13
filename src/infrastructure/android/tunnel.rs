@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::client_engine::{
-    ObservatoryMonitor, PreparedObservatory, render_android_tunnel_records,
+    ObservatoryMonitor, PreparedObservatory, render_android_tunnel_document,
     validate_android_profile,
 };
 use jni::jni_str;
@@ -79,12 +79,12 @@ impl AndroidEngine {
             return Err(ClientError::EngineStart);
         }
         let mut observer = PreparedObservatory::for_embedded_profile(profile)?;
-        let mut records = render_android_tunnel_records(profile, descriptor, readiness.port())?;
+        let mut document = render_android_tunnel_document(profile, descriptor, readiness.port())?;
         if let Some(prepared) = &observer {
-            prepared.decorate_embedded(&mut records)?;
+            prepared.decorate_embedded(&mut document)?;
         }
         let config = zeroize::Zeroizing::new(
-            serde_json::to_string(&records).map_err(|_| ClientError::EngineInvalid)?,
+            serde_json::to_string(&document).map_err(|_| ClientError::EngineInvalid)?,
         );
         cancel.check()?;
         drop(reservation);

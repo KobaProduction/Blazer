@@ -39,12 +39,6 @@ fn canonicalize_protocol(value: &mut Value) -> Result<(), ClientError> {
     let Some(protocol) = value.get_mut("protocol").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    if protocol.get("type").and_then(Value::as_str) == Some("amneziawg") {
-        if !protocol.get("amnezia").is_some_and(Value::is_object) {
-            return Err(ClientError::InvalidSubscription);
-        }
-        protocol.insert("type".to_owned(), Value::from("wireguard"));
-    }
     if let Some(amnezia) = protocol.get_mut("amnezia").and_then(Value::as_object_mut) {
         for field in ["i1", "i2", "i3", "i4", "i5"] {
             if amnezia
@@ -85,12 +79,26 @@ pub(crate) fn set_wireguard_editor_source_with_limit(
         profile.port
     );
     let mut settings = to_engine(native, &profile.transport, address)?;
-    if native.kind == NativeProxyKind::AmneziaWg {
-        settings["protocol"]["type"] = Value::from("amneziawg");
+    let server = settings
+        .as_object_mut()
+        .and_then(|object| object.remove("address"))
+        .ok_or(ClientError::InvalidSubscription)?;
+    settings["server"] = server;
+    let mut document =
+        serde_json::json!({"version": 1, "outbounds": { (&profile.name): settings }});
+    if !native.dns_servers.is_empty() {
+        document["dns"]["default"]["servers"] = serde_json::json!(
+            native
+                .dns_servers
+                .iter()
+                .map(|ip| match ip {
+                    IpAddr::V4(ip) => format!("tcp://{ip}"),
+                    IpAddr::V6(ip) => format!("tcp://[{ip}]"),
+                })
+                .collect::<Vec<_>>()
+        );
     }
-    settings["name"] = Value::from(profile.name.clone());
-    settings["dns_servers"] = serde_json::json!(native.dns_servers);
-    let text = editor_json(&settings, byte_limit)?;
+    let text = editor_json(&document, byte_limit)?;
     let length = text.len();
     profile.source = Some(Secret::new(text));
     Ok(length)

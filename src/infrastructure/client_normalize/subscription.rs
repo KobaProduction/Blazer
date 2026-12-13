@@ -16,7 +16,7 @@ fn parse_document(text: &str) -> Result<NormalizedSubscription, ClientError> {
         profiles.append(super::wireguard::parse(text), true, |reason| {
             UnavailableProfile::new("", Some("wireguard"), reason)
         })?;
-    } else if text.starts_with(['{', '[']) || json::recognizes_native_yaml(text) {
+    } else if text.starts_with(['{', '[']) {
         json::append_subscription_entries(text, &mut profiles)?;
     } else {
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {

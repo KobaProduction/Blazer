@@ -55,27 +55,26 @@ fn wireguard_conf_preserves_amneziawg_3_1_fields_and_rejects_scripts() {
 }
 
 #[test]
-fn native_yaml_imports_client_group_and_rejects_listener_policies() {
-    let yaml = r#"
-- client_group: vpn
-  client_chains:
-    - address: "127.0.0.1:443"
-      protocol:
-        type: hysteria2
-        password: secret
-        hopping: {ports: "443, 8000-8003", interval_secs: 15}
-- address: "127.0.0.1:1080"
-  protocol: {type: socks}
-  rules:
-    - masks: ["0.0.0.0/0", "::/0"]
-      action: allow
-      client_chain: vpn
-"#;
-    let profile = normalize(yaml).unwrap().remove(0);
+fn native_json_imports_named_outbounds_and_rejects_listener_policies() {
+    let document = r#"{
+        "version": 1,
+        "outbounds": {"vpn": {
+            "server": "127.0.0.1:443",
+            "protocol": {"type": "hysteria2", "password": "secret",
+                "hopping": {"ports": "443, 8000-8003", "interval_secs": 15}}
+        }},
+        "groups": {"edge": {"client_chains": [{"chain": ["vpn"]}]}},
+        "inbounds": {"local": {
+            "listen": "127.0.0.1:1080", "protocol": {"type": "socks"}, "routing": "main"
+        }},
+        "routing": {"main": {"rules": [], "default": {"type": "route", "target": "edge"}}}
+    }"#;
+    let profile = normalize(document).unwrap().remove(0);
     assert_eq!(profile.protocol.name(), "Hysteria2");
+    assert_eq!(profile.name, "vpn");
     assert!(!profile.transport.has_tcp_endpoint());
     assert_eq!(
-        normalize(yaml.replace("action: allow", "action: block")),
+        normalize(document.replace("\"type\": \"route\"", "\"type\": \"reject\"")),
         Err(ClientError::UnsupportedFeature)
     );
 }
@@ -151,14 +150,15 @@ fn check_amnezia_editor_roundtrip(input: &str) {
         .remove(0);
     let mut editor: serde_json::Value =
         serde_json::from_str(imported.source.as_ref().unwrap().expose()).unwrap();
-    assert_eq!(editor["protocol"]["type"], "amneziawg");
-    assert_eq!(editor["protocol"]["amnezia"]["i1"], "<r 5>");
+    let protocol = &mut editor["outbounds"][imported.name.as_str()]["protocol"];
+    assert_eq!(protocol["type"], "wireguard");
+    assert_eq!(protocol["amnezia"]["i1"], "<r 5>");
     for unused in ["i2", "i3", "i4", "i5"] {
-        assert!(editor["protocol"]["amnezia"].get(unused).is_none());
+        assert!(protocol["amnezia"].get(unused).is_none());
     }
-    assert_eq!(editor["protocol"]["amnezia"]["random_trailers"], true);
-    editor["protocol"]["amnezia"]["random_trailers"] = serde_json::json!(false);
-    editor["dns_servers"] = serde_json::json!(["192.0.2.53"]);
+    assert_eq!(protocol["amnezia"]["random_trailers"], true);
+    protocol["amnezia"]["random_trailers"] = serde_json::json!(false);
+    editor["dns"]["default"]["servers"] = serde_json::json!(["tcp://192.0.2.53"]);
     let edited = normalize(editor.to_string()).unwrap().remove(0);
     let ProxyProtocol::Native(edited) = edited.protocol else {
         panic!("the edited profile keeps AmneziaWG");
@@ -243,10 +243,10 @@ fn wireguard_dns_limits_apply_to_conf_links_and_native_json() {
         .remove(0);
     let source = profile.source.take().unwrap();
     let mut json = json::parse_value(source.expose()).unwrap();
-    json["dns_servers"]
+    json["dns"]["default"]["servers"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::json!("2001:db8::53"));
+        .push(serde_json::json!("tcp://[2001:db8::53]"));
 
     for input in [
         invalid.clone(),
@@ -1198,11 +1198,12 @@ fn imports_xray_server_and_the_simple_blazecore_export() {
             {"tag":"block","protocol":"blackhole","settings":{}}
         ]
     }"#;
-    let blazecore = br#"[{
-        "address":"127.0.0.1:1080","protocol":{"type":"mixed"},
-        "rules":[{"action":"allow","masks":["0.0.0.0/0","::/0"],
-            "client_chain":{"address":"example.test:1081","protocol":{"type":"socks"}}}]
-    }]"#;
+    let blazecore = br#"{
+        "version": 1,
+        "outbounds": {"proxy": {"server": "example.test:1081", "protocol": {"type": "socks"}}},
+        "inbounds": {"local": {"listen": "127.0.0.1:1080", "protocol": {"type": "mixed"}, "routing": "main"}},
+        "routing": {"main": {"rules": [], "default": {"type": "route", "target": "proxy"}}}
+    }"#;
     for document in [xray.as_slice(), blazecore.as_slice()] {
         let [server]: [ProxyProfile; 1] = SubscriptionNormalizer
             .normalize(document)

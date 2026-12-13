@@ -88,56 +88,66 @@ fn least_ping_uses_a_selector_with_explicit_initial_fallback() {
         interval: std::time::Duration::from_millis(200),
         enable_concurrency: true,
     });
-    let records: Vec<Value> =
+    let document: Value =
         serde_json::from_slice(&config::render(&profile, 19080, None).unwrap()).unwrap();
-    assert_eq!(records[3]["type"], "selector");
-    assert_eq!(records[3]["default"], "blazer-graph-outbound-2");
-    assert_eq!(records[3]["client_chains"].as_array().unwrap().len(), 3);
-    assert!(
-        records
-            .iter()
-            .all(|record| record.get("clash_api_address").is_none())
-    );
+    let group = &document["groups"]["blazer-graph-group-0"];
+    assert_eq!(group["type"], "selector");
+    assert_eq!(group["default"], "blazer-graph-outbound-2");
+    assert_eq!(group["client_chains"].as_array().unwrap().len(), 3);
+    assert!(document.get("management").is_none());
 }
 
 #[test]
 fn full_graph_preserves_every_outbound_group_and_ordered_policy() {
-    let records: Vec<Value> =
+    let document: Value =
         serde_json::from_slice(&config::render(&profile(), 19080, None).unwrap()).unwrap();
-    assert_eq!(records.len(), 5);
-    assert_eq!(records[0]["client_chain"]["address"], "127.0.0.1:1081");
-    assert_eq!(records[1]["client_chain"]["address"], "127.0.0.1:1082");
-    assert_eq!(records[2]["client_chain"]["protocol"]["type"], "direct");
-    assert_eq!(records[3]["type"], "round-robin");
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["outbounds"].as_object().unwrap().len(), 3);
     assert_eq!(
-        records[3]["client_chains"],
+        document["outbounds"]["blazer-graph-outbound-0"]["server"],
+        "127.0.0.1:1081"
+    );
+    assert_eq!(
+        document["outbounds"]["blazer-graph-outbound-1"]["server"],
+        "127.0.0.1:1082"
+    );
+    assert_eq!(
+        document["outbounds"]["blazer-graph-outbound-2"]["protocol"]["type"],
+        "direct"
+    );
+    let group = &document["groups"]["blazer-graph-group-0"];
+    assert_eq!(group["type"], "round-robin");
+    assert_eq!(
+        group["client_chains"],
         json!([
             {"chain": ["blazer-graph-outbound-0"]}, {"chain": ["blazer-graph-outbound-1"]}
         ])
     );
-    let rules = records.last().unwrap()["rules"].as_array().unwrap();
-    assert_provider_rules(rules, &records[3]["client_group"]);
+    let rules = document["routing"]["blazer-ingress"]["rules"]
+        .as_array()
+        .unwrap();
+    assert_provider_rules(rules);
 }
 
-fn assert_provider_rules(rules: &[Value], group: &Value) {
+fn assert_provider_rules(rules: &[Value]) {
     assert_eq!(rules.len(), 6);
     assert_eq!(
-        rules[0]["conditions"],
+        rules[0]["match"],
         json!({"domain": ["first.route.invalid"]})
     );
     assert_eq!(
-        rules[1]["conditions"],
+        rules[1]["match"],
         json!({"domain_suffix": ["route.invalid"]})
     );
-    assert_eq!(rules[2]["client_chain"], "blazer-graph-group-0");
+    assert_eq!(rules[2]["action"]["target"], "blazer-graph-group-0");
     assert_eq!(
-        rules[3]["conditions"]["all"][1]["any"][1],
+        rules[3]["match"]["all"][1]["any"][1],
         json!({"ip_cidr": ["2001:db8::/32"]})
     );
-    assert_eq!(rules[4]["action"], "block");
-    assert!(rules[4].get("client_chain").is_none());
-    assert_eq!(rules[5]["conditions"], json!({"any_destination": true}));
-    assert_eq!(&rules[5]["client_chain"], group);
+    assert_eq!(rules[4]["action"]["type"], "reject");
+    assert!(rules[4]["action"].get("target").is_none());
+    assert_eq!(rules[5]["match"], json!({"any_destination": true}));
+    assert_eq!(rules[5]["action"]["target"], "blazer-graph-group-0");
     assert!(rules.iter().all(|rule| rule["no_resolve"] == true));
 }
 
@@ -165,26 +175,28 @@ fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
             ],
         },
     };
-    let records: Vec<Value> =
+    let document: Value =
         serde_json::from_slice(&config::render(&profile(), 19080, Some(&routing)).unwrap())
             .unwrap();
-    let listener = records.last().unwrap();
-    let rules = listener["rules"].as_array().unwrap();
+    let listener = &document["inbounds"]["blazer-ingress"];
+    let rules = document["routing"]["blazer-ingress"]["rules"]
+        .as_array()
+        .unwrap();
     assert_eq!(rules.len(), 14);
     assert_eq!(
-        rules[0]["conditions"],
+        rules[0]["match"],
         json!({"all": [{"domain_suffix": ["route.invalid"]}, {"domain": ["first.route.invalid"]}]})
     );
-    assert_eq!(rules[0]["client_chain"], "blazer-graph-outbound-0");
+    assert_eq!(rules[0]["action"]["target"], "blazer-graph-outbound-0");
     assert_eq!(
-        rules[5]["conditions"],
+        rules[5]["match"],
         json!({"domain_suffix": ["route.invalid"]})
     );
-    assert_eq!(rules[5]["client_chain"], "blazer-graph-group-0");
-    assert_eq!(rules[6]["action"], "block");
-    assert_eq!(rules[7]["client_chain"]["protocol"]["type"], "direct");
+    assert_eq!(rules[5]["action"]["target"], "blazer-graph-group-0");
+    assert_eq!(rules[6]["action"]["type"], "reject");
+    assert_eq!(rules[7]["action"]["target"], "direct");
     assert_eq!(
-        rules[8]["conditions"],
+        rules[8]["match"],
         json!({"domain": ["first.route.invalid"]})
     );
     assert_eq!(listener["dns"], json!({"servers": ["system"]}));
@@ -193,15 +205,21 @@ fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn managed_tunnel_dns_references_the_group_without_flattening_its_members() {
-    let records = super::super::managed_tunnel::document(&profile(), None).unwrap();
-    let tunnel = records.last().unwrap();
-    assert_eq!(tunnel["auto_route"], true);
+    let document = super::super::managed_tunnel::document(&profile(), None).unwrap();
+    let inbound = &document["inbounds"]["blazer-ingress"];
+    assert_eq!(inbound["tun"]["auto_route"], true);
     assert_eq!(
-        tunnel["dns"]["servers"][0]["client_chain"],
-        records[3]["client_group"]
+        inbound["dns"]["servers"][0]["client_chain"],
+        "blazer-graph-group-0"
     );
-    assert_eq!(tunnel["rules"].as_array().unwrap().len(), 6);
-    assert!(tunnel.get("protocol").is_none());
+    assert_eq!(
+        document["routing"]["blazer-ingress"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(inbound.get("protocol").is_none());
 }
 
 #[test]
@@ -230,7 +248,7 @@ fn native_blazecore_accepts_full_graph_for_proxy_and_managed_tun() {
     let directory =
         std::env::temp_dir().join(format!("blazer-graph-render-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("profile.yaml");
+    let path = directory.join("profile.json");
     let documents = [
         config::render(&profile(), 19080, None).unwrap(),
         super::super::managed_tunnel::render(&profile(), None).unwrap(),

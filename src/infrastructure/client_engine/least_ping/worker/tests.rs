@@ -71,22 +71,19 @@ fn profile() -> ProxyProfile {
 }
 
 #[test]
-fn embedded_records_do_not_require_an_http_controller_and_keep_probes_authenticated() {
+fn embedded_document_needs_no_http_controller_and_keeps_probes_authenticated() {
     let prepared = Prepared::for_embedded_profile(&profile()).unwrap().unwrap();
-    let mut records = Vec::new();
-    prepared.decorate_embedded(&mut records).unwrap();
-    assert_eq!(records.len(), 2);
-    assert!(
-        records
-            .iter()
-            .all(|record| record.get("clash_api_address").is_none())
-    );
-    for record in records {
-        assert_eq!(record["protocol"]["type"], "socks");
-        assert_eq!(record["protocol"]["username"], "observer");
-        assert!(record["protocol"]["password"].as_str().unwrap().len() >= 32);
+    let mut document = serde_json::json!({"version": 1});
+    prepared.decorate_embedded(&mut document).unwrap();
+    assert!(document.get("management").is_none());
+    let inbounds = document["inbounds"].as_object().unwrap();
+    assert_eq!(inbounds.len(), 2);
+    for inbound in inbounds.values() {
+        assert_eq!(inbound["protocol"]["type"], "socks");
+        assert_eq!(inbound["protocol"]["username"], "observer");
+        assert!(inbound["protocol"]["password"].as_str().unwrap().len() >= 32);
         assert!(
-            record["address"]
+            inbound["listen"]
                 .as_str()
                 .unwrap()
                 .starts_with("127.0.0.1:")

@@ -20,7 +20,7 @@ pub(super) const RUNTIME_EXECUTABLE: &str = "engine";
 
 pub(super) struct PrivateDirectory(pub(super) PathBuf, #[cfg(windows)] Option<File>);
 
-pub(super) const RUNTIME_PROFILE: &str = "profile.yaml";
+pub(super) const RUNTIME_PROFILE: &str = "profile.json";
 
 impl PrivateDirectory {
     pub(super) fn create(data_directory: &Path) -> Result<Self, ClientError> {

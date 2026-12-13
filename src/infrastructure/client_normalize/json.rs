@@ -18,26 +18,6 @@ pub(super) fn parse_document(
     parse_document_value(parse_value(text)?, budget)
 }
 
-pub(super) fn recognizes_native_yaml(text: &str) -> bool {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#') && *line != "---")
-        .and_then(|line| line.strip_prefix("- ").unwrap_or(line).split_once(':'))
-        .is_some_and(|(key, _)| {
-            matches!(
-                key,
-                "address" | "name" | "protocol" | "client_group" | "transport"
-            )
-        })
-}
-
-pub(super) fn parse_native_yaml(
-    text: &str,
-    budget: &mut NormalizationBudget,
-) -> Result<Vec<ProxyProfile>, ClientError> {
-    parse_document_value(parse_yaml_value(text)?, budget)
-}
-
 fn parse_document_value(
     value: Value,
     budget: &mut NormalizationBudget,
@@ -48,8 +28,6 @@ fn parse_document_value(
     let items = value
         .as_array()
         .map_or(std::slice::from_ref(&value), Vec::as_slice);
-    let groups = blazecore::expand_client_groups(items)?;
-    let items = groups.as_deref().unwrap_or(items);
     let mut profiles = Vec::new();
     for item in items {
         append_profiles(item, &mut profiles, budget)?;
@@ -65,6 +43,15 @@ fn append_profiles(
     profiles: &mut Vec<ProxyProfile>,
     budget: &mut NormalizationBudget,
 ) -> Result<(), ClientError> {
+    if blazecore::recognizes(value) {
+        for (name, outbound) in &blazecore::outbounds(value)? {
+            if profiles.len() == MAX_PROFILES {
+                return Err(ClientError::PayloadTooLarge);
+            }
+            budget.retain(blazecore::parse(value, name, outbound)?, profiles)?;
+        }
+        return Ok(());
+    }
     if let Some(outbounds) = value.get("outbounds") {
         return append_wrapped_outbounds(value, outbounds, profiles, budget);
     }
@@ -147,7 +134,6 @@ fn parse_outbound(value: &Value) -> Result<ProxyProfile, ClientError> {
     }
     let mut profile = match (value.get("protocol"), value.get("type")) {
         (Some(protocol), None) if protocol.is_string() => xray::parse_outbound(value),
-        (Some(protocol), None) if protocol.is_object() => blazecore::parse(value),
         (None, Some(_)) => sing_box::parse_outbound(value),
         (Some(_), Some(_)) => Err(ClientError::UnsupportedFeature),
         (_, None) => Err(ClientError::UnsupportedFormat),
@@ -162,22 +148,23 @@ pub(super) fn append_subscription_entries(
     text: &str,
     profiles: &mut SubscriptionProfiles,
 ) -> Result<(), ClientError> {
-    let value = if recognizes_native_yaml(text) {
-        parse_yaml_value(text)?
-    } else {
-        parse_value(text)?
-    };
+    let value = parse_value(text)?;
     let items = value
         .as_array()
         .map_or(std::slice::from_ref(&value), Vec::as_slice);
-    let groups = blazecore::expand_client_groups(items)?;
-    let items = groups.as_deref().unwrap_or(items);
     for item in items {
         if ["error", "errors", "message"]
             .iter()
             .any(|key| item.get(key).is_some())
         {
             return Err(ClientError::InvalidSubscription);
+        }
+        if blazecore::recognizes(item) {
+            for (name, outbound) in &blazecore::outbounds(item)? {
+                let profile = blazecore::parse(item, name, outbound);
+                append_normalized_outbound(outbound, Some(name), profile, profiles)?;
+            }
+            continue;
         }
         match (item.as_str(), item.get("outbounds")) {
             (Some(link), _) => profiles.append_link(link.trim())?,
@@ -515,12 +502,6 @@ fn outbound_protocol(value: &Value) -> Option<&'static str> {
 
 pub(crate) fn parse_value(input: &str) -> Result<Value, ClientError> {
     serde_json::from_str::<UniqueValue>(input)
-        .map(|value| value.0)
-        .map_err(|_| ClientError::InvalidSubscription)
-}
-
-fn parse_yaml_value(input: &str) -> Result<Value, ClientError> {
-    serde_yaml::from_str::<UniqueValue>(input)
         .map(|value| value.0)
         .map_err(|_| ClientError::InvalidSubscription)
 }

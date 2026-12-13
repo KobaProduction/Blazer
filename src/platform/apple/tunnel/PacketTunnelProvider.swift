@@ -58,15 +58,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } catch { return fail(error) }
         guard blazecore_init("off") == 0,
               let listener = ReadinessSocket(),
-              let configuration = request.configuration(readinessPort: listener.port, observedRecords: observer?.records)
+              let configuration = request.configuration(readinessPort: listener.port, observedConfiguration: observer?.configuration)
         else { return fail(TunnelError.engineStart) }
 
         listener.release()
         do { try observer?.releasePorts() } catch { return fail(error) }
         let context = Unmanaged.passRetained(packetFlow).toOpaque()
-        handle = configuration.withCString { yaml in
+        handle = configuration.withCString { json in
             blazecore_start_packet_flow(
-                yaml, protectSocket, writePacket, releaseFlow, Int(bitPattern: context)
+                json, protectSocket, writePacket, releaseFlow, Int(bitPattern: context)
             )
         }
         guard handle > 0 else { return fail(TunnelError.engineStart) }

@@ -164,11 +164,15 @@ fn start_wireguard_server(
     protocol: Value,
 ) -> OwnedChild {
     let endpoint = socket.local_addr().unwrap();
-    let file = directory.join("wireguard-server.yaml");
-    let configuration = json!([{
-        "address":endpoint.to_string(), "protocol":protocol,
-        "rules":[{"masks":["127.0.0.1/32"],"action":"allow"}]
-    }]);
+    let file = directory.join("wireguard-server.json");
+    let configuration = json!({
+        "version": 1,
+        "inbounds": {"wireguard": {"listen": endpoint.to_string(), "protocol": protocol, "routing": "main"}},
+        "routing": {"main": {
+            "rules": [{"match": "127.0.0.1/32", "action": {"type": "route", "target": "direct"}}],
+            "default": {"type": "reject"}
+        }}
+    });
     fs::write(&file, serde_json::to_vec(&configuration).unwrap()).unwrap();
     check(binary, directory, &file);
     let mut command = engine_command(binary, directory);
@@ -217,13 +221,15 @@ fn approved_blazecore_checks_native_outbound_protocol_matrix() {
 fn check_native_client_protocol(binary: &Path, directory: &Path, protocol: Value) {
     let address = "127.0.0.1:443";
     let kind = protocol["type"].as_str().unwrap().to_owned();
-    let input = json!({"address":address,"protocol":protocol}).to_string();
+    let input =
+        json!({"version": 1, "outbounds": {"fixture": {"server": address, "protocol": protocol}}})
+            .to_string();
     let profile = SubscriptionNormalizer
         .normalize(input.as_bytes())
         .unwrap_or_else(|error| panic!("import {kind}: {error:?}"))
         .remove(0);
     let rendered = config::render(&profile, 40_000, None).unwrap();
-    let file = directory.join("native-loopback.yaml");
+    let file = directory.join("native-loopback.json");
     fs::write(&file, rendered).unwrap();
     let mut command = engine_command(binary, directory);
     command.arg("check").arg(&file);
@@ -255,7 +261,7 @@ fn browser_fingerprint_survives_tcp_import_and_engine_rendering() {
             .remove(0);
         let config: Value =
             serde_json::from_slice(&config::render(&profile, 40000, None).unwrap()).unwrap();
-        let wrapper = &config[0]["rules"][0]["client_chain"]["protocol"];
+        let wrapper = &config["outbounds"]["blazer-outbound"]["protocol"];
         assert_eq!(wrapper["type"], security);
         assert_eq!(wrapper["fingerprint"], expected);
     }
@@ -401,7 +407,7 @@ fn approved_blazecore_validates_scoped_routing_and_dns_options() {
             dns: DnsPolicy::Automatic,
         },
     };
-    let input = private.0.join("routing.yaml");
+    let input = private.0.join("routing.json");
     for dns in [
         DnsPolicy::System,
         DnsPolicy::Tcp {
@@ -450,7 +456,7 @@ fn runtime_acl_excludes_parent_grants_from_the_directory_and_profile() {
         .unwrap();
 
     let runtime = private::PrivateDirectory::create(&root.0).unwrap();
-    let profile = runtime.0.join("profile.yaml");
+    let profile = runtime.0.join("profile.json");
     fs::write(&profile, "synthetic fixture").unwrap();
     let user = OwnedSid::from_string(&user_sid).unwrap();
     let system = OwnedSid::from_string(SYSTEM_SID).unwrap();
@@ -540,20 +546,14 @@ fn approved_blazecore_checks_imported_protocol_and_transport_mappings() {
         .normalize(&serde_json::to_vec(&input).unwrap())
         .expect("normalize mapped protocol/transport fixtures");
     assert_eq!(profiles.len(), 12);
-    let servers = profiles
-        .iter()
-        .zip(40_000..)
-        .map(|(profile, port)| {
-            let bytes = config::render(profile, port, None).expect("render normalized profile");
-            let [value]: [Value; 1] = serde_json::from_slice(&bytes).expect("one server");
-            value
-        })
-        .collect::<Vec<_>>();
     let root = FixtureRoot::new();
     let directory = private::PrivateDirectory::create(&root.0).expect("private check directory");
-    let file = directory.0.join("profile.yaml");
-    fs::write(&file, serde_json::to_vec(&servers).unwrap()).expect("write synthetic configuration");
-    check(&binary, &directory.0, &file);
+    let file = directory.0.join("profile.json");
+    for (profile, port) in profiles.iter().zip(40_000..) {
+        let bytes = config::render(profile, port, None).expect("render normalized profile");
+        fs::write(&file, bytes).expect("write synthetic configuration");
+        check(&binary, &directory.0, &file);
+    }
 }
 
 #[test]
@@ -943,9 +943,16 @@ fn start_loopback_server(
     reservation: TcpListener,
     protocol: Value,
 ) -> OwnedChild {
-    let file = directory.join("profile.yaml");
-    let server =
-        json!([{"address": reservation.local_addr().unwrap().to_string(), "protocol": protocol}]);
+    let file = directory.join("profile.json");
+    let server = json!({
+        "version": 1,
+        "inbounds": {"loopback": {
+            "listen": reservation.local_addr().unwrap().to_string(),
+            "protocol": protocol,
+            "routing": "main"
+        }},
+        "routing": {"main": {"rules": [], "default": {"type": "route", "target": "direct"}}}
+    });
     fs::write(&file, serde_json::to_vec(&server).unwrap())
         .expect("write protocol upstream fixture");
     check(binary, directory, &file);

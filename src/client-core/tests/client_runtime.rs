@@ -108,8 +108,11 @@ fn profile_manual_amnezia_title_and_config_survive_restart_without_new_identity(
         .source
         .as_ref()
         .expect("saved Amnezia editor source");
-    assert!(source.expose().contains("\"amneziawg\""));
-    assert!(source.expose().contains("\"dns_servers\""));
+    let editor_json = source.expose();
+    assert!(editor_json.contains(r#""version": 1"#));
+    assert!(editor_json.contains(r#""type": "wireguard""#));
+    assert!(editor_json.contains(r#""i1": "<r 5>""#));
+    assert!(editor_json.contains(r#""tcp://10.77.0.1""#));
     assert!(!format!("{restored:?}").contains("KioqKioq"));
     let updated_source = source
         .expose()
@@ -141,8 +144,9 @@ fn assert_renamed_amnezia_profile(restored: &ClientSnapshot, uuid: &str) {
     assert_eq!(restored.profiles[0].server, "127.0.0.1:51821");
     assert_eq!(restored.selected_profile_uuid.as_deref(), Some(uuid));
     let source = restored.profiles[0].source.as_ref().unwrap().expose();
-    assert!(source.contains("Renamed Amnezia"));
-    assert!(source.contains("\"dns_servers\""));
+    assert!(source.contains(r#""Renamed Amnezia": {"#));
+    assert!(source.contains(r#""server": "127.0.0.1:51821""#));
+    assert!(source.contains(r#""tcp://10.77.0.1""#));
 }
 
 #[test]

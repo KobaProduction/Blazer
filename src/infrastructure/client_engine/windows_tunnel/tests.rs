@@ -39,9 +39,9 @@ fn managed_tun_sends_selected_traffic_and_stops_under_blazer_ownership() {
     let cancel = cancellation();
     let profile = profile(port);
     let mut records = document(&profile, None).unwrap();
-    records[0]["route_address"] = json!([format!("{target}/32")]);
-    records[0]["addresses"] = json!(["192.0.2.185/30"]);
-    records[0]["auto_dns"] = json!(false);
+    records["inbounds"]["blazer-ingress"]["tun"]["route_address"] = json!([format!("{target}/32")]);
+    records["inbounds"]["blazer-ingress"]["tun"]["addresses"] = json!(["192.0.2.185/30"]);
+    records["inbounds"]["blazer-ingress"]["tun"]["auto_dns"] = json!(false);
     require_running_service().unwrap();
     let directory = engine
         .prepare(&serde_json::to_vec(&records).unwrap(), &cancel)

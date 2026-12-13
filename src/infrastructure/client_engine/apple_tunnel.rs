@@ -4,7 +4,7 @@ use vpn_domain::client::{ClientError, ProxyProfile};
 use vpn_domain::routing::RoutingProfile;
 use zeroize::Zeroizing;
 
-use super::{config, routing};
+use super::config;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MTU: u16 = 1500;
@@ -14,7 +14,7 @@ const MTU: u16 = 1500;
 struct ProviderRequest<'a> {
     endpoint: &'a str,
     mtu: u16,
-    records: Vec<Value>,
+    configuration: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     observatory_profile: Option<&'a str>,
 }
@@ -26,32 +26,12 @@ pub fn render_apple_tunnel(
     if let Some(rules) = rules {
         rules.input.validate()?;
     }
-    let chain = config::entry_chain(profile)?;
-    let dns_chain = if matches!(
-        profile.protocol,
-        vpn_domain::client::ProxyProtocol::Graph(_)
-    ) {
-        chain.clone()
-    } else {
-        json!(routing::PROXY_GROUP)
-    };
+    let dns_chain = config::entry_chain(profile)?;
     let listener = json!({
-        "device_name": "Blazer",
-        "mtu": MTU,
-        "dns_hijack": true,
+        "tun": {"device_name": "Blazer", "mtu": MTU, "dns_hijack": true},
         "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": dns_chain}]}
     });
-    let records = if !matches!(
-        profile.protocol,
-        vpn_domain::client::ProxyProtocol::Graph(_)
-    ) && rules.is_none()
-    {
-        let mut listener = listener;
-        routing::configure_listener(&mut listener, &Default::default());
-        vec![routing::proxy_group(chain), listener]
-    } else {
-        config::configure_profile_ingress(listener, profile, rules)?
-    };
+    let configuration = config::configure_profile_ingress(listener, profile, rules)?;
     let observatory_profile = if super::graph::needs_observer(profile) {
         Some(
             profile
@@ -66,7 +46,7 @@ pub fn render_apple_tunnel(
     let request = ProviderRequest {
         endpoint: &profile.host,
         mtu: MTU,
-        records,
+        configuration,
         observatory_profile,
     };
     let bytes =
@@ -96,12 +76,12 @@ mod tests {
 
         let request: Value = serde_json::from_str(source).unwrap();
         assert_eq!(request["endpoint"], "192.0.2.20");
-        let listener = &request["records"][1];
-        assert_eq!(listener["mtu"], request["mtu"]);
-        assert_eq!(listener["device_name"], "Blazer");
-        assert!(listener.get("device_fd").is_none());
-        assert!(listener.get("auto_route").is_none());
-        assert_eq!(listener["dns_hijack"], true);
+        let listener = &request["configuration"]["inbounds"]["blazer-ingress"];
+        assert_eq!(listener["tun"]["mtu"], request["mtu"]);
+        assert_eq!(listener["tun"]["device_name"], "Blazer");
+        assert!(listener["tun"].get("device_fd").is_none());
+        assert!(listener["tun"].get("auto_route").is_none());
+        assert_eq!(listener["tun"]["dns_hijack"], true);
         assert_eq!(
             listener["dns"]["servers"][0]["client_chain"],
             "blazer-outbound"
@@ -130,9 +110,10 @@ mod tests {
         };
         let bytes = render_apple_tunnel(&profile, Some(&rules)).unwrap();
         let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let listener = &request["records"][1];
-        assert_eq!(listener["rules"][0]["action"], "block");
-        assert_eq!(listener["rules"][1]["client_chain"], "blazer-outbound");
+        let listener = &request["configuration"]["inbounds"]["blazer-ingress"];
+        let policy = &request["configuration"]["routing"]["blazer-ingress"];
+        assert_eq!(policy["rules"][0]["action"]["type"], "reject");
+        assert_eq!(policy["default"]["target"], "blazer-outbound");
         assert_eq!(listener["dns"]["servers"][0], "tcp://192.0.2.53:53");
     }
 
@@ -153,16 +134,18 @@ mod tests {
             .remove(0);
         let bytes = render_apple_tunnel(&profile, None).unwrap();
         let request: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(request["records"].as_array().unwrap().len(), 4);
-        assert_eq!(request["records"][2]["type"], "selector");
-        assert_eq!(request["records"][3]["device_name"], "Blazer");
-        assert!(
-            request["records"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|record| record.get("clash_api_address").is_none())
+        let document = &request["configuration"];
+        assert_eq!(document["version"], 1);
+        assert_eq!(document["outbounds"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            document["groups"]["blazer-graph-group-0"]["type"],
+            "selector"
         );
+        assert_eq!(
+            document["inbounds"]["blazer-ingress"]["tun"]["device_name"],
+            "Blazer"
+        );
+        assert!(document.get("management").is_none());
         let restored: Value =
             serde_json::from_str(request["observatoryProfile"].as_str().unwrap()).unwrap();
         assert_eq!(restored, source);

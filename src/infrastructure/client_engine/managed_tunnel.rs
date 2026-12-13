@@ -14,7 +14,7 @@ pub(super) fn render(
 pub(super) fn document(
     profile: &ProxyProfile,
     routing: Option<&RoutingProfile>,
-) -> Result<Vec<Value>, ClientError> {
+) -> Result<Value, ClientError> {
     let chain = config::entry_chain(profile)?;
     let mut tunnel = json!({
         "auto_route": true,
@@ -22,16 +22,14 @@ pub(super) fn document(
         "mtu": 1500,
         "bootstrap_dns": ["1.1.1.1:53", "9.9.9.9:53"],
         "auto_dns": true,
-        "dns_hijack": true,
-        "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": &chain}]}
+        "dns_hijack": true
     });
-    if let Some(dns) = config::profile_dns(profile, &chain) {
-        tunnel["dns"] = dns;
-    }
     if cfg!(target_os = "linux") {
         tunnel["device_name"] = json!("blazer0");
     }
-    config::configure_profile_ingress(tunnel, profile, routing)
+    let dns = json!({"servers": [{"url": "tcp://1.1.1.1", "client_chain": chain}]});
+    let listener = json!({"tun": tunnel, "dns": dns});
+    config::configure_profile_ingress(listener, profile, routing)
 }
 
 #[cfg(test)]
@@ -59,17 +57,19 @@ mod tests {
                 dns: DnsPolicy::Automatic,
             },
         };
-        let records = document(&profile, Some(&routing)).unwrap();
-        let tun = &records[1];
+        let document = document(&profile, Some(&routing)).unwrap();
+        let inbound = &document["inbounds"]["blazer-ingress"];
+        let tun = &inbound["tun"];
+        let policy = &document["routing"]["blazer-ingress"];
         assert_eq!(tun["auto_route"], true);
         assert_eq!(tun["auto_dns"], true);
-        assert_eq!(tun["rules"][0]["action"], "block");
-        assert_eq!(tun["rules"][1]["client_chain"], records[0]["client_group"]);
+        assert_eq!(policy["rules"][0]["action"]["type"], "reject");
+        assert_eq!(policy["default"]["target"], "blazer-outbound");
         assert_eq!(
-            records[0]["client_chains"][0]["chain"][0]["address"],
+            document["outbounds"]["blazer-outbound"]["server"],
             "127.0.0.1:1080"
         );
-        assert!(tun.get("protocol").is_none());
+        assert!(inbound.get("protocol").is_none());
         if cfg!(target_os = "linux") {
             assert_eq!(tun["device_name"], "blazer0");
         } else {

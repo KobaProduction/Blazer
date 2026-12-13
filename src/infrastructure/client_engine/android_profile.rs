@@ -86,15 +86,21 @@ mod tests {
         );
         assert_eq!(validate_android_profile(&graph, true), Ok(()));
         let records =
-            super::super::config::render_android_tunnel_records(&graph, 42, 1080).unwrap();
-        let wire = &records[0]["client_chain"]["protocol"];
+            super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
+        let wire = &records["outbounds"]["blazer-graph-outbound-0"]["protocol"];
         assert_eq!(wire["session_id_placement"], "cookie");
         assert_eq!(wire["seq_key"], "X-Packet");
         assert_eq!(wire["sc_max_each_post_bytes"], "128000-256000");
         assert_eq!(wire["sc_min_posts_interval_ms"], 5);
         assert_eq!(wire["uplink_http_method"], "GET");
-        assert_eq!(records[1]["type"], "selector");
-        assert_eq!(records[2]["device_fd"], 42);
+        assert_eq!(
+            records["groups"]["blazer-graph-group-0"]["type"],
+            "selector"
+        );
+        assert_eq!(
+            records["inbounds"]["blazer-ingress"]["tun"]["device_fd"],
+            42
+        );
     }
 
     #[test]
@@ -118,8 +124,11 @@ mod tests {
             let graph = least_ping(member);
             assert_eq!(validate_android_profile(&graph, true), Ok(()));
             let records =
-                super::super::config::render_android_tunnel_records(&graph, 42, 1080).unwrap();
-            assert_eq!(records[0]["client_chain"]["protocol"], protocol);
+                super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
+            assert_eq!(
+                records["outbounds"]["blazer-graph-outbound-0"]["protocol"],
+                protocol
+            );
         }
     }
 }

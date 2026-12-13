@@ -12,7 +12,7 @@ pub(super) fn render(
     profile_routing: Option<&RoutingProfile>,
 ) -> Result<Vec<u8>, ClientError> {
     let listener = json!({
-        "address":format!("127.0.0.1:{port}"),
+        "listen":format!("127.0.0.1:{port}"),
         "protocol":{"type":"mixed"},
     });
     let document = configure_profile_ingress(listener, profile, profile_routing)?;
@@ -23,13 +23,13 @@ pub(super) fn configure_profile_ingress(
     mut listener: Value,
     profile: &ProxyProfile,
     profile_routing: Option<&RoutingProfile>,
-) -> Result<Vec<Value>, ClientError> {
+) -> Result<Value, ClientError> {
     if let ProxyProtocol::Graph(provider) = &profile.protocol {
         validate(profile)?;
         return graph::configure(listener, provider, profile_routing);
     }
     let chain = client_chain(profile)?;
-    if let Some(dns) = profile_dns(profile, &chain) {
+    if let Some(dns) = profile_dns(profile, &json!(routing::PROXY_OUTBOUND)) {
         listener["dns"] = dns;
     }
     configure_ingress(listener, chain, profile_routing)
@@ -38,23 +38,69 @@ pub(super) fn configure_profile_ingress(
 pub(super) fn entry_chain(profile: &ProxyProfile) -> Result<Value, ClientError> {
     match &profile.protocol {
         ProxyProtocol::Graph(provider) => graph::entry_chain(provider),
-        _ => client_chain(profile),
+        _ => Ok(json!(routing::PROXY_OUTBOUND)),
     }
 }
 
-pub(super) fn configure_ingress(
+pub(super) const MAIN_INGRESS: &str = "blazer-ingress";
+
+pub(super) fn json_outbound(mut client: Value) -> Value {
+    if let Some(address) = client
+        .as_object_mut()
+        .and_then(|object| object.remove("address"))
+    {
+        client["server"] = address;
+    }
+    client
+}
+
+pub(super) fn add_ingress(
+    document: &mut Value,
+    name: &str,
+    mut listener: Value,
+    rules: Vec<Value>,
+    default: Value,
+) {
+    listener["routing"] = json!(name);
+    document["inbounds"][name] = listener;
+    document["routing"][name] = json!({"rules": rules, "default": default});
+}
+
+#[cfg(any(target_os = "android", test))]
+fn add_readiness(document: &mut Value, port: u16) {
+    add_ingress(
+        document,
+        "blazer-readiness",
+        json!({"listen": format!("127.0.0.1:{port}"), "protocol": {"type": "mixed"}}),
+        Vec::new(),
+        routing::reject(),
+    );
+}
+
+fn configure_ingress(
     mut listener: Value,
     chain: Value,
     profile_routing: Option<&RoutingProfile>,
-) -> Result<Vec<Value>, ClientError> {
-    let document = if let Some(profile_routing) = profile_routing {
+) -> Result<Value, ClientError> {
+    let rules = if let Some(profile_routing) = profile_routing {
         profile_routing.input.validate()?;
-        routing::configure_listener(&mut listener, &profile_routing.input);
-        vec![routing::proxy_group(chain), listener]
+        let policy = &profile_routing.input;
+        if let Some(server) = routing::dns_server(&policy.dns) {
+            listener["dns"] = json!({"servers": [server]});
+        }
+        policy.rules.iter().map(routing::render_rule).collect()
     } else {
-        listener["rules"] = json!([forward_rule(&chain)]);
-        vec![listener]
+        Vec::new()
     };
+    let mut document =
+        json!({"version": 1, "outbounds": { (routing::PROXY_OUTBOUND): json_outbound(chain) }});
+    add_ingress(
+        &mut document,
+        MAIN_INGRESS,
+        listener,
+        rules,
+        routing::route(routing::PROXY_OUTBOUND),
+    );
     Ok(document)
 }
 
@@ -64,34 +110,24 @@ pub fn render_android_tunnel(
     device_fd: i32,
     readiness_port: u16,
 ) -> Result<String, ClientError> {
-    let document = render_android_tunnel_records(profile, device_fd, readiness_port)?;
+    let document = render_android_tunnel_document(profile, device_fd, readiness_port)?;
     serde_json::to_string(&document).map_err(|_| ClientError::EngineInvalid)
 }
 
 #[cfg(any(target_os = "android", test))]
-pub fn render_android_tunnel_records(
+pub fn render_android_tunnel_document(
     profile: &ProxyProfile,
     device_fd: i32,
     readiness_port: u16,
-) -> Result<Vec<Value>, ClientError> {
+) -> Result<Value, ClientError> {
     let chain = entry_chain(profile)?;
     let listener = json!({
-        "device_fd":device_fd,
-        "mtu":1500,
-        "dns_hijack":true,
-        "dns":{"servers":[{"url":"tcp://1.1.1.1", "client_chain":&chain}]},
+        "tun": {"device_fd": device_fd, "mtu": 1500, "dns_hijack": true},
+        "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": chain}]}
     });
     let mut document = configure_profile_ingress(listener, profile, None)?;
-    document.push(json!({
-        "address":format!("127.0.0.1:{readiness_port}"),
-        "protocol":{"type":"mixed"},
-        "rules":"block-all"
-    }));
+    add_readiness(&mut document, readiness_port);
     Ok(document)
-}
-
-fn forward_rule(chain: &Value) -> Value {
-    json!({"masks":["0.0.0.0/0","::/0"], "action":"allow", "client_chain":chain})
 }
 
 pub(super) fn client_chain(profile: &ProxyProfile) -> Result<Value, ClientError> {
@@ -762,16 +798,16 @@ mod tests {
                 let windows: Value =
                     serde_json::from_slice(&render(profile, 1080, None).unwrap()).unwrap();
                 assert_eq!(
-                    windows[0]["rules"][0]["client_chain"]["protocol"]["user_id"],
+                    windows["outbounds"][routing::PROXY_OUTBOUND]["protocol"]["user_id"],
                     id
                 );
                 assert_eq!(
                     super::super::android_profile::validate_android_profile(profile, false),
                     Ok(())
                 );
-                let android = render_android_tunnel_records(profile, 42, 1080).unwrap();
+                let android = render_android_tunnel_document(profile, 42, 1080).unwrap();
                 assert_eq!(
-                    android[0]["rules"][0]["client_chain"]["protocol"]["user_id"],
+                    android["outbounds"][routing::PROXY_OUTBOUND]["protocol"]["user_id"],
                     id
                 );
             }
