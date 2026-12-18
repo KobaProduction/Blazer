@@ -147,6 +147,9 @@ fn backend_command(intent: Intent) -> ClientCommand {
             profile_uuid,
             policy,
         },
+        Intent::SaveRuntime => ClientCommand::SaveRuntime,
+        Intent::RollbackRuntime => ClientCommand::RollbackRuntime,
+        Intent::RevertRuntime => ClientCommand::RevertRuntime,
         Intent::ReconnectRouting(pending) => ClientCommand::ReconnectRouting { pending },
         Intent::ImportProfiles { title, text } => ClientCommand::ImportText { title, text },
         Intent::RenameProfile {
@@ -235,6 +238,7 @@ mod probe_settings_tests {
             attempts: 4,
             warmup: false,
             strategy: ProbeStrategy::Median,
+            ..ProbeSettings::default()
         };
         let command = backend_command(Intent::SetProbeSettings(settings.clone()));
         assert!(

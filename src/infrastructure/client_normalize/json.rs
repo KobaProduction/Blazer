@@ -148,7 +148,10 @@ pub(super) fn append_subscription_entries(
     text: &str,
     profiles: &mut SubscriptionProfiles,
 ) -> Result<(), ClientError> {
-    let value = parse_value(text)?;
+    let mut value = parse_value(text)?;
+    if blazecore::recognizes(&value) {
+        profiles.result.routing = super::policy::take_provider(&mut value)?;
+    }
     let items = value
         .as_array()
         .map_or(std::slice::from_ref(&value), Vec::as_slice);
@@ -599,7 +602,7 @@ struct UniqueValue(Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        // Bound the expanded representation, including data reached through YAML aliases.
+        // Small JSON values can occupy much more memory in the parsed tree.
         let remaining = Cell::new(16 * vpn_application::MAX_SUBSCRIPTION_BYTES);
         UniqueVisitor(&remaining).deserialize(decoder).map(Self)
     }

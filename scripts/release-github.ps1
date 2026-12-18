@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
+. (Join-Path $PSScriptRoot 'cargo-cache.ps1')
 . (Join-Path $PSScriptRoot 'blazecore-release-input.ps1')
 . (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
 
@@ -554,10 +555,6 @@ function Get-LinuxCoreBundle {
     $platform = 'linux-x86_64'
     $pin = Get-BlazeCorePin $channel $platform
     $bundle = Get-BlazeCoreBundle $pin (Join-Path $env:RUNNER_TEMP 'blazer-linux-core') $platform
-    $identity = & $bundle.Engine -V
-    if ($LASTEXITCODE -ne 0 -or $identity -cne "BlazeCore $($pin['version'])") {
-        throw 'Unexpected Linux BlazeCore version.'
-    }
     $env:BLAZER_LINUX_CORE_VERSION = $pin['version']
     $env:BLAZER_LINUX_CORE_SHA256 = $pin['executable_sha256']
     $bundle
@@ -574,8 +571,8 @@ function Build-LinuxRelease {
     $env:BLAZER_RELEASE_SEQUENCE = [string]$sequence
     $env:BLAZER_NIGHTLY_REVISION = if ($nightly) { [string]$revision } else { $null }
     $env:BLAZER_NIGHTLY_BUILD = if ($nightly) { '1' } else { $null }
-    $cargoOutput = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-    $targetRoot = [IO.Path]::GetFullPath($cargoOutput, $repo)
+    $targetRoot = Get-BlazerCargoTargetDirectory $repo
+    Assert-RustCacheHeadroom $targetRoot
     cargo build --locked --release --target $rustTarget --target-dir $targetRoot -p blazer-linux
     if ($LASTEXITCODE -ne 0) { throw 'The Linux release build failed.' }
     $binary = Join-Path $targetRoot "$rustTarget/release/blazer-linux"

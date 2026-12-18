@@ -122,7 +122,7 @@ impl ImportHandoff {
     }
 }
 
-fn catalog_identity(path: &Path) -> io::Result<String> {
+pub(super) fn catalog_identity(path: &Path) -> io::Result<String> {
     std::fs::create_dir_all(path)?;
     let canonical = std::fs::canonicalize(path)?;
     let mut digest = Sha256::new();
@@ -165,7 +165,7 @@ fn forward(name: &str, sid: &str, session: u32, request: &WindowRequest) -> io::
     Ok(())
 }
 
-fn verify_owner(client: &PipeClient, sid: &str) -> io::Result<()> {
+pub(super) fn verify_owner(client: &PipeClient, sid: &str) -> io::Result<()> {
     let expected = OwnedSid::from_string(sid)?;
     let descriptor = ObjectSecurityDescriptor::query_kernel_object(client)?;
     if descriptor
@@ -181,7 +181,7 @@ fn verify_owner(client: &PipeClient, sid: &str) -> io::Result<()> {
     ))
 }
 
-fn session_peer(pid: u32, session: u32) -> io::Result<Process> {
+pub(super) fn session_peer(pid: u32, session: u32) -> io::Result<Process> {
     let peer = Process::open(pid, ProcessAccess::QueryLimitedAndSynchronize)?;
     if peer.session_id()? == session {
         return Ok(peer);
@@ -251,7 +251,7 @@ fn accept(server: &PipeServer, session: u32, pending: &Mutex<Pending>) -> io::Re
     Ok(())
 }
 
-fn protect(plaintext: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
+pub(super) fn protect(plaintext: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
     let ciphertext =
         encrypt_data(plaintext, Scope::User, Some(purpose)).map_err(|_| invalid_frame())?;
     if ciphertext.is_empty() || ciphertext.len() > MAX_FRAME_BYTES {
@@ -264,7 +264,7 @@ fn protect(plaintext: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn read_frame(
+pub(super) fn read_frame(
     deadline: Instant,
     mut read: impl FnMut(&mut [u8]) -> Result<usize, PipeError>,
 ) -> io::Result<Vec<u8>> {
@@ -294,7 +294,7 @@ fn read_exact(
     Ok(())
 }
 
-fn write_frame(
+pub(super) fn write_frame(
     frame: &[u8],
     deadline: Instant,
     mut write: impl FnMut(&[u8]) -> Result<(), PipeError>,
@@ -322,7 +322,7 @@ fn check_deadline(deadline: Instant) -> Result<(), PipeError> {
     Ok(())
 }
 
-fn invalid_frame() -> io::Error {
+pub(super) fn invalid_frame() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid Windows import handoff")
 }
 

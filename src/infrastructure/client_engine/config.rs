@@ -20,6 +20,16 @@ pub(super) fn render(
 }
 
 pub(super) fn configure_profile_ingress(
+    listener: Value,
+    profile: &ProxyProfile,
+    profile_routing: Option<&RoutingProfile>,
+) -> Result<Value, ClientError> {
+    let mut document = configure_routes(listener, profile, profile_routing)?;
+    routing::apply_anti_dpi(&mut document, profile_routing)?;
+    Ok(document)
+}
+
+fn configure_routes(
     mut listener: Value,
     profile: &ProxyProfile,
     profile_routing: Option<&RoutingProfile>,
@@ -33,6 +43,88 @@ pub(super) fn configure_profile_ingress(
         listener["dns"] = dns;
     }
     configure_ingress(listener, chain, profile_routing)
+}
+
+/// Different configurations of one peer are alternatives, not simultaneous sessions.
+/// Batch distinct endpoints so a subscription normally needs one check.
+pub(crate) fn network_candidates(
+    profiles: &[ProxyProfile],
+    input: Option<&vpn_domain::routing::RoutingInput>,
+) -> Result<Vec<zeroize::Zeroizing<String>>, ClientError> {
+    let mut batches = vec![Vec::new()];
+    let mut occurrences = std::collections::BTreeMap::new();
+    for profile in profiles.iter().filter(|p| p.protocol.is_wireguard()) {
+        let index = occurrences
+            .entry((&profile.host, profile.port))
+            .or_insert(0usize);
+        if *index == batches.len() {
+            batches.push(Vec::new());
+        }
+        batches[*index].push(profile);
+        *index += 1;
+    }
+    let mut documents = Vec::new();
+    for (index, batch) in batches.iter().enumerate() {
+        let policy = if index == 0 { input } else { None };
+        if let Some(json) = network_candidate(batch, policy)? {
+            documents.push(zeroize::Zeroizing::new(json));
+        }
+    }
+    Ok(documents)
+}
+
+fn network_candidate(
+    profiles: &[&ProxyProfile],
+    input: Option<&vpn_domain::routing::RoutingInput>,
+) -> Result<Option<String>, ClientError> {
+    let mut document = json!({"version":1,"outbounds":{}});
+    let mut rules = Vec::new();
+    for (index, profile) in profiles.iter().enumerate() {
+        let name = format!("wg{index}");
+        document["outbounds"][&name] = json_outbound(client_chain(profile)?);
+        rules.push(json!({"match":{"domain":[format!("wg{index}.invalid")]},"action":routing::route(&name)}));
+    }
+    if let Some(input) = input {
+        for rule in &input.rules {
+            if let vpn_domain::routing::RouteTarget::Predicate(source) = &rule.target {
+                let predicate = crate::client_normalize::policy::predicate(source)?;
+                rules.push(json!({"match":predicate, "action":routing::reject()}));
+            }
+        }
+    }
+    if let Some(input) = input.filter(|p| !p.anti_dpi.is_empty()) {
+        let policy = crate::client_normalize::policy::policy(&input.anti_dpi)?;
+        document["settings"]["anti_dpi_profiles"] = policy["anti_dpi_profiles"].clone();
+        for binding in policy["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(&policy))
+        {
+            let mut rule =
+                json!({"match":{"domain":["policy.invalid"]},"action":routing::route("direct")});
+            if binding.get("anti_dpi").is_some() || binding.get("anti_dpi_auto").is_some() {
+                for key in ["match", "anti_dpi", "anti_dpi_auto"] {
+                    if let Some(value) = binding.get(key) {
+                        rule[key] = value.clone();
+                    }
+                }
+                rules.push(rule);
+            }
+        }
+    }
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let listener = json!({"listen":"127.0.0.1:1080","protocol":{"type":"mixed"}});
+    add_ingress(
+        &mut document,
+        MAIN_INGRESS,
+        listener,
+        rules,
+        routing::reject(),
+    );
+    Ok(Some(document.to_string()))
 }
 
 pub(super) fn entry_chain(profile: &ProxyProfile) -> Result<Value, ClientError> {
@@ -88,7 +180,11 @@ fn configure_ingress(
         if let Some(server) = routing::dns_server(&policy.dns) {
             listener["dns"] = json!({"servers": [server]});
         }
-        policy.rules.iter().map(routing::render_rule).collect()
+        policy
+            .rules
+            .iter()
+            .map(routing::render_rule)
+            .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
@@ -120,12 +216,22 @@ pub fn render_android_tunnel_document(
     device_fd: i32,
     readiness_port: u16,
 ) -> Result<Value, ClientError> {
+    render_android_routed(profile, device_fd, readiness_port, None)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub fn render_android_routed(
+    profile: &ProxyProfile,
+    device_fd: i32,
+    readiness_port: u16,
+    routing: Option<&RoutingProfile>,
+) -> Result<Value, ClientError> {
     let chain = entry_chain(profile)?;
     let listener = json!({
         "tun": {"device_fd": device_fd, "mtu": 1500, "dns_hijack": true},
         "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": chain}]}
     });
-    let mut document = configure_profile_ingress(listener, profile, None)?;
+    let mut document = configure_profile_ingress(listener, profile, routing)?;
     add_readiness(&mut document, readiness_port);
     Ok(document)
 }
@@ -678,6 +784,7 @@ mod tests {
             uuid: "fixture".into(),
             revision: 1,
             input: RoutingInput {
+                anti_dpi: String::new(),
                 title: "Shared outbound".into(),
                 rules: ["one.example", "two.example"]
                     .into_iter()

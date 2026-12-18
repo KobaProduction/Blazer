@@ -20,12 +20,26 @@ pub fn help() {
     println!("  local-proxy-port <0-65535>");
     println!("  ping-settings");
     println!(
-        "  ping-settings <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
+        "  ping-settings tun <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
+    );
+    println!(
+        "  ping-settings <auto|tcp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
     );
     println!("Ping settings updates read the HTTP(S) check URL from stdin until EOF.");
     println!(
         "HTTPS probes always warm the connection before recording samples, including when cold is selected."
     );
+    println!("  runtime select <uuid> | runtime profile <active-uuid> < profile.json");
+    println!("  runtime status | runtime save | runtime rollback | runtime revert");
+    println!(
+        "  runtime anti-dpi <routing-uuid> < policy.json | runtime wireguard <active-uuid> < profile.json"
+    );
+    println!("  wireguard import < profile.conf | wireguard edit <uuid> < profile.json");
+    println!("  wireguard export <uuid> > profile.json (includes private keys)");
+    println!("  anti-dpi export <profile-uuid> > policy.json");
+    println!("  routing source <subscription-uuid> <auto|global|off>");
+    println!("  anti-dpi show <profile-uuid> | anti-dpi set <profile-uuid> < policy.json");
+    println!("  anti-dpi source <subscription-uuid> <auto|off|global|profile-uuid>");
     println!("  routing | routing show <profile-uuid>");
     println!("  routing add <title> | routing edit <profile-uuid> <title>");
     println!("  routing copy <profile-uuid> <title>");
@@ -108,12 +122,8 @@ pub fn profiles(snapshot: &ClientSnapshot) {
                 &profile.name
             };
             let protocol = profile.protocol.as_deref().unwrap_or("-");
-            let probe = profile
-                .probe_id
-                .as_ref()
-                .map_or_else(String::new, |id| format!(" probe_id={id}"));
             println!(
-                "profile_unavailable={reason} protocol={protocol} subscription={uuid} name={name:?}{probe}"
+                "profile_unavailable={reason} protocol={protocol} subscription={uuid} name={name:?}"
             );
         }
     }
@@ -186,12 +196,6 @@ pub fn settings(snapshot: &ClientSnapshot) {
 
 pub fn ping_settings(snapshot: &ClientSnapshot) {
     let settings = &snapshot.probe_settings;
-    let method = match settings.method {
-        ProbeMethod::Automatic => "auto",
-        ProbeMethod::Tcp => "tcp",
-        ProbeMethod::Icmp => "icmp",
-        ProbeMethod::Proxy => "proxy",
-    };
     let http_method = match settings.http_method {
         ProbeHttpMethod::Get => "get",
         ProbeHttpMethod::Head => "head",
@@ -202,7 +206,11 @@ pub fn ping_settings(snapshot: &ClientSnapshot) {
         ProbeStrategy::Average => "average",
         ProbeStrategy::Median => "median",
     };
-    println!("ping_method={method}");
+    println!("ping_method={}", probe_method_label(settings.method));
+    println!(
+        "ping_tun_method={}",
+        probe_method_label(settings.tun_method)
+    );
     println!("ping_http_method={http_method}");
     println!("ping_timeout_ms={}", settings.timeout_ms);
     println!("ping_warmup={}", settings.warmup);
@@ -213,6 +221,16 @@ pub fn ping_settings(snapshot: &ClientSnapshot) {
     println!("ping_attempts={}", settings.attempts);
     println!("ping_strategy={strategy}");
     println!("ping_url={}", settings.url);
+    println!("ping_icmp_target={}", settings.icmp_target);
+}
+
+fn probe_method_label(method: ProbeMethod) -> &'static str {
+    match method {
+        ProbeMethod::Automatic => "auto",
+        ProbeMethod::Tcp => "tcp",
+        ProbeMethod::Icmp => "icmp",
+        ProbeMethod::Proxy => "proxy",
+    }
 }
 
 pub fn diagnostics(snapshot: &ClientSnapshot) {
@@ -237,6 +255,9 @@ pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), Clie
             profile.uuid, profile.revision, profile.input.title
         );
         dns(&profile.input.dns);
+        if !profile.input.anti_dpi.is_empty() {
+            println!("anti_dpi={}", profile.input.anti_dpi);
+        }
         for rule in &profile.input.rules {
             let action = match rule.action {
                 RouteAction::Proxy => "proxy",
@@ -247,6 +268,7 @@ pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), Clie
                 RouteTarget::Domain(value) => ("domain", value),
                 RouteTarget::DomainSuffix(value) => ("suffix", value),
                 RouteTarget::Cidr(value) => ("cidr", value),
+                RouteTarget::Predicate(value) => ("json", value),
             };
             println!("{action} {kind} {value}");
         }
@@ -276,11 +298,12 @@ pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), Clie
     }
     for (uuid, assignment) in &routing.catalog.assignments {
         println!(
-            "routing_subscription={} profile={} enabled={} ignore_provider={}",
+            "routing_subscription={} profile={} enabled={} ignore_provider={} anti_dpi_source={}",
             uuid,
             assignment.profile_uuid.as_deref().unwrap_or("none"),
             assignment.enabled,
-            assignment.ignore_provider
+            assignment.ignore_provider,
+            assignment.anti_dpi_source.as_deref().unwrap_or("auto")
         );
     }
     Ok(())
@@ -348,14 +371,8 @@ fn probe_results(snapshot: &ClientSnapshot) {
         .profiles
         .iter()
         .map(|profile| &profile.profile_uuid);
-    let unavailable = snapshot
-        .subscriptions
-        .iter()
-        .filter_map(|item| snapshot.unavailable_profiles.get(&item.subscription_uuid))
-        .flatten()
-        .filter_map(|profile| profile.probe_id.as_ref());
     println!("probed={}", snapshot.profile_latencies.len());
-    for id in available.chain(unavailable) {
+    for id in available {
         if let Some(result) = snapshot.profile_latencies.get(id) {
             println!("profile={id} {}", probe_result(result));
         }

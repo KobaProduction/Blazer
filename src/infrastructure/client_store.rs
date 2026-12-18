@@ -338,6 +338,7 @@ enum TelemetryModeDto {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingCatalogDto {
+    providers: BTreeMap<String, RoutingProfileDto>,
     profiles: Vec<RoutingProfileDto>,
     default_profile_uuid: Option<String>,
     assignments: BTreeMap<String, RoutingAssignmentDto>,
@@ -346,6 +347,7 @@ struct RoutingCatalogDto {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingProfileDto {
+    anti_dpi: String,
     uuid: String,
     revision: u64,
     title: String,
@@ -356,6 +358,7 @@ struct RoutingProfileDto {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingAssignmentDto {
+    anti_dpi_source: Option<String>,
     profile_uuid: Option<String>,
     enabled: bool,
     ignore_provider: bool,
@@ -379,6 +382,7 @@ enum RouteTargetDto {
     Domain(String),
     DomainSuffix(String),
     Cidr(String),
+    Predicate(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -783,12 +787,18 @@ impl TelemetrySettingsDto {
 impl RoutingCatalogDto {
     fn from_catalog(catalog: &RoutingCatalog) -> Option<Self> {
         if catalog.profiles.is_empty()
+            && catalog.providers.is_empty()
             && catalog.default_profile_uuid.is_none()
             && catalog.assignments.is_empty()
         {
             return None;
         }
         Some(Self {
+            providers: catalog
+                .providers
+                .iter()
+                .map(|(id, p)| (id.clone(), RoutingProfileDto::from(p)))
+                .collect(),
             profiles: catalog
                 .profiles
                 .iter()
@@ -805,6 +815,7 @@ impl RoutingCatalogDto {
                             profile_uuid: assignment.profile_uuid.clone(),
                             enabled: assignment.enabled,
                             ignore_provider: assignment.ignore_provider,
+                            anti_dpi_source: assignment.anti_dpi_source.clone(),
                         },
                     )
                 })
@@ -814,6 +825,11 @@ impl RoutingCatalogDto {
 
     fn into_catalog(self) -> RoutingCatalog {
         RoutingCatalog {
+            providers: self
+                .providers
+                .into_iter()
+                .map(|(id, p)| (id, RoutingProfile::from(p)))
+                .collect(),
             profiles: self
                 .profiles
                 .into_iter()
@@ -830,6 +846,7 @@ impl RoutingCatalogDto {
                             profile_uuid: assignment.profile_uuid,
                             enabled: assignment.enabled,
                             ignore_provider: assignment.ignore_provider,
+                            anti_dpi_source: assignment.anti_dpi_source.clone(),
                         },
                     )
                 })
@@ -844,6 +861,7 @@ impl From<&RoutingProfile> for RoutingProfileDto {
             uuid: profile.uuid.clone(),
             revision: profile.revision,
             title: profile.input.title.clone(),
+            anti_dpi: profile.input.anti_dpi.clone(),
             rules: profile.input.rules.iter().map(RouteRuleDto::from).collect(),
             dns: DnsPolicyDto::from(&profile.input.dns),
         }
@@ -856,6 +874,7 @@ impl From<RoutingProfileDto> for RoutingProfile {
             uuid: profile.uuid,
             revision: profile.revision,
             input: RoutingInput {
+                anti_dpi: profile.anti_dpi,
                 title: profile.title,
                 rules: profile.rules.into_iter().map(RouteRule::from).collect(),
                 dns: DnsPolicy::from(profile.dns),
@@ -870,6 +889,7 @@ impl From<&RouteRule> for RouteRuleDto {
             RouteTarget::Domain(name) => RouteTargetDto::Domain(name.clone()),
             RouteTarget::DomainSuffix(name) => RouteTargetDto::DomainSuffix(name.clone()),
             RouteTarget::Cidr(cidr) => RouteTargetDto::Cidr(cidr.clone()),
+            RouteTarget::Predicate(data) => RouteTargetDto::Predicate(data.clone()),
         };
         let action = match rule.action {
             RouteAction::Proxy => RouteActionDto::Proxy,
@@ -886,6 +906,7 @@ impl From<RouteRuleDto> for RouteRule {
             RouteTargetDto::Domain(name) => RouteTarget::Domain(name),
             RouteTargetDto::DomainSuffix(name) => RouteTarget::DomainSuffix(name),
             RouteTargetDto::Cidr(cidr) => RouteTarget::Cidr(cidr),
+            RouteTargetDto::Predicate(data) => RouteTarget::Predicate(data),
         };
         let action = match rule.action {
             RouteActionDto::Proxy => RouteAction::Proxy,
@@ -1440,7 +1461,9 @@ mod compatibility_tests {
             "local_proxy_port": 0,
             "routing": {
                 "default_profile_uuid": "default",
+                "providers": {"source": {"uuid":"provider:source","revision":1,"title":"Source","rules":[],"dns":{"type":"system"},"anti_dpi":""}},
                 "profiles": [{
+                    "anti_dpi": "",
                     "uuid": "default",
                     "revision": 2,
                     "title": "Saved profile",
@@ -1453,7 +1476,7 @@ mod compatibility_tests {
                         "server_name": "dns.example", "path": "/dns-query"}
                 }],
                 "assignments": {
-                    "source": {"profile_uuid": "default", "enabled": true, "ignore_provider": true}
+                    "source": {"profile_uuid": "default", "enabled": true, "ignore_provider": true, "anti_dpi_source": "off"}
                 }
             }
         })).unwrap();

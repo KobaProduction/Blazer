@@ -295,7 +295,16 @@ function Test-AtomicJson {
     Assert-True ((Get-Content -Raw -LiteralPath $path | ConvertFrom-Json).phase -ceq 'new') 'Atomic JSON replacement did not commit.'
     [IO.File]::SetAttributes($path,[IO.FileAttributes]::ReadOnly)
     try {
-        Assert-Throws { Write-BlazerJson $path @{phase='must-not-commit'} } 'denied|access|Unauthorized|Exception calling'
+        $denied=$false
+        try {
+            Write-BlazerJson $path @{phase='must-not-commit'}
+        } catch [System.Management.Automation.MethodInvocationException] {
+            $cause=$_.Exception.InnerException
+            # File.Replace on the read-only fixture returns E_ACCESSDENIED; Windows localizes its text.
+            if ($cause -isnot [UnauthorizedAccessException] -or $cause.HResult -ne -2147024891) { throw }
+            $denied=$true
+        }
+        Assert-True $denied 'Read-only JSON replacement must fail with access denied.'
         Assert-True ((Get-Content -Raw -LiteralPath $path | ConvertFrom-Json).phase -ceq 'new') 'Failed JSON replacement destroyed previous valid JSON.'
     } finally { [IO.File]::SetAttributes($path,[IO.FileAttributes]::Normal) }
     Assert-True (@(Get-ChildItem -LiteralPath $directory -Filter '*.tmp').Count -eq 0) 'Failed atomic replacement retained a temporary file.'

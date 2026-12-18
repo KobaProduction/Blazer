@@ -3,10 +3,13 @@ mod app;
 #[cfg(target_os = "linux")]
 mod catalog;
 #[cfg(target_os = "linux")]
+mod runtime_socket;
+#[cfg(target_os = "linux")]
 mod updates;
 
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: blazer-linux [--version | --help | blazer://add/{url}]";
+const USAGE: &str =
+    "usage: blazer-linux [--version | --help | --cli runtime <command> | blazer://add/{url}]";
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,7 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(argument) = args.next() else {
         return app::run(None);
     };
-    if args.next().is_some() {
+    if argument == "--cli" && args.next().as_deref() == Some(std::ffi::OsStr::new("runtime")) {
+        return runtime_socket::command(args);
+    }
+    if argument == "--cli" || args.next().is_some() {
         return Err(USAGE.into());
     }
     match argument.to_str() {

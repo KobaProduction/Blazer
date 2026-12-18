@@ -15,9 +15,6 @@ impl ClientApplication {
     ) -> Result<(), ClientError> {
         cancel.check()?;
         let index = self.manual_profile_index(profile_uuid)?;
-        if self.active_profile_uuid() == Some(profile_uuid) {
-            return Err(ClientError::DisconnectFirst);
-        }
         if let Some(title) = title {
             Subscription::validate_title(title)?;
         }
@@ -25,6 +22,9 @@ impl ClientApplication {
             .normalize_profiles(input)?
             .try_into()
             .map_err(|_| ClientError::InvalidSubscription)?;
+        self.services
+            .engine
+            .validate_network(std::slice::from_ref(&profile), None, cancel)?;
         profile.profile_uuid = profile_uuid.to_owned();
         if let Some(title) = title {
             profile.name = title.to_owned();
@@ -82,6 +82,11 @@ impl ClientApplication {
             return Err(ClientError::PayloadTooLarge);
         }
         let profiles = self.normalize_profiles(input)?;
+        self.services.engine.validate_network(
+            &profiles,
+            None,
+            &Cancellation::new(Default::default(), 1),
+        )?;
         if profiles.is_empty() {
             return Err(ClientError::InvalidSubscription);
         }
@@ -128,9 +133,6 @@ impl ClientApplication {
     }
 
     pub fn select_profile(&mut self, profile_uuid: &str) -> Result<(), ClientError> {
-        if self.active.is_some() {
-            return Err(ClientError::DisconnectFirst);
-        }
         if !self
             .catalog
             .profiles

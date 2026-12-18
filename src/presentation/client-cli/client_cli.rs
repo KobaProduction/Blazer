@@ -80,11 +80,49 @@ fn run_action(
         Action::Settings => render::settings(&initial),
         Action::PingSettings => render::ping_settings(&initial),
         Action::Diagnostics => render::diagnostics(&initial),
+        Action::ExportWireGuard(uuid) => {
+            let item = initial
+                .profiles
+                .iter()
+                .find(|p| p.profile_uuid == uuid)
+                .ok_or(ClientError::ProfileNotFound)?;
+            if !matches!(item.protocol.as_str(), "AmneziaWG" | "WireGuard") {
+                return Err(ClientError::UnsupportedFeature);
+            }
+            println!(
+                "{}",
+                item.source
+                    .as_ref()
+                    .ok_or(ClientError::UnsupportedFeature)?
+                    .expose()
+            );
+        }
+        Action::ExportAntiDpi(uuid) => {
+            let item = initial
+                .routing
+                .catalog
+                .lookup(&uuid)
+                .ok_or(ClientError::RoutingProfileMissing)?;
+            println!("{}", item.input.anti_dpi);
+        }
         Action::Routing(uuid) => render::routing(&initial, uuid.as_deref())?,
         Action::Serve(mode) => return serve_connection(client, updates, wakeup, mode),
         Action::Execute(operation) => {
-            let (command, completion) =
-                operation.request(io::stdin().lock(), &initial.routing.catalog)?;
+            if let command::Operation::WireGuardEdit(uuid) = &operation {
+                let profile = initial
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile_uuid == *uuid)
+                    .ok_or(ClientError::ProfileNotFound)?;
+                if !matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard") {
+                    return Err(ClientError::UnsupportedFeature);
+                }
+            }
+            let (command, completion) = operation.request(
+                io::stdin().lock(),
+                &initial.routing.catalog,
+                &initial.probe_settings,
+            )?;
             let result = complete(client, updates, command)?;
             render::completion(completion, &result)?;
         }
@@ -122,17 +160,7 @@ fn wait_for_probe(
     bulk: bool,
 ) -> Result<ClientSnapshot, ClientError> {
     let initial = client.snapshot();
-    let count = if bulk {
-        initial.profiles.len()
-            + initial
-                .unavailable_profiles
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
-    } else {
-        1
-    }
-    .max(1);
+    let count = if bulk { initial.profiles.len() } else { 1 }.max(1);
     // Include warm-up, bounded cold-connection retries and process readiness.
     // WireGuard profiles can intentionally be serialized, so do not divide this
     // upper bound by the worker count.

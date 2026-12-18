@@ -7,9 +7,7 @@ use crate::view::widgets::text_edit::TextActions;
 use vpn_presentation::import;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{ErrorNotice, Intent, Removal, profile_details_hidden};
-use vpn_presentation::session::{
-    ProbeMethod, ProfileLatency, ProfileProbeState, ProfileSummary, Secret,
-};
+use vpn_presentation::session::{ProfileLatency, ProfileProbeState, ProfileSummary, Secret};
 
 impl ViewFrame<'_> {
     pub(in crate::view::widgets) fn profile_editor_dialog(&mut self, ui: &mut egui::Ui) {
@@ -126,9 +124,13 @@ impl ViewFrame<'_> {
         writable: bool,
         height: f32,
     ) {
-        let editable = writable
-            && self.snapshot.active_profile_uuid.as_ref() != Some(&draft.uuid)
-            && draft.pending.is_none();
+        let editable = writable && draft.pending.is_none();
+        if editable
+            && matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard")
+            && crate::view::widgets::network_forms::wireguard(ui, &mut draft.text, false)
+        {
+            draft.feedback = None;
+        }
         egui::ScrollArea::both()
             .max_height(height)
             .min_scrolled_height(height)
@@ -144,9 +146,6 @@ impl ViewFrame<'_> {
                     draft.feedback = None;
                 }
             });
-        if writable && self.snapshot.active_profile_uuid.as_ref() == Some(&profile.profile_uuid) {
-            ui.weak(self.tr(Key::DisconnectFirst));
-        }
     }
 
     fn profile_editor_ping(
@@ -200,6 +199,7 @@ impl ViewFrame<'_> {
                             ProfileProbeState::Finished => Key::PingFinished,
                         };
                         ui.weak(self.tr(key));
+                        use vpn_presentation::session::ProbeMethod;
                         let method = match status.method {
                             ProbeMethod::Automatic => Key::Automatic,
                             ProbeMethod::Tcp => Key::PingTcp,
@@ -271,6 +271,36 @@ impl ViewFrame<'_> {
             )
     }
 
+    fn wireguard_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        profile: &ProfileSummary,
+        draft: &ProfileEditor,
+    ) -> bool {
+        if profile_details_hidden(self.snapshot, profile)
+            || !matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard")
+            || draft.text.trim().is_empty()
+        {
+            return false;
+        }
+        if ui.button(self.tr(Key::CopyWithKeys)).clicked() {
+            ui.ctx().copy_text(draft.text.clone());
+        }
+        if !ui.button(self.tr(Key::RoutingCopyProfile)).clicked() {
+            return false;
+        }
+        let title = self
+            .message(Key::RoutingCopyTitle, &[("title", &draft.title)])
+            .to_string();
+        self.view
+            .open_configuration(super::ConfigurationKind::Configuration);
+        if let Some(copy) = &mut self.view.configuration {
+            copy.title = title;
+            copy.input.clone_from(&draft.text);
+        }
+        true
+    }
+
     fn profile_editor_footer(
         &mut self,
         ui: &mut egui::Ui,
@@ -284,7 +314,6 @@ impl ViewFrame<'_> {
         let save = writable
             && idle
             && !draft.title.trim().is_empty()
-            && (!active || !editor_source_changed(profile, draft))
             && (editor_source_changed(profile, draft) || draft.title.trim() != profile.name);
         ui.with_layout(
             egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
@@ -309,6 +338,9 @@ impl ViewFrame<'_> {
                     .clicked()
                 {
                     self.view.removal = Some(Removal::Profile(draft.uuid.clone()));
+                    return FormAction::Close;
+                }
+                if idle && self.wireguard_actions(ui, profile, draft) {
                     return FormAction::Close;
                 }
                 FormAction::None

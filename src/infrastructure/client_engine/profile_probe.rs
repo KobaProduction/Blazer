@@ -1,19 +1,24 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "android"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper_util::client::legacy::connect::HttpInfo;
-use vpn_application::client::{Cancellation, ClientEnginePort};
-use vpn_domain::client::{
-    ClientError, ConnectionMode, NativeProxyKind, ProbeHttpMethod, ProbeSettings, ProxyProfile,
-    ProxyProtocol,
-};
+use vpn_application::client::Cancellation;
+#[cfg(not(target_os = "android"))]
+use vpn_application::client::ClientEnginePort;
+use vpn_domain::client::{ClientError, ProbeHttpMethod, ProbeSettings};
+#[cfg(not(target_os = "android"))]
+use vpn_domain::client::{ConnectionMode, NativeProxyKind, ProxyProfile, ProxyProtocol};
+#[cfg(not(target_os = "android"))]
 use zeroize::Zeroizing;
 
+#[cfg(not(target_os = "android"))]
 use super::{BlazeCoreProcess, RunningConnection};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
+#[cfg(not(target_os = "android"))]
 impl BlazeCoreProcess {
     #[cfg(test)]
     pub(super) fn probe_tunnel_at(
@@ -51,7 +56,7 @@ impl BlazeCoreProcess {
         cancel.check()?;
         if self.connection == Some(RunningConnection::Tun) {
             if active.is_some_and(|active| active.profile_uuid == profile.profile_uuid) {
-                return check_request(None, settings, cancel);
+                return self.measure_probe_endpoint(settings, cancel);
             }
             // A different server cannot be measured through the active TUN:
             // starting another engine would test a nested route and can replace
@@ -61,9 +66,9 @@ impl BlazeCoreProcess {
         if let Some(active) = active {
             if reuse_active_proxy
                 && active.profile_uuid == profile.profile_uuid
-                && let Some(address) = self.connection.and_then(RunningConnection::proxy_address)
+                && self.connection.is_some()
             {
-                return check_request(Some(address), settings, cancel);
+                return self.measure_probe_endpoint(settings, cancel);
             }
             // A second WireGuard handshake for the same identity can replace the active peer's endpoint.
             if same_wireguard_identity(profile, active) {
@@ -72,16 +77,24 @@ impl BlazeCoreProcess {
         }
         let mut probe = Self::new(self.proxy_spec(), self.data_directory.clone(), 0);
         probe.start(ConnectionMode::LocalProxy, profile, 0, cancel)?;
-        let address = probe
-            .connection
-            .and_then(RunningConnection::proxy_address)
-            .ok_or(ClientError::EngineReadiness)?;
-        let result = check_request(Some(address), settings, cancel);
+        let result = probe.measure_probe_endpoint(settings, cancel);
         let stopped = probe.stop();
         result.and_then(|elapsed| stopped.map(|()| elapsed))
     }
+
+    fn measure_probe_endpoint(
+        &self,
+        settings: &ProbeSettings,
+        cancel: &Cancellation,
+    ) -> Result<Duration, ClientError> {
+        self.probe_endpoint
+            .as_ref()
+            .ok_or(ClientError::UnsupportedFeature)?
+            .measure(settings, cancel)
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 fn same_wireguard_identity(first: &ProxyProfile, second: &ProxyProfile) -> bool {
     let second_keys: Vec<_> = profile_members(second).filter_map(wireguard_key).collect();
     profile_members(first)
@@ -89,6 +102,7 @@ fn same_wireguard_identity(first: &ProxyProfile, second: &ProxyProfile) -> bool 
         .any(|key| second_keys.contains(&key))
 }
 
+#[cfg(not(target_os = "android"))]
 fn profile_members(profile: &ProxyProfile) -> impl Iterator<Item = &ProxyProfile> {
     let graph = match &profile.protocol {
         ProxyProtocol::Graph(graph) => Some(graph.as_ref()),
@@ -105,6 +119,7 @@ fn profile_members(profile: &ProxyProfile) -> impl Iterator<Item = &ProxyProfile
     }))
 }
 
+#[cfg(not(target_os = "android"))]
 fn wireguard_key(profile: &ProxyProfile) -> Option<Zeroizing<[u8; 33]>> {
     let ProxyProtocol::Native(native) = &profile.protocol else {
         return None;
@@ -127,30 +142,35 @@ fn wireguard_key(profile: &ProxyProfile) -> Option<Zeroizing<[u8; 33]>> {
     Some(key)
 }
 
-fn check_request(
-    proxy: Option<SocketAddr>,
+pub(super) fn check_request(
+    proxy_url: &str,
     settings: &ProbeSettings,
     cancel: &Cancellation,
 ) -> Result<Duration, ClientError> {
-    let mut client = reqwest::Client::builder()
-        .tls_backend_native()
+    settings.validate()?;
+    cancel.check()?;
+    let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| ClientError::Network)?;
+    let client = reqwest::Client::builder()
         .no_proxy()
+        .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(u64::from(settings.timeout_ms)));
-    if let Some(address) = proxy {
-        // The mixed listener's SOCKS transport preserves the origin HTTP/TLS
-        // connection across warm-up and measured requests. Resolve the target
-        // through the selected engine rather than the host's DNS/proxy policy.
-        let proxy = reqwest::Proxy::all(format!("socks5h://{address}"))
-            .map_err(|_| ClientError::Network)?;
-        client = client.proxy(proxy);
-    }
+    #[cfg(target_os = "android")]
+    let client = crate::client_http::android_tls(client)?;
+    #[cfg(not(target_os = "android"))]
+    let client = client.tls_backend_native();
     let client = client.build().map_err(|_| ClientError::Network)?;
+    run_probe(collect_samples(&client, settings, cancel))
+}
+
+pub(super) fn run_probe(
+    task: impl std::future::Future<Output = Result<Duration, ClientError>>,
+) -> Result<Duration, ClientError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| ClientError::Network)?;
-    let result = runtime.block_on(collect_samples(&client, settings, cancel));
+    let result = runtime.block_on(task);
     runtime.shutdown_background();
     result
 }
@@ -255,7 +275,7 @@ async fn measure_request(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests;
 
 fn network_error(error: reqwest::Error) -> ClientError {

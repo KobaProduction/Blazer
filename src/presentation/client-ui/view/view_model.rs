@@ -5,7 +5,8 @@ use vpn_presentation::localization::{Key, Locale};
 use vpn_presentation::model::{ErrorNotice, Removal, locale};
 use vpn_presentation::session::{
     ClientError, ClientEvent, ClientEventKind, ClientSnapshot, ConnectionStatus, Language,
-    ProfileSummary, RequestId, RoutingReconnect, TelemetryMode, TelemetrySettingsSummary,
+    ProfileSummary, RequestId, RoutingReconnect, RuntimeUpdateError, TelemetryMode,
+    TelemetrySettingsSummary,
 };
 
 use super::import_source::ImportSource;
@@ -177,6 +178,28 @@ pub(super) struct ConfigurationDraft {
     pub source: ImportSource,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoutingReconnectPath {
+    Direct,
+    ThroughHost,
+}
+
+impl RoutingReconnectPath {
+    pub fn can_offer(self, error: Option<&RuntimeUpdateError>) -> bool {
+        self == Self::Direct || !matches!(error, Some(RuntimeUpdateError::Rejected))
+    }
+
+    fn should_prompt(self, error: Option<&RuntimeUpdateError>) -> bool {
+        self == Self::Direct
+            || matches!(
+                error,
+                None | Some(
+                    RuntimeUpdateError::Unsupported | RuntimeUpdateError::RestartRequired(_)
+                )
+            )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RoutingReconnectPrompt {
     edit: Option<(RequestId, Option<RoutingReconnect>)>,
@@ -194,9 +217,10 @@ impl RoutingReconnectPrompt {
         }
     }
 
-    pub fn update(&mut self, snapshot: &ClientSnapshot) {
+    pub fn update(&mut self, snapshot: &ClientSnapshot, path: RoutingReconnectPath) {
         let current = snapshot.routing.pending_reconnect.as_ref();
-        if self.confirmation.as_ref() != current {
+        let error = snapshot.routing.update_error.as_ref();
+        if self.confirmation.as_ref() != current || !path.should_prompt(error) {
             self.confirmation = None;
         }
         let Some(((request, before), completed)) =
@@ -207,7 +231,11 @@ impl RoutingReconnectPrompt {
         if completed.0 < request.0 {
             return;
         }
-        if completed == *request && snapshot.last_error.is_none() && current != before.as_ref() {
+        if completed == *request
+            && snapshot.last_error.is_none()
+            && current != before.as_ref()
+            && path.should_prompt(error)
+        {
             self.confirmation = current.cloned();
         }
         self.edit = None;
@@ -405,6 +433,19 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    pub(super) fn routing_reconnect_path(&self) -> RoutingReconnectPath {
+        if self.host.request_tunnel_start.is_some() {
+            RoutingReconnectPath::ThroughHost
+        } else {
+            RoutingReconnectPath::Direct
+        }
+    }
+
+    pub(super) fn update_routing_reconnect_prompt(&mut self, snapshot: &ClientSnapshot) {
+        self.routing_reconnect
+            .update(snapshot, self.routing_reconnect_path());
+    }
+
     pub(super) fn accepts_import(&self) -> bool {
         self.configuration.is_none()
             && self.profile_editor.is_none()
@@ -666,6 +707,7 @@ mod tests {
         let mut prompt = RoutingReconnectPrompt::default();
         let mut snapshot = ClientSnapshot::default();
         let pending = RoutingReconnect {
+            settings_revision: 1,
             connection_id: "current-connection".into(),
             target: Some(RoutingSelection {
                 profile_uuid: "assigned-profile".into(),
@@ -675,18 +717,18 @@ mod tests {
         let request = RequestId(1);
         prompt.track_edit(Some(request), None);
         snapshot.routing.pending_reconnect = Some(pending.clone());
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert!(prompt.confirmation.is_none());
         snapshot.completed_request = Some(request);
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert_eq!(prompt.confirmation.take(), Some(pending.clone()));
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert!(prompt.confirmation.is_none());
 
         let unchanged = RequestId(2);
         prompt.track_edit(Some(unchanged), Some(&pending));
         snapshot.completed_request = Some(unchanged);
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert!(prompt.confirmation.is_none());
 
         let failed = RequestId(3);
@@ -697,12 +739,12 @@ mod tests {
             target: None,
             ..pending
         });
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert!(prompt.confirmation.is_none());
         assert!(!prompt.awaiting_edit());
 
         prompt.confirmation = snapshot.routing.pending_reconnect.take();
-        prompt.update(&snapshot);
+        prompt.update(&snapshot, RoutingReconnectPath::Direct);
         assert!(prompt.confirmation.is_none());
     }
 

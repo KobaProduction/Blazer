@@ -288,6 +288,7 @@ impl ViewFrame<'_> {
             ConfigurationKind::Configuration => {
                 self.form_field(ui, Key::ConfigurationName, &mut draft.title, false);
                 ui.add_space(8.0);
+                super::network_forms::wireguard(ui, &mut draft.input, true);
                 ui.label(self.tr(Key::ConfigurationText));
                 TextActions::Private.show(
                     ui,

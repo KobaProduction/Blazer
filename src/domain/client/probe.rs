@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{ClientError, TcpProbeEndpoint};
+use super::{ClientError, NativeProxyKind, ProxyProtocol, TcpProbeEndpoint};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProbeMethod {
@@ -9,6 +9,27 @@ pub enum ProbeMethod {
     Tcp,
     Icmp,
     Proxy,
+}
+
+impl ProbeMethod {
+    pub fn for_protocol(self, protocol: &ProxyProtocol) -> Self {
+        if self != Self::Automatic {
+            return self;
+        }
+        match protocol {
+            ProxyProtocol::Socks5 { .. } | ProxyProtocol::Http { .. } => Self::Tcp,
+            ProxyProtocol::Native(native)
+                if matches!(native.kind, NativeProxyKind::Socks5 | NativeProxyKind::Http) =>
+            {
+                Self::Tcp
+            }
+            _ => Self::Proxy,
+        }
+    }
+
+    pub const fn uses_http_settings(self) -> bool {
+        matches!(self, Self::Automatic | Self::Proxy)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,8 +51,10 @@ pub enum ProbeStrategy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeSettings {
     pub method: ProbeMethod,
+    pub tun_method: ProbeMethod,
     pub http_method: ProbeHttpMethod,
     pub url: String,
+    pub icmp_target: String,
     pub timeout_ms: u32,
     pub attempts: u8,
     pub warmup: bool,
@@ -41,9 +64,11 @@ pub struct ProbeSettings {
 impl Default for ProbeSettings {
     fn default() -> Self {
         Self {
-            method: ProbeMethod::Automatic,
+            method: ProbeMethod::default(),
+            tun_method: ProbeMethod::default(),
             http_method: ProbeHttpMethod::Head,
             url: "https://connectivitycheck.gstatic.com/generate_204".into(),
+            icmp_target: "1.1.1.1".into(),
             timeout_ms: 5000,
             attempts: 2,
             warmup: true,
@@ -56,7 +81,7 @@ impl ProbeSettings {
     /// HTTPS latency is measured only after its TCP/TLS connection is established.
     /// The stored preference controls optional warm-up for plain HTTP.
     pub fn http_warmup_required(&self) -> bool {
-        self.warmup || self.url.starts_with("https://")
+        self.method.uses_http_settings() && (self.warmup || self.url.starts_with("https://"))
     }
 
     pub fn validate(&self) -> Result<(), ClientError> {
@@ -79,7 +104,20 @@ impl ProbeSettings {
         {
             return Err(ClientError::InvalidUrl);
         }
-        validate_authority(authority)
+        validate_authority(authority)?;
+        self.icmp_address().map(|_| ())
+    }
+
+    pub fn icmp_address(&self) -> Result<std::net::IpAddr, ClientError> {
+        let address: std::net::IpAddr = self
+            .icmp_target
+            .parse()
+            .map_err(|_| ClientError::InvalidInput)?;
+        let address = address.to_canonical();
+        if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
+            return Err(ClientError::InvalidInput);
+        }
+        Ok(address)
     }
 
     /// Samples contain measured attempts only; callers discard warm-up work.

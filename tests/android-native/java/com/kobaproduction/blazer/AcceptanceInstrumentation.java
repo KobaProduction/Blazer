@@ -2,6 +2,9 @@ package com.kobaproduction.blazer;
 
 import android.app.Instrumentation;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Bundle;
 import com.blazecore.BlazeCoreNative;
@@ -59,36 +62,25 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             Method open = NativeSession.class.getDeclaredMethod("open", String.class, boolean.class);
             open.setAccessible(true);
             require((Boolean) open.invoke(null, directory.getAbsolutePath(), true), "isolated client session failed");
-            String configuration = new String(android.util.Base64.decode(arguments.getString("config"), android.util.Base64.DEFAULT), StandardCharsets.UTF_8);
-            long request = state("import", configuration).getLong("request");
-            awaitImported(request);
+            JSONObject imported = awaitCommand("import", decoded("config"));
+            require(imported.isNull("error") && imported.getInt("profiles") == 1, "profile import failed: " + imported);
             startVpn(context);
             long first = ClientVpnService.tunnelHandle();
             require(first > 0, "core returned an invalid generation handle");
-            awaitRoute("A");
-            try (Socket held = stream()) {
-                require(exchange(held).equals("A"), "held connection did not use A");
-                stage("fail_a");
-                awaitRoute("B");
-                require(exchange(held).equals("A"), "existing TUN stream changed outbound");
-                stage("all_dead");
-                awaitRoute("C");
-                stage("recover_a");
-                awaitRoute("A");
-                require(exchange(held).equals("A"), "recovery changed an established stream");
+            String report;
+            if ("true".equals(arguments.getString("legacyFallback"))) {
+                exerciseLegacyFallback(context, first, decoded("replacement"));
+                report = "PASS v0.31 fallback A->pending->A, same process/service/interface/FD/core session";
+            } else if (arguments.containsKey("replacement")) {
+                exerciseRuntimeConfig(context, first, decoded("replacement"));
+                report = "PASS runtimeConfig A->B->rollback A, same process/service/interface/FD/core session, held flow survived rejected edit";
+            } else {
+                exerciseLeastPing(context, first);
+                report = "PASS leastPing A->B->fallback C->A, held flow, actual TUN/JNI and stale generation";
             }
             stopVpn();
-            require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-1") == -2,
-                    "stopped generation accepted a selector mutation");
-            startVpn(context);
-            long second = ClientVpnService.tunnelHandle();
-            require(second > first, "restart did not allocate a fresh core generation");
-            require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-2") == -2,
-                    "old generation mutated the restarted session");
-            awaitRoute("A");
-            stopVpn();
             require(state("shutdown", "").optBoolean("stopped"), "isolated client shutdown failed");
-            result.putString("stream", "PASS leastPing A->B->fallback C->A, held flow, actual TUN/JNI and stale generation\n");
+            result.putString("stream", report + "\n");
             finish(0, result);
         } catch (Throwable failure) {
             try { state("disconnect", ""); } catch (Throwable ignored) {}
@@ -97,6 +89,228 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             finish(1, result);
         } finally {
             if (directory != null) deleteOwned(directory);
+        }
+    }
+
+    private String decoded(String key) {
+        byte[] bytes = android.util.Base64.decode(arguments.getString(key), android.util.Base64.DEFAULT);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private void exerciseLeastPing(Context context, long first) throws Exception {
+        awaitRoute("A");
+        try (Socket held = stream()) {
+            require(exchange(held).equals("A"), "held connection did not use A");
+            stage("fail_a");
+            awaitRoute("B");
+            require(exchange(held).equals("A"), "existing TUN stream changed outbound");
+            stage("all_dead");
+            awaitRoute("C");
+            stage("recover_a");
+            awaitRoute("A");
+            require(exchange(held).equals("A"), "recovery changed an established stream");
+        }
+        stopVpn();
+        require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-1") == -2,
+                "stopped generation accepted a selector mutation");
+        startVpn(context);
+        long second = ClientVpnService.tunnelHandle();
+        require(second > first, "restart did not allocate a fresh core generation");
+        require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-2") == -2,
+                "old generation mutated the restarted session");
+        awaitRoute("A");
+    }
+
+
+    private static final class TunnelEvidence implements AutoCloseable {
+        private final ConnectivityManager manager;
+        private final Network network;
+        private final ClientVpnService service;
+        private final android.os.ParcelFileDescriptor descriptor;
+        private final int fd;
+        private final int pid;
+        private final long handle;
+        private final String interfaceName;
+        private final java.util.concurrent.atomic.AtomicBoolean lost = new java.util.concurrent.atomic.AtomicBoolean();
+        private final ConnectivityManager.NetworkCallback callback;
+
+        TunnelEvidence(Context context, long handle) throws Exception {
+            manager = context.getSystemService(ConnectivityManager.class);
+            network = awaitVpn(manager);
+            this.handle = handle;
+            require(NativeSession.tunnelHandle() == handle, "unexpected initial core handle");
+            service = currentService();
+            descriptor = currentDescriptor(service);
+            require(descriptor.getFileDescriptor().valid(), "initial VPN descriptor is closed");
+            fd = descriptor.getFd();
+            pid = android.os.Process.myPid();
+            interfaceName = interfaceOf(manager, network);
+            callback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onLost(Network gone) {
+                    if (gone.equals(network)) lost.set(true);
+                }
+            };
+            android.net.NetworkRequest watch = new android.net.NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build();
+            manager.registerNetworkCallback(watch, callback);
+        }
+
+        void verify() throws Exception {
+            verifyVpn(manager, network);
+            require(!lost.get() && interfaceName.equals(interfaceOf(manager, network)),
+                "VPN interface was lost or replaced");
+            require(android.os.Process.myPid() == pid && NativeSession.tunnelRunning()
+                    && NativeSession.tunnelHandle() == handle,
+                "embedded core process or session changed");
+            require(currentService() == service && currentDescriptor(service) == descriptor
+                    && descriptor.getFileDescriptor().valid() && descriptor.getFd() == fd,
+                "VPN service or owned TUN descriptor changed");
+        }
+
+        @Override public void close() {
+            manager.unregisterNetworkCallback(callback);
+        }
+
+        private static String interfaceOf(ConnectivityManager manager, Network network) {
+            android.net.LinkProperties links = manager.getLinkProperties(network);
+            String name = links == null ? null : links.getInterfaceName();
+            require(name != null && !name.isEmpty(), "missing VPN interface");
+            return name;
+        }
+
+        private static ClientVpnService currentService() throws Exception {
+            java.lang.reflect.Field field = ClientVpnService.class.getDeclaredField("active");
+            field.setAccessible(true);
+            Object active = field.get(null);
+            if (active instanceof java.util.concurrent.atomic.AtomicReference<?>) {
+                active = ((java.util.concurrent.atomic.AtomicReference<?>) active).get();
+            }
+            require(active instanceof ClientVpnService, "VPN service is no longer active");
+            return (ClientVpnService) active;
+        }
+
+        private static android.os.ParcelFileDescriptor currentDescriptor(ClientVpnService service)
+                throws Exception {
+            java.lang.reflect.Field field = ClientVpnService.class.getDeclaredField("descriptor");
+            field.setAccessible(true);
+            android.os.ParcelFileDescriptor value = (android.os.ParcelFileDescriptor) field.get(service);
+            require(value != null, "VPN service does not own a TUN descriptor");
+            return value;
+        }
+    }
+
+    private static void exerciseLegacyFallback(Context context, long handle, String replacement)
+            throws Exception {
+        try (TunnelEvidence tunnel = new TunnelEvidence(context, handle)) {
+            require(NativeSession.runtimeConfig(handle, "{\"op\":\"status\"}") == null,
+                    "legacy core unexpectedly negotiates runtime configuration");
+            awaitRoute("A");
+            try (Socket held = stream()) {
+                require(exchange(held).equals("A"), "initial legacy traffic did not use A");
+                JSONObject pending = awaitCommand("profile", replacement);
+                require(pending.isNull("error") && "Connected".equals(pending.optString("connection")),
+                        "legacy fallback disconnected ordinary traffic: " + pending);
+                require(pending.getBoolean("pending_reconnect")
+                        && "Unsupported".equals(pending.optString("update_error")),
+                    "legacy core did not request reconnect without changing the route: " + pending);
+                tunnel.verify();
+                verifyTraffic(tunnel.manager, tunnel.network, "A");
+                require(exchange(held).equals("A"), "pending legacy edit disturbed the established flow");
+                JSONObject reverted = awaitCommand("rollback", "");
+                require(reverted.isNull("error"), "legacy draft rollback failed: " + reverted);
+                verifyDraft(reverted, false);
+                verifyTraffic(tunnel.manager, tunnel.network, "A");
+                tunnel.verify();
+            }
+        }
+    }
+
+    private static void exerciseRuntimeConfig(Context context, long handle, String replacement) throws Exception {
+        try (TunnelEvidence tunnel = new TunnelEvidence(context, handle)) {
+            long initial = generation(handle);
+            awaitRoute("A");
+            JSONObject changed = awaitCommand("profile", replacement);
+            require(changed.isNull("error"), "live profile edit failed: " + changed);
+            verifyDraft(changed, true);
+            long applied = generation(handle);
+            require(applied == initial + 1, "new profile did not commit exactly one generation");
+            tunnel.verify();
+
+            // A replaced outbound may retire existing flows. A rejected edit must not.
+            try (Socket held = stream()) {
+                require(exchange(held).equals("B"), "new connection did not use the edited profile");
+                rejectOwnedMtu(handle, applied);
+                tunnel.verify();
+                require(exchange(held).equals("B"), "rejected TUN change disturbed the established connection");
+                JSONObject rejected = awaitCommand("profile", "socks5://127.0.0.1:65536");
+                require(!rejected.isNull("error"), "out-of-range port was accepted");
+                require(generation(handle) == applied, "invalid profile changed the active generation");
+                verifyTraffic(tunnel.manager, tunnel.network, "B");
+                require(exchange(held).equals("B"), "rejected edit disturbed the established connection");
+                tunnel.verify();
+            }
+
+            JSONObject restored = awaitCommand("rollback", "");
+            require(restored.isNull("error"), "rollback failed: " + restored);
+            verifyDraft(restored, false);
+            require(generation(handle) == applied + 1, "rollback did not commit exactly one generation");
+            verifyTraffic(tunnel.manager, tunnel.network, "A");
+            tunnel.verify();
+        }
+    }
+
+    private static void rejectOwnedMtu(long handle, long applied) throws Exception {
+        String path = "/inbounds/blazer-ingress/tun/mtu";
+        JSONObject edit = new JSONObject().put("op", "set").put("path", path).put("value", 1400);
+        JSONObject request = new JSONObject().put("op", "patch").put("generation", applied)
+            .put("changes", new org.json.JSONArray().put(edit));
+        String raw = NativeSession.runtimeConfig(handle, request.toString());
+        require(raw != null, "TUN change did not return a bounded result");
+        JSONObject reply = new JSONObject(raw);
+        require("restart_required".equals(reply.optString("status"))
+                && path.equals(reply.getJSONArray("fields").getString(0)),
+            "OS-owned TUN field was not rejected explicitly: " + reply);
+        require(generation(handle) == applied, "rejected TUN field changed generation");
+    }
+
+    private static Network awaitVpn(ConnectivityManager manager) throws Exception {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            Network vpn = manager.getActiveNetwork();
+            NetworkCapabilities caps = vpn == null ? null : manager.getNetworkCapabilities(vpn);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return vpn;
+            Thread.sleep(40);
+        }
+        throw new AssertionError("missing Android VPN");
+    }
+
+    private static void verifyDraft(JSONObject status, boolean dirty) throws Exception {
+        require(status.getBoolean("dirty") == dirty && status.getBoolean("can_rollback") == dirty,
+                "unexpected draft state: " + status);
+        require(!status.getBoolean("pending_reconnect") && status.isNull("update_error"),
+                "profile was not applied live: " + status);
+    }
+
+    private static long generation(long handle) throws Exception {
+        require(NativeSession.tunnelHandle() == handle && NativeSession.tunnelRunning(), "core session changed");
+        String response = NativeSession.runtimeConfig(handle, "{\"op\":\"status\"}");
+        require(response != null, "runtimeConfig unavailable");
+        JSONObject status = new JSONObject(response);
+        require("ready".equals(status.getString("status")), "runtimeConfig not ready");
+        return status.getLong("generation");
+    }
+
+    private static void verifyVpn(ConnectivityManager manager, Network vpn) {
+        require(vpn.equals(manager.getActiveNetwork()) && NativeSession.tunnelRouteLossMillis() == -1,
+                "VPN network changed or lost its routes");
+    }
+
+    private static void verifyTraffic(ConnectivityManager manager, Network vpn, String expected) throws Exception {
+        verifyVpn(manager, vpn);
+        try (Socket fresh = stream()) {
+            String actual = exchange(fresh);
+            require(expected.equals(actual), "expected fresh flow on " + expected + ", got " + actual);
         }
     }
 
@@ -124,17 +338,15 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         require(observer.lossMillis() == 1000, "loss continued for one second after the last restoration");
     }
 
-    private static void awaitImported(long request) throws Exception {
+    private static JSONObject awaitCommand(String operation, String payload) throws Exception {
+        long request = state(operation, payload).getLong("request");
         long deadline = System.nanoTime() + 15_000_000_000L;
         while (System.nanoTime() < deadline) {
             JSONObject status = state("status", "");
-            if (status.optLong("completed") >= request) {
-                require(status.isNull("error") && status.optInt("profiles") == 1, "graph import failed: " + status);
-                return;
-            }
+            if (status.optLong("completed", -1) == request) return status;
             Thread.sleep(30);
         }
-        throw new AssertionError("graph import timed out");
+        throw new AssertionError(operation + " timed out");
     }
 
     private static void startVpn(Context context) throws Exception {
@@ -177,7 +389,9 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             if (count < 0) throw new AssertionError("TUN stream closed");
             received += count;
         }
-        return new String(reply, 0, 1, StandardCharsets.US_ASCII);
+        String payload = new String(reply, StandardCharsets.US_ASCII);
+        require(payload.endsWith(":PING"), "unexpected TUN reply");
+        return payload.substring(0, 1);
     }
 
     private static void awaitRoute(String expected) throws Exception {

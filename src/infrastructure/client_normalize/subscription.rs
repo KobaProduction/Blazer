@@ -34,7 +34,7 @@ fn parse_document(text: &str) -> Result<NormalizedSubscription, ClientError> {
 
 #[derive(Default)]
 pub(super) struct SubscriptionProfiles {
-    result: NormalizedSubscription,
+    pub(super) result: NormalizedSubscription,
     has_candidate: bool,
     budget: NormalizationBudget,
 }

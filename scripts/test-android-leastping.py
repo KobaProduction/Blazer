@@ -1,8 +1,10 @@
-"""Real Android VPN/JNI leastPing acceptance on the isolated Blazer_API_35 AVD.
+"""Real Android VPN/JNI acceptance on the isolated Blazer_API_35 AVD.
 
-Requires a local debug APK built with build-android.ps1 -Acceptance and a trusted
-selector-capable BlazeCore bundle. Installs only on the named emulator, imports
-into an isolated catalog, and forwards loopback fixture ports through adb reverse.
+Default: leastPing via a selector-capable -Acceptance APK.
+--runtime-config: replace a live SOCKS profile and roll it back with a
+build-android.ps1 -Acceptance -WorkspaceCore -Abi x86_64 APK.
+--legacy-fallback: verify ordinary v0.31 keeps A until explicit reconnect.
+All scenarios use an isolated catalog and adb reverse to loopback fixtures.
 """
 
 import argparse
@@ -19,7 +21,8 @@ import time
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-PACKAGE = "com.kobaproduction.blazer"
+PACKAGE = "com.kobaproduction.blazer.acceptance"
+RUNNER = PACKAGE + "/com.kobaproduction.blazer.AcceptanceInstrumentation"
 spec = importlib.util.spec_from_file_location(
     "blazer_native_fixtures", Path(__file__).with_name("probe-balancer-contract.py")
 )
@@ -56,21 +59,38 @@ def adb_tool(options, *arguments, timeout=30, check=True):
 
 
 def require_isolated_avd(options):
-    assert options.serial.startswith("emulator-"), "physical Android devices are excluded"
-    assert adb_tool(options, "shell", "getprop", "ro.kernel.qemu") == "1", "target is not an emulator"
-    name = adb_tool(options, "emu", "avd", "name").splitlines()[0]
-    assert name == "Blazer_API_35", f"unexpected AVD: {name}"
+    if not re.fullmatch(r"emulator-[0-9]+", options.serial):
+        raise SystemExit("physical Android devices are excluded")
+    name = adb_tool(options, "emu", "avd", "name").splitlines()
+    if not name or name[0] != "Blazer_API_35":
+        raise SystemExit("expected the isolated Blazer_API_35 AVD")
+    if adb_tool(options, "shell", "getprop", "ro.kernel.qemu") != "1":
+        raise SystemExit("target is not an emulator")
     deadline = time.monotonic() + 120
     while adb_tool(options, "shell", "getprop", "sys.boot_completed") != "1":
         assert time.monotonic() < deadline, "AVD boot timed out"
         time.sleep(1)
 
 
-def instrument(options, configuration, a, b):
-    encoded = base64.b64encode(json.dumps(configuration).encode()).decode()
+def encoded_argument(name: str, value: str) -> list[str]:
+    return ["-e", name, base64.b64encode(value.encode()).decode("ascii")]
+
+
+def instrument(options, a, b, c):
+    if options.runtime_config or options.legacy_fallback:
+        args = encoded_argument("config", f"socks5://127.0.0.1:{a.server_address[1]}#A")
+        args += encoded_argument("replacement", f"socks5://127.0.0.1:{b.server_address[1]}#B")
+        if options.legacy_fallback:
+            args += ["-e", "legacyFallback", "true"]
+            expected = "PASS v0.31 fallback A->pending->A, same process/service/interface/FD/core session"
+        else:
+            expected = "PASS runtimeConfig A->B->rollback A, same process/service/interface/FD/core session"
+    else:
+        args = encoded_argument("config", json.dumps(document(a, b, c)))
+        expected = "PASS leastPing A->B->fallback C->A"
     process = subprocess.Popen(
         [str(options.adb), "-s", options.serial, "shell", "am", "instrument", "-w", "-r",
-         "-e", "config", encoded, PACKAGE + "/.AcceptanceInstrumentation"],
+         *args, RUNNER],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         creationflags=NO_WINDOW,
     )
@@ -105,7 +125,7 @@ def instrument(options, configuration, a, b):
             raise AssertionError("Android native acceptance timed out")
         assert process.wait(timeout=5) == 0, "adb instrumentation process failed"
         output = "\n".join(observed)
-        assert "PASS leastPing A->B->fallback C->A" in output, output
+        assert expected in output, output
         assert "INSTRUMENTATION_CODE: 0" in output, output
     finally:
         if process.poll() is None:
@@ -118,9 +138,14 @@ def instrument(options, configuration, a, b):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", type=Path, default=Path(os.environ.get("ANDROID_HOME", "")) / "platform-tools/adb.exe")
-    parser.add_argument("--serial", default="emulator-5556")
+    parser.add_argument("--serial", required=True, help="explicit emulator serial, e.g. emulator-5556")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--runtime-config", action="store_true", help="test hot replacement and rollback")
+    scenario.add_argument("--legacy-fallback", action="store_true", help="verify a v0.31 core keeps the old route")
     parser.add_argument("--apk", type=Path, default=Path("target/android/acceptance/blazer-acceptance.apk"))
     options = parser.parse_args()
+    if not __debug__:
+        parser.error("run without -O: fixture assertions are required")
     options.adb = options.adb.resolve(strict=True)
     apk = options.apk.resolve(strict=True)
     require_isolated_avd(options)
@@ -132,16 +157,23 @@ def main():
         adb_tool(options, "shell", "cmd", "appops", "set", PACKAGE, "ACTIVATE_VPN", "allow")
         adb_tool(options, "shell", "am", "force-stop", PACKAGE)
         with fixtures.upstream("A", 0.005) as a, fixtures.upstream("B", 0.150) as b, fixtures.upstream("C", 0) as c:
-            for server in (a, b, c):
+            servers = (a, b) if (options.runtime_config or options.legacy_fallback) else (a, b, c)
+            for server in servers:
                 server.socket_timeout = 60
                 server.allowed_destinations = {("health.fixture.invalid", 80), ("198.51.100.213", 443)}
                 port = server.server_address[1]
-                adb_tool(options, "reverse", f"tcp:{port}", f"tcp:{port}")
+                adb_tool(options, "reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}")
                 forwarded.append(port)
-            instrument(options, document(a, b, c), a, b)
+            instrument(options, a, b, c)
             assert not a.errors and not b.errors and not c.errors
-            assert a.probes and b.probes, "native shared observer never reached both subjects"
-            assert set(a.probe_methods + b.probe_methods) == {"GET"}
+            target = ("198.51.100.213", 443)
+            if options.legacy_fallback:
+                assert target in a.payloads and not b.payloads, "legacy core unexpectedly changed the route"
+            elif options.runtime_config:
+                assert target in a.payloads and target in b.payloads, "missing TUN fixture traffic"
+            else:
+                assert a.probes and b.probes, "native shared observer never reached both subjects"
+                assert set(a.probe_methods + b.probe_methods) == {"GET"}
     finally:
         adb_tool(options, "shell", "am", "force-stop", PACKAGE, check=False)
         for port in forwarded:

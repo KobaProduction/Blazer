@@ -47,6 +47,9 @@ pub enum Intent {
         profile_uuid: String,
         policy: crate::session::DnsPolicy,
     },
+    SaveRuntime,
+    RollbackRuntime,
+    RevertRuntime,
     ReconnectRouting(crate::session::RoutingReconnect),
     ImportProfiles {
         title: String,
@@ -243,6 +246,8 @@ pub fn error_key(error: ClientError) -> Key {
         ClientError::UnsupportedFeature | ClientError::UnsupportedMode => Key::Unsupported,
         ClientError::UnsupportedXhttpUploadMethod => Key::ProfileUnsupportedXhttpUploadMethod,
         ClientError::ProbeConnectionNotReusable => Key::ProbeConnectionNotReusable,
+        ClientError::ProbeIcmpUnsupported => Key::ProbeIcmpUnsupported,
+        ClientError::ProbeIcmpRequiresTun => Key::ProbeIcmpRequiresTun,
         ClientError::PayloadTooLarge => Key::InputTooLarge,
         ClientError::Network => Key::DownloadFailed,
         ClientError::SubscriptionHttp(_) => Key::SubscriptionHttpFailed,

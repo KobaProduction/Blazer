@@ -161,7 +161,7 @@ fn unsupported_command_is_not_silently_successful() {
 
 #[cfg(windows)]
 #[test]
-fn headless_catalog_selects_probes_and_removes_profiles_across_restarts() {
+fn headless_catalog_reports_failed_proxy_probes_and_persists_profile_changes() {
     let data = TempData::new();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = format!(
@@ -185,14 +185,23 @@ fn headless_catalog_selects_probes_and_removes_profiles_across_restarts() {
     };
     let first = names("\"First\"");
     let second = names("\"Second\"");
-    assert!(
-        data.run(&["profile", "test", first], None)
-            .starts_with("probe=reachable milliseconds=")
-    );
+    target.set_nonblocking(true).unwrap();
+    let single = data
+        .command()
+        .args(["profile", "test", first])
+        .output()
+        .unwrap();
+    assert!(!single.status.success());
+    assert!(String::from_utf8_lossy(&single.stderr).contains("error=EngineNotFound"));
     let batch = data.run(&["profiles", "test"], None);
     assert!(batch.lines().any(|line| line == "probed=2"));
-    assert!(batch.contains(&format!("profile={first} probe=reachable milliseconds=")));
-    assert!(batch.contains(&format!("profile={second} probe=")));
+    for id in [first, second] {
+        assert!(batch.contains(&format!("profile={id} probe=failed error=EngineNotFound")));
+    }
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     data.run(&["profile", "select", second], None);
     assert!(
         data.run(&["profiles"], None)

@@ -101,6 +101,39 @@ pub(super) fn entry_chain(graph: &ProxyGraph) -> Result<Value, ClientError> {
         .ok_or(ClientError::UnsupportedFeature)
 }
 
+pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
+    let first = match &graph.default_target {
+        GraphTarget::Outbound(tag) | GraphTarget::Group(tag) => tag.as_str(),
+    };
+    let mut pending = vec![first];
+    let mut visited = std::collections::HashSet::new();
+    let mut has_proxy = false;
+    while let Some(tag) = pending.pop() {
+        if !visited.insert(tag) {
+            continue;
+        }
+        if let Some(outbound) = graph.outbounds.iter().find(|outbound| outbound.tag == tag) {
+            match outbound.kind {
+                GraphOutboundKind::Proxy(_) => has_proxy = true,
+                GraphOutboundKind::Block => {}
+                GraphOutboundKind::Direct => return false,
+            }
+        } else if let Some(group) = graph.groups.iter().find(|group| group.tag == tag) {
+            pending.extend(group.members.iter().map(String::as_str));
+            if let GraphStrategy::LeastPing {
+                fallback: Some(fallback),
+                ..
+            } = &group.strategy
+            {
+                pending.push(fallback);
+            }
+        } else {
+            return false;
+        }
+    }
+    has_proxy
+}
+
 pub(super) fn configure(
     mut listener: Value,
     graph: &ProxyGraph,
@@ -216,7 +249,7 @@ fn render_rules(
     if let Some(user) = user {
         user.input.validate()?;
         for rule in &user.input.rules {
-            let rendered = routing::render_rule(rule);
+            let rendered = routing::render_rule(rule)?;
             if rule.action == RouteAction::Proxy {
                 append_provider_rules(&mut rules, graph, names, Some(&rendered["match"]))?;
             } else {

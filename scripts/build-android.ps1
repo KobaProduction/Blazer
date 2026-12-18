@@ -9,6 +9,7 @@ param(
     [ValidateSet('x86_64', 'arm64-v8a', 'armeabi-v7a')]
     [string[]]$Abi,
     [switch]$WithBlazeCore,
+    [switch]$WorkspaceCore,
     [switch]$Acceptance,
     [switch]$TaggedVersion,
     [switch]$DebugBuild,
@@ -26,6 +27,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($WorkspaceCore -and (-not ($DebugBuild -or $Acceptance) -or $TaggedVersion -or $WithBlazeCore)) {
+    throw 'WorkspaceCore requires DebugBuild or Acceptance without a pinned or tagged build.'
+}
 $development = $DebugBuild -or $Acceptance -or $TaggedVersion
 $publicRelease = $Release -or $Stable
 $localNightly = -not ($publicRelease -or $development)
@@ -39,6 +43,8 @@ if ($development -and -not $PSBoundParameters.ContainsKey('OutputPath')) {
         else { 'target/android/blazer-debug.apk' }
 }
 . (Join-Path $PSScriptRoot 'release-version.ps1')
+. (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
+. (Join-Path $PSScriptRoot 'cargo-cache.ps1')
 . (Join-Path $PSScriptRoot 'blazecore-source.ps1')
 . (Join-Path $PSScriptRoot 'blazecore-release-input.ps1')
 . (Join-Path $PSScriptRoot 'android-native-build.ps1')
@@ -50,7 +56,8 @@ function Invoke-Step {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
+    # Cargo reports compilation progress on stderr during long native builds.
+    $start.RedirectStandardError = $CaptureOutput -or $Executable -ne 'cargo'
     foreach ($secret in @('BLAZER_ANDROID_NIGHTLY_STORE_PASSWORD', 'BLAZER_ANDROID_STABLE_STORE_PASSWORD')) {
         $null = $start.Environment.Remove($secret)
     }
@@ -59,10 +66,10 @@ function Invoke-Step {
     $process = [Diagnostics.Process]::Start($start)
     try {
         $output = $process.StandardOutput.ReadToEndAsync()
-        $errors = $process.StandardError.ReadToEndAsync()
+        $errors = if ($start.RedirectStandardError) { $process.StandardError.ReadToEndAsync() }
         $process.WaitForExit()
         if (-not $CaptureOutput -and $output.Result) { Write-Host $output.Result.TrimEnd() }
-        if ($errors.Result) { Write-Host $errors.Result.TrimEnd() }
+        if ($errors -and $errors.Result) { Write-Host $errors.Result.TrimEnd() }
         if ($process.ExitCode -ne 0) {
             throw "Build step failed: $Executable (exit $($process.ExitCode))"
         }
@@ -349,7 +356,7 @@ if ($channel -and $delivery -eq 'github') {
         throw "$pinVariable must contain the channel certificate's SHA-256 as 64 hexadecimal digits."
     }
 }
-$readElf = if ($publicRelease) { Resolve-Tool (Join-Path $ndk 'llvm-readelf.exe') }
+$readElf = Resolve-Tool (Join-Path $ndk 'llvm-readelf.exe')
 $releaseVersion = if ($nightly) { Get-WorkspaceAppVersion $repo 'vpn-android' }
     elseif ($TaggedVersion -or $Stable) { Get-ReleaseVersion $repo }
 $keyAlias = 'androiddebugkey'
@@ -413,13 +420,17 @@ $targets = @{
 }
 $nativeTargets = @($Abi | ForEach-Object { $targets[$_] })
 $nativeEnvironment = Get-AndroidNativeEnvironment $nativeTargets $ndk
-$cargoTargetDirectory = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $repo) }
-    else { Join-Path $repo 'target' }
+$cargoTargetDirectory = Get-BlazerCargoTargetDirectory $repo
+Assert-RustCacheHeadroom $cargoTargetDirectory
 $rustProfile = if ($Acceptance -or $DebugBuild) { 'debug' } else { 'release' }
 $keystore = if ($development) { Join-Path $work 'local-debug.keystore' } else { $SigningKeyStore }
 if ($absOutput -eq $keystore) { throw 'The APK output cannot replace the signing keystore.' }
-$blazeCore = if (-not $development -or $Acceptance -or $WithBlazeCore) {
-    $corePin = if ($publicRelease) { Get-BlazeCorePin $channel }
+$coreChannel = if ($Stable) { 'stable' } else { 'nightly' }
+$corePin = if (-not $WorkspaceCore) { Get-BlazeCorePin $coreChannel 'android-arm64' }
+$coreProfile = if ($WorkspaceCore) { 'debug' } else { 'release' }
+$blazeCore = if ($WorkspaceCore) {
+    Build-WorkspaceBlazeCore $repo $nativeTargets $nativeEnvironment
+} elseif (-not $development -or $Acceptance -or $WithBlazeCore) {
     Build-AndroidBlazeCore $repo $work $nativeTargets $nativeEnvironment $corePin
 }
 
@@ -471,14 +482,20 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
         Copy-Item -LiteralPath (Join-Path $cargoTargetDirectory "$target/$rustProfile/libblazer_android.so") -Destination $destination
         Invoke-Step $strip @('--strip-debug', $destination)
-        if ($publicRelease) { Assert-AndroidNativeLibrary $readElf $destination $platform }
+        Assert-AndroidNativeLibrary $readElf $destination $platform
         $apkEntries += $entry
         if ($blazeCore) {
             $engineEntry = "lib/$platform/libblazecore.so"
-            $engine = Resolve-Tool (Join-Path $blazeCore.OutputDirectory "$target/release/libblazecore.so")
+            $engine = Resolve-Tool (Join-Path $blazeCore.OutputDirectory "$target/$coreProfile/libblazecore.so")
             $stagedEngine = Join-Path $stage $engineEntry
             Copy-Item -LiteralPath $engine -Destination $stagedEngine
-            if ($publicRelease) { Assert-AndroidNativeLibrary $readElf $stagedEngine $platform }
+            if (-not $WorkspaceCore -and $platform -eq 'arm64-v8a' -and
+                (Get-FileHash -LiteralPath $stagedEngine).Hash -ine $corePin.executable_sha256) {
+                throw 'Staged ARM64 library differs from the verified release.'
+            }
+            if ($WorkspaceCore) { Invoke-Step $strip @('--strip-debug', $stagedEngine) }
+            Assert-AndroidNativeLibrary $readElf $stagedEngine $platform
+            Assert-BlazeCoreJni $readElf $stagedEngine $platform
             $apkEntries += $engineEntry
         }
     }
@@ -487,6 +504,11 @@ try {
     Invoke-Step $aapt2 (@('link', '-I', $androidJar, '--manifest', $manifest) + $linkVariant + @(
         '--version-name', $version, '--version-code', $apkVersionCode.ToString([Globalization.CultureInfo]::InvariantCulture),
         '--java', $generatedSources, '-o', $unsigned, $resources))
+    # The source-built JNI getVersion() returns CARGO_PKG_VERSION, unlike the CLI
+    # which appends the local Git revision. A release must match its exact pin.
+    $versionInApk = if ($WorkspaceCore) { $blazeCore.Version.Split('+')[0] } else { $corePin.version }
+    $coreVersion = 'package com.blazecore; final class CoreBuild { static final String VERSION = "' + $versionInApk + '"; }'
+    [IO.File]::WriteAllText((Join-Path $generatedSources 'CoreBuild.java'), $coreVersion)
     $sources = @(Get-ChildItem -LiteralPath (Join-Path $package 'java'), $generatedSources -Recurse -Filter '*.java' -File |
         ForEach-Object { $_.FullName })
     if ($Acceptance) { $sources += @(Get-ChildItem -LiteralPath (Join-Path $repo 'tests/android-native/java') -Recurse -Filter '*.java' -File | ForEach-Object { $_.FullName }) }
@@ -503,7 +525,7 @@ try {
     }
     Invoke-Step $zipalign @('-P', '16', '-f', '4', $unsigned, $aligned)
     Assert-AndroidPackageEntries $aligned ($apkEntries + 'AndroidManifest.xml')
-    if ($publicRelease) { Invoke-Step $zipalign @('-c', '-P', '16', '4', $aligned) }
+    Invoke-Step $zipalign @('-c', '-P', '16', '4', $aligned)
     if ($development -and -not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
         $newKeystore = Join-Path $stage 'local-debug.keystore'
         Invoke-Step $keytool @('-genkeypair', '-keystore', $newKeystore, '-storepass', 'android',

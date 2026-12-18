@@ -11,18 +11,49 @@ pub(super) fn reject() -> Value {
     json!({"type": "reject"})
 }
 
-pub(super) fn render_rule(rule: &RouteRule) -> Value {
+pub(super) fn render_rule(rule: &RouteRule) -> Result<Value, vpn_domain::client::ClientError> {
     let target = match &rule.target {
         RouteTarget::Domain(name) => json!({"domain": [name]}),
         RouteTarget::DomainSuffix(name) => json!({"domain_suffix": [name]}),
         RouteTarget::Cidr(cidr) => json!({"ip_cidr": [cidr]}),
+        RouteTarget::Predicate(json) => crate::client_normalize::policy::predicate(json)?,
     };
     let action = match rule.action {
         RouteAction::Proxy => route(PROXY_OUTBOUND),
         RouteAction::Direct => route("direct"),
         RouteAction::Block => reject(),
     };
-    json!({"match": target, "action": action})
+    Ok(json!({"match": target, "action": action}))
+}
+
+pub(super) fn apply_anti_dpi(
+    document: &mut Value,
+    profile: Option<&vpn_domain::routing::RoutingProfile>,
+) -> Result<(), vpn_domain::client::ClientError> {
+    let Some(input) = profile.map(|p| &p.input.anti_dpi).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let policy = crate::client_normalize::policy::policy(input)?;
+    let rules = document["routing"][super::config::MAIN_INGRESS]["rules"]
+        .as_array_mut()
+        .ok_or(vpn_domain::client::ClientError::EngineInvalid)?;
+    let mut applied = false;
+    for rule in rules.iter_mut().filter(|r| r["action"] == route("direct")) {
+        let selection = policy["rules"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["match"] == rule["match"]))
+            .unwrap_or(&policy);
+        for key in ["anti_dpi", "anti_dpi_auto"] {
+            if let Some(value) = selection.get(key) {
+                rule[key] = value.clone();
+                applied = true;
+            }
+        }
+    }
+    if applied {
+        document["settings"]["anti_dpi_profiles"] = policy["anti_dpi_profiles"].clone();
+    }
+    Ok(())
 }
 
 pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
@@ -52,6 +83,7 @@ mod tests {
     #[test]
     fn routing_preserves_match_order_and_route_actions() {
         let policy = RoutingInput {
+            anti_dpi: String::new(),
             title: "Route fixture".into(),
             rules: vec![
                 RouteRule {
@@ -73,7 +105,12 @@ mod tests {
             ],
             dns: DnsPolicy::Automatic,
         };
-        let rules: Vec<_> = policy.rules.iter().map(render_rule).collect();
+        let rules: Vec<_> = policy
+            .rules
+            .iter()
+            .map(render_rule)
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert_eq!(
             json!(rules),
             json!([

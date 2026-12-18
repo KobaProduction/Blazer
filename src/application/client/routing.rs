@@ -1,4 +1,4 @@
-//! Commands that update the saved policy without changing a running engine.
+//! Persist policies and track which changes the active engine has confirmed.
 
 use crate::session::{
     DnsPolicy, RoutingAssignment, RoutingInput, RoutingProfile, RoutingReconnect, RoutingSelection,
@@ -7,7 +7,74 @@ use crate::session::{
 
 use super::{ActiveConnection, Cancellation, ClientApplication, ClientError, ConnectionMode};
 
+pub(super) struct NetworkChange<'a> {
+    profile: &'a super::ProxyProfile,
+    policy: Option<RoutingProfile>,
+}
+
 impl ClientApplication {
+    pub(super) fn network_change<'a>(
+        &self,
+        candidate: &'a super::Catalog,
+    ) -> Option<NetworkChange<'a>> {
+        self.active.as_ref()?;
+        let old = selected(&self.catalog)?;
+        let new = selected(candidate)?;
+        let previous = self
+            .catalog
+            .routing
+            .resolved(old.subscription_uuid.as_deref());
+        let policy = candidate.routing.resolved(new.subscription_uuid.as_deref());
+        if old.profile.profile_uuid == new.profile.profile_uuid
+            && same_peer(&old.profile, &new.profile)
+            && same_policy(previous.as_ref(), policy.as_ref())
+        {
+            return None;
+        }
+        Some(NetworkChange {
+            profile: &new.profile,
+            policy,
+        })
+    }
+
+    pub(super) fn apply_runtime_change(&mut self, change: NetworkChange<'_>) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.settings_revision += 1;
+        if matches!(
+            active.update_error,
+            Some(
+                crate::session::RuntimeUpdateError::Unknown
+                    | crate::session::RuntimeUpdateError::Conflict
+            )
+        ) {
+            return;
+        }
+        if same_peer(&active.applied, change.profile)
+            && same_policy(active.routing.as_ref(), change.policy.as_ref())
+        {
+            active.profile_uuid.clone_from(&change.profile.profile_uuid);
+            active.applied = change.profile.clone();
+            active.update_error = None;
+            return;
+        }
+        match self.services.engine.try_update(
+            &active.applied,
+            change.profile,
+            active.routing.as_ref(),
+            change.policy.as_ref(),
+        ) {
+            Ok(()) => {
+                active.profile_uuid.clone_from(&change.profile.profile_uuid);
+                active.applied = change.profile.clone();
+                active.routing = change.policy;
+                active.update_error = None;
+            }
+            Err(error) => active.update_error = Some(error),
+        }
+    }
+
     pub fn routing_snapshot(&self) -> RoutingSnapshot {
         let source = self
             .catalog
@@ -22,13 +89,21 @@ impl ClientApplication {
             });
         let active_routing = self.routing_for_active();
         RoutingSnapshot {
+            dirty: self.saved_network.is_some(),
+            update_error: self
+                .active
+                .as_ref()
+                .and_then(|active| active.update_error.clone()),
+            can_rollback: self.previous_network.is_some(),
             saved: self
                 .catalog
                 .routing
-                .effective(source)
+                .resolved(source)
+                .as_ref()
                 .map(RoutingSelection::from),
             saved_for_active: active_routing
-                .and_then(|(_, target)| target)
+                .as_ref()
+                .and_then(|(_, target)| target.as_ref())
                 .map(RoutingSelection::from),
             active: self
                 .active
@@ -39,7 +114,7 @@ impl ClientApplication {
                 .active_mode()
                 .is_some_and(|mode| self.services.engine.supports_routing(mode)),
             pending_reconnect: active_routing
-                .and_then(|(active, target)| self.pending_routing_change(active, target)),
+                .and_then(|(active, target)| self.pending_routing_change(active, target.as_ref())),
             local_proxy_available: self
                 .services
                 .engine
@@ -56,20 +131,16 @@ impl ClientApplication {
 
     pub(super) fn routing_reconnect_pending(&self) -> Option<RoutingReconnect> {
         let (active, target) = self.routing_for_active()?;
-        self.pending_routing_change(active, target)
+        self.pending_routing_change(active, target.as_ref())
     }
 
-    fn routing_for_active(&self) -> Option<(&ActiveConnection, Option<&RoutingProfile>)> {
+    fn routing_for_active(&self) -> Option<(&ActiveConnection, Option<RoutingProfile>)> {
         let active = self.active.as_ref()?;
-        let profile = self
-            .catalog
-            .profiles
-            .iter()
-            .find(|item| item.profile.profile_uuid == active.profile_uuid)?;
+        let profile = selected(&self.catalog)?;
         let target = self
             .catalog
             .routing
-            .effective(profile.subscription_uuid.as_deref());
+            .resolved(profile.subscription_uuid.as_deref());
         Some((active, target))
     }
 
@@ -83,14 +154,13 @@ impl ClientApplication {
         {
             return None;
         }
-        let equal = match (active.routing.as_ref(), target) {
-            (Some(applied), Some(saved)) => {
-                applied.uuid == saved.uuid && same_runtime_policy(&applied.input, &saved.input)
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        (!equal).then(|| RoutingReconnect {
+        let equal = same_policy(active.routing.as_ref(), target);
+        let changed = selected(&self.catalog).is_some_and(|row| {
+            row.profile.profile_uuid != active.profile_uuid
+                || !same_peer(&active.applied, &row.profile)
+        });
+        (!equal || changed || active.update_error.is_some()).then(|| RoutingReconnect {
+            settings_revision: active.settings_revision,
             connection_id: active.connection_id.clone(),
             target: target.map(RoutingSelection::from),
         })
@@ -103,7 +173,13 @@ impl ClientApplication {
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         input.validate()?;
+        self.services
+            .normalizer
+            .validate_anti_dpi(&input.anti_dpi)?;
         cancel.check()?;
+        self.services
+            .engine
+            .validate_network(&[], Some(&input), cancel)?;
         let profile = self.routing_profile_update(uuid, input)?;
         let uuid = profile.uuid.clone();
         if self.catalog.routing.lookup(&uuid) != Some(&profile) {
@@ -234,6 +310,26 @@ impl ClientApplication {
     }
 }
 
+fn selected(catalog: &super::Catalog) -> Option<&super::CatalogProfile> {
+    let uuid = catalog.selected_profile_uuid.as_deref()?;
+    catalog
+        .profiles
+        .iter()
+        .find(|row| row.profile.profile_uuid == uuid)
+}
+
+fn same_peer(left: &super::ProxyProfile, right: &super::ProxyProfile) -> bool {
+    left.host == right.host && left.port == right.port && left.same_connection_settings(right)
+}
+
+fn same_policy(left: Option<&RoutingProfile>, right: Option<&RoutingProfile>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a.uuid == b.uuid && same_runtime_policy(&a.input, &b.input),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn same_runtime_policy(left: &RoutingInput, right: &RoutingInput) -> bool {
-    left.rules == right.rules && left.dns == right.dns
+    left.rules == right.rules && left.dns == right.dns && left.anti_dpi == right.anti_dpi
 }

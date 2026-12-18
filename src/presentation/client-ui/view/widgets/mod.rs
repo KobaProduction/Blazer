@@ -7,6 +7,7 @@ mod dialogs;
 mod flags;
 mod icons;
 mod layout;
+mod network_forms;
 mod screens;
 pub(crate) mod text_edit;
 
@@ -19,12 +20,14 @@ use super::settings_state::RoutingProfileDraft;
 use super::settings_state::{DesktopTheme, RoutingMutation};
 #[cfg(all(debug_assertions, feature = "demo"))]
 use super::view_model::ConfigurationPreview;
-use super::view_model::{Screen, SettingsPage, ViewState};
+use super::view_model::{RoutingReconnectPath, Screen, SettingsPage, ViewState};
 use layout::ViewportLayout;
 use vpn_presentation::Controller;
 use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::{self, ErrorNotice, Intent};
-use vpn_presentation::session::{ClientSnapshot, ConnectionMode, RequestId};
+use vpn_presentation::session::{
+    ClientSnapshot, ConnectionMode, ConnectionStatus, RequestId, RoutingReconnect,
+};
 
 #[cfg(all(debug_assertions, feature = "demo"))]
 pub use controls::selector_capture_id;
@@ -186,7 +189,7 @@ impl BlazerView {
             uuid.to_owned(),
             vpn_presentation::session::ProfileProbeStatus {
                 request_id: request,
-                method: vpn_presentation::session::ProbeMethod::Tcp,
+                method: vpn_presentation::session::ProbeMethod::Proxy,
                 state: vpn_presentation::session::ProfileProbeState::Running,
                 error: None,
             },
@@ -196,6 +199,12 @@ impl BlazerView {
 
     fn handle_intent(&mut self, ctx: &egui::Context, intent: Intent) {
         self.platform_error = None;
+        if let Intent::ReconnectRouting(pending) = &intent
+            && self.state.routing_reconnect_path() == RoutingReconnectPath::ThroughHost
+        {
+            self.open_host_reconnect_controls(ctx, pending);
+            return;
+        }
         if matches!(intent, Intent::Connect(ConnectionMode::Tun))
             && let Some(start) = &self.state.host.request_tunnel_start
         {
@@ -207,6 +216,23 @@ impl BlazerView {
             return;
         }
         self.submit(intent);
+    }
+
+    fn open_host_reconnect_controls(&mut self, ctx: &egui::Context, pending: &RoutingReconnect) {
+        let snapshot = self.controller.snapshot();
+        if snapshot.connection != ConnectionStatus::Connected
+            || snapshot.active_mode != Some(ConnectionMode::Tun)
+            || snapshot.busy
+            || snapshot.cleanup_required
+            || snapshot.routing.pending_reconnect.as_ref() != Some(pending)
+            || !RoutingReconnectPath::ThroughHost.can_offer(snapshot.routing.update_error.as_ref())
+        {
+            return;
+        }
+        // The authorized foreground host owns tunnel start. A direct worker
+        // reconnect would tear down that host before it can establish a new TUN.
+        self.state.navigate(Screen::Home);
+        ctx.request_repaint();
     }
 
     fn submit(&mut self, intent: Intent) {
@@ -227,7 +253,16 @@ impl BlazerView {
         );
         let routing_edit = matches!(
             intent,
-            Intent::SaveRoutingProfile { .. }
+            Intent::SelectProfile(_)
+                | Intent::UpdateProfile { .. }
+                | Intent::RefreshSubscription(_)
+                | Intent::RollbackRuntime
+                | Intent::RevertRuntime
+                | Intent::SaveSubscription {
+                    subscription_uuid: Some(_),
+                    ..
+                }
+                | Intent::SaveRoutingProfile { .. }
                 | Intent::SetRoutingAssignment { .. }
                 | Intent::SetDnsPolicy { .. }
         );
@@ -350,7 +385,7 @@ impl BlazerView {
         self.state
             .update_profile_request(self.controller.snapshot());
         let snapshot = self.controller.snapshot();
-        self.state.routing_reconnect.update(snapshot);
+        self.state.update_routing_reconnect_prompt(snapshot);
         let refresh_error = self.state.update_catalog_request(snapshot, Instant::now());
         if let Some(error) = refresh_error {
             self.state.dismissed_error = Some((snapshot.revision, ErrorNotice::Client(error)));
@@ -501,6 +536,257 @@ impl<'a> ViewFrame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use vpn_presentation::session::{
+        ClientCommand, ClientError, ClientSession, RuntimeUpdateError, SubmitError,
+    };
+
+    struct SelectionSession(Arc<Mutex<ClientSnapshot>>);
+
+    impl ClientSession for SelectionSession {
+        fn snapshot(&self) -> ClientSnapshot {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn send(&self, command: ClientCommand) -> Result<RequestId, SubmitError> {
+            assert!(
+                matches!(command, ClientCommand::SelectProfile { profile_uuid }
+                if profile_uuid == "next-profile")
+            );
+            Ok(RequestId(7))
+        }
+
+        fn shutdown(&mut self) -> Result<(), ClientError> {
+            Ok(())
+        }
+    }
+
+    fn observe_selection(view: &mut BlazerView, dirty: &AtomicBool) {
+        dirty.store(true, Ordering::Release);
+        view.controller.refresh();
+        view.state
+            .update_routing_reconnect_prompt(view.controller.snapshot());
+    }
+
+    #[test]
+    fn connected_profile_selection_prompts_only_for_an_acknowledged_pending_switch() {
+        for outcome in [
+            None,
+            Some(RuntimeUpdateError::Unsupported),
+            Some(RuntimeUpdateError::Conflict),
+        ] {
+            let context = egui::Context::default();
+            let dirty = Arc::new(AtomicBool::new(false));
+            let original = "current-profile".to_owned();
+            let replacement = "next-profile".to_owned();
+            let shared = Arc::new(Mutex::new(ClientSnapshot {
+                connection: ConnectionStatus::Connected,
+                active_mode: Some(ConnectionMode::LocalProxy),
+                active_profile_uuid: Some(original.clone()),
+                selected_profile_uuid: Some(original.clone()),
+                completed_request: Some(RequestId(6)),
+                ..Default::default()
+            }));
+            let controller = Controller::new(SelectionSession(shared.clone()), dirty.clone());
+            let mut view = BlazerView::new(&context, controller, UiHost::default());
+            view.submit(Intent::SelectProfile(replacement.clone()));
+            observe_selection(&mut view, &dirty);
+            assert!(view.state.routing_reconnect.awaiting_edit());
+            assert!(view.state.routing_reconnect.confirmation.is_none());
+
+            let pending = outcome.as_ref().map(|_| RoutingReconnect {
+                settings_revision: 1,
+                connection_id: "current-connection".into(),
+                target: None,
+            });
+            let expected_active = if pending.is_some() {
+                original
+            } else {
+                replacement.clone()
+            };
+            {
+                let mut next = shared.lock().unwrap();
+                next.completed_request = Some(RequestId(7));
+                next.selected_profile_uuid = Some(replacement);
+                next.active_profile_uuid = Some(expected_active.clone());
+                next.routing.pending_reconnect = pending.clone();
+                next.routing.update_error = outcome;
+            }
+            observe_selection(&mut view, &dirty);
+            assert_eq!(view.state.routing_reconnect.confirmation, pending);
+            assert_eq!(
+                view.controller.snapshot().active_profile_uuid,
+                Some(expected_active)
+            );
+
+            shared.lock().unwrap().routing.pending_reconnect =
+                pending.map(|old| RoutingReconnect {
+                    settings_revision: 2,
+                    ..old
+                });
+            observe_selection(&mut view, &dirty);
+            assert!(view.state.routing_reconnect.confirmation.is_none());
+            assert!(!view.state.routing_reconnect.awaiting_edit());
+        }
+    }
+
+    fn android_switch_fixture(
+        context: &egui::Context,
+    ) -> (
+        BlazerView,
+        Arc<Mutex<ClientSnapshot>>,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+    ) {
+        let shared = Arc::new(Mutex::new(ClientSnapshot {
+            connection: ConnectionStatus::Connected,
+            active_mode: Some(ConnectionMode::Tun),
+            busy: false,
+            active_profile_uuid: Some("current-profile".into()),
+            selected_profile_uuid: Some("current-profile".into()),
+            completed_request: Some(RequestId(6)),
+            ..Default::default()
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let start = starts.clone();
+        let host = UiHost {
+            request_tunnel_start: Some(Arc::new(move || {
+                start.fetch_add(1, Ordering::Relaxed);
+                true
+            })),
+            ..UiHost::default()
+        };
+        let controller = Controller::new(SelectionSession(shared.clone()), dirty.clone());
+        (
+            BlazerView::new(context, controller, host),
+            shared,
+            dirty,
+            starts,
+        )
+    }
+
+    fn finish_android_switch(
+        shared: &Mutex<ClientSnapshot>,
+        error: Option<RuntimeUpdateError>,
+    ) -> Option<RoutingReconnect> {
+        let mut next = shared.lock().unwrap();
+        let pending = error.as_ref().map(|_| RoutingReconnect {
+            settings_revision: 1,
+            connection_id: "android-session".into(),
+            target: None,
+        });
+        next.completed_request = Some(RequestId(7));
+        next.selected_profile_uuid = Some("next-profile".into());
+        if pending.is_none() {
+            next.active_profile_uuid = next.selected_profile_uuid.clone();
+        }
+        next.routing.pending_reconnect = pending.clone();
+        next.routing.update_error = error;
+        pending
+    }
+
+    #[test]
+    fn android_runtime_switch_keeps_tun_and_prompts_only_on_reconnect_required() {
+        let outcomes = [
+            (None, false),
+            (Some(RuntimeUpdateError::Unsupported), true),
+            (
+                Some(RuntimeUpdateError::RestartRequired(vec!["/tun".into()])),
+                true,
+            ),
+            (Some(RuntimeUpdateError::Conflict), false),
+            (Some(RuntimeUpdateError::Unknown), false),
+            (Some(RuntimeUpdateError::Rejected), false),
+        ];
+        for (error, should_prompt) in outcomes {
+            let context = egui::Context::default();
+            let (mut view, shared, dirty, starts) = android_switch_fixture(&context);
+            view.submit(Intent::SelectProfile("next-profile".into()));
+            let stayed_active = error.is_some();
+            let pending = finish_android_switch(&shared, error);
+            observe_selection(&mut view, &dirty);
+            let snapshot = view.controller.snapshot();
+            assert_eq!(snapshot.connection, ConnectionStatus::Connected);
+            assert_eq!(snapshot.active_mode, Some(ConnectionMode::Tun));
+            assert_eq!(
+                snapshot.active_profile_uuid.as_deref(),
+                Some(if stayed_active {
+                    "current-profile"
+                } else {
+                    "next-profile"
+                }),
+            );
+            assert_eq!(
+                view.state.routing_reconnect.confirmation,
+                if should_prompt { pending } else { None },
+            );
+            if should_prompt {
+                shared.lock().unwrap().routing.update_error = Some(RuntimeUpdateError::Unknown);
+                observe_selection(&mut view, &dirty);
+                assert!(view.state.routing_reconnect.confirmation.is_none());
+            }
+            assert_eq!(starts.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn android_confirm_routes_to_existing_controls_without_restarting_the_service() {
+        let context = egui::Context::default();
+        let (mut view, shared, dirty, starts) = android_switch_fixture(&context);
+        let routing = Screen::Settings(SettingsPage::Routing);
+        view.state.navigate(routing);
+        let pending =
+            finish_android_switch(&shared, Some(RuntimeUpdateError::Unsupported)).unwrap();
+        observe_selection(&mut view, &dirty);
+
+        let stale = RoutingReconnect {
+            settings_revision: 0,
+            ..pending.clone()
+        };
+        view.handle_intent(&context, Intent::ReconnectRouting(stale));
+        assert_eq!(view.state.screen, routing);
+
+        // A rejected draft must not be offered for restart even if its old dialog is visible.
+        shared.lock().unwrap().routing.update_error = Some(RuntimeUpdateError::Rejected);
+        observe_selection(&mut view, &dirty);
+        view.handle_intent(&context, Intent::ReconnectRouting(pending.clone()));
+        assert_eq!(view.state.screen, routing);
+
+        {
+            let mut next = shared.lock().unwrap();
+            next.routing.update_error = Some(RuntimeUpdateError::Unsupported);
+            next.busy = true;
+        }
+        observe_selection(&mut view, &dirty);
+        view.handle_intent(&context, Intent::ReconnectRouting(pending.clone()));
+        assert_eq!(view.state.screen, routing);
+
+        shared.lock().unwrap().busy = false;
+        observe_selection(&mut view, &dirty);
+        view.handle_intent(&context, Intent::ReconnectRouting(pending));
+        assert_eq!(view.state.screen, Screen::Home);
+        assert_eq!(
+            view.controller.snapshot().connection,
+            ConnectionStatus::Connected
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+
+        {
+            // Complete an ordinary user-initiated stop; only the next explicit Connect asks the host.
+            let mut next = shared.lock().unwrap();
+            next.connection = ConnectionStatus::Disconnected;
+            next.active_mode = None;
+            next.active_profile_uuid = None;
+            next.routing.pending_reconnect = None;
+        }
+        observe_selection(&mut view, &dirty);
+        view.handle_intent(&context, Intent::Connect(ConnectionMode::Tun));
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn handoff_waits_in_the_pass_that_opens_a_diagnostic_modal() {

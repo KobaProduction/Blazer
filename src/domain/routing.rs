@@ -11,6 +11,7 @@ const MAX_ROUTE_RULES: usize = 256;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutingCatalog {
     pub profiles: Vec<RoutingProfile>,
+    pub providers: BTreeMap<String, RoutingProfile>,
     pub default_profile_uuid: Option<String>,
     pub assignments: BTreeMap<String, RoutingAssignment>,
 }
@@ -22,9 +23,10 @@ pub struct RoutingProfile {
     pub input: RoutingInput,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RoutingInput {
     pub title: String,
+    pub anti_dpi: String,
     pub rules: Vec<RouteRule>,
     pub dns: DnsPolicy,
 }
@@ -34,6 +36,7 @@ pub struct RoutingAssignment {
     pub profile_uuid: Option<String>,
     pub enabled: bool,
     pub ignore_provider: bool,
+    pub anti_dpi_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +50,7 @@ pub enum RouteTarget {
     Domain(String),
     DomainSuffix(String),
     Cidr(String),
+    Predicate(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,27 +84,99 @@ impl RoutingCatalog {
         self.profiles.iter().find(|profile| profile.uuid == uuid)
     }
 
-    pub fn effective(&self, subscription_uuid: Option<&str>) -> Option<&RoutingProfile> {
-        let assigned = subscription_uuid
-            .and_then(|uuid| self.assignments.get(uuid))
-            .filter(|assignment| assignment.enabled)
-            .and_then(|assignment| assignment.profile_uuid.as_deref());
-        assigned
-            .or(self.default_profile_uuid.as_deref())
-            .and_then(|uuid| self.lookup(uuid))
+    fn global(&self) -> Option<&RoutingProfile> {
+        self.default_profile_uuid
+            .as_deref()
+            .and_then(|id| self.lookup(id))
+    }
+
+    /// Choose the routes first. Anti-DPI can only modify existing direct rules.
+    fn effective(&self, source: Option<&str>) -> Option<&RoutingProfile> {
+        let assignment = source.and_then(|id| self.assignments.get(id));
+        match assignment {
+            Some(a) if a.enabled && a.profile_uuid.is_some() => {
+                self.lookup(a.profile_uuid.as_deref()?)
+            }
+            Some(a) if a.ignore_provider && a.enabled => None,
+            Some(a) if a.ignore_provider => self.global(),
+            _ => source
+                .and_then(|id| self.providers.get(id))
+                .or_else(|| self.global()),
+        }
+    }
+
+    fn anti_dpi_for<'a>(
+        &'a self,
+        source: Option<&str>,
+        routes: &'a RoutingProfile,
+    ) -> Option<&'a RoutingProfile> {
+        let choice = source
+            .and_then(|id| self.assignments.get(id))
+            .and_then(|a| a.anti_dpi_source.as_deref());
+        match choice {
+            Some("off") => None,
+            Some("global") => self.global(),
+            Some(id) => self.lookup(id),
+            None => source
+                .and_then(|id| self.providers.get(id))
+                .filter(|p| !p.input.anti_dpi.is_empty())
+                .or_else(|| (!routes.input.anti_dpi.is_empty()).then_some(routes))
+                .or_else(|| self.global()),
+        }
+    }
+
+    pub fn resolved(&self, source: Option<&str>) -> Option<RoutingProfile> {
+        let routes = self.effective(source)?;
+        let policy = self.anti_dpi_for(source, routes);
+        let mut result = routes.clone();
+        match policy {
+            Some(profile) if profile.uuid != routes.uuid => {
+                result.input.anti_dpi.clone_from(&profile.input.anti_dpi)
+            }
+            None => result.input.anti_dpi.clear(),
+            _ => {}
+        }
+        Some(result)
+    }
+
+    pub fn set_provider(&mut self, source: &str, input: Option<RoutingInput>) {
+        let Some(input) = input else {
+            self.providers.remove(source);
+            return;
+        };
+        let revision = self.providers.get(source).map_or(1, |old| {
+            old.revision.saturating_add(u64::from(old.input != input))
+        });
+        self.providers.insert(
+            source.into(),
+            RoutingProfile {
+                uuid: format!("provider:{source}"),
+                revision,
+                input,
+            },
+        );
     }
 
     pub fn is_assigned(&self, uuid: &str) -> bool {
         self.default_profile_uuid.as_deref() == Some(uuid)
-            || self
-                .assignments
-                .values()
-                .any(|assignment| assignment.profile_uuid.as_deref() == Some(uuid))
+            || self.assignments.values().any(|assignment| {
+                assignment.profile_uuid.as_deref() == Some(uuid)
+                    || assignment.anti_dpi_source.as_deref() == Some(uuid)
+            })
     }
 
     pub(crate) fn validate(&self, subscriptions: &[Subscription]) -> Result<(), ClientError> {
         if self.profiles.len() > MAX_ROUTING_PROFILES {
             return Err(ClientError::PayloadTooLarge);
+        }
+        for (id, policy) in &self.providers {
+            if !subscriptions.iter().any(|s| s.subscription_uuid == *id)
+                || policy.uuid != format!("provider:{id}")
+                || policy.revision == 0
+            {
+                return Err(ClientError::InvalidInput);
+            }
+            policy.input.validate()?;
         }
         let mut uuids = HashSet::with_capacity(self.profiles.len());
         for profile in &self.profiles {
@@ -122,6 +198,10 @@ impl RoutingCatalog {
                     .iter()
                     .any(|subscription| &subscription.subscription_uuid == source)
                     || assignment
+                        .anti_dpi_source
+                        .as_deref()
+                        .is_some_and(|s| !matches!(s, "global" | "off") && !uuids.contains(s))
+                    || assignment
                         .profile_uuid
                         .as_deref()
                         .is_some_and(|uuid| !uuids.contains(uuid))
@@ -133,6 +213,15 @@ impl RoutingCatalog {
     }
 }
 
+impl std::fmt::Debug for RoutingInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingInput")
+            .field("rule_count", &self.rules.len())
+            .field("has_anti_dpi", &!self.anti_dpi.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
 impl RoutingInput {
     pub fn validate(&self) -> Result<(), ClientError> {
         if self.title.trim().is_empty()
@@ -141,7 +230,7 @@ impl RoutingInput {
         {
             return Err(ClientError::InvalidInput);
         }
-        if self.rules.len() > MAX_ROUTE_RULES {
+        if self.rules.len() > MAX_ROUTE_RULES || self.anti_dpi.len() > 64 * 1024 {
             return Err(ClientError::PayloadTooLarge);
         }
         for rule in &self.rules {
@@ -156,6 +245,7 @@ impl RouteTarget {
         let valid = match self {
             Self::Domain(name) | Self::DomainSuffix(name) => valid_domain(name),
             Self::Cidr(cidr) => valid_cidr(cidr),
+            Self::Predicate(json) => !json.is_empty() && json.len() <= 65536,
         };
         valid.then_some(()).ok_or(ClientError::InvalidInput)
     }
@@ -262,6 +352,84 @@ mod tests {
     }
 
     #[test]
+    fn anti_dpi_overrides_survive_provider_refresh() {
+        let input = |name: &str| RoutingInput {
+            title: name.into(),
+            anti_dpi: name.into(),
+            ..Default::default()
+        };
+        let mut catalog = RoutingCatalog::default();
+        catalog.profiles.push(RoutingProfile {
+            uuid: "mine".into(),
+            revision: 1,
+            input: input("local"),
+        });
+        catalog.set_provider("a", Some(input("remote")));
+        assert_eq!(catalog.resolved(Some("a")).unwrap().input, input("remote"));
+        assert!(catalog.resolved(Some("b")).is_none());
+        let assignment = RoutingAssignment {
+            anti_dpi_source: Some("mine".into()),
+            ..Default::default()
+        };
+        catalog.assignments.insert("a".into(), assignment);
+        catalog.set_provider("a", Some(input("changed")));
+        let selected = catalog.resolved(Some("a")).unwrap();
+        assert_eq!(selected.input.title, "changed");
+        assert_eq!(selected.input.anti_dpi, "local");
+        assert_eq!(selected.revision, 2);
+        catalog.assignments.get_mut("a").unwrap().anti_dpi_source = Some("off".into());
+        assert!(
+            catalog
+                .resolved(Some("a"))
+                .unwrap()
+                .input
+                .anti_dpi
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn routing_sources_are_independent_and_debug_hides_provider_data() {
+        let mut catalog = RoutingCatalog::default();
+        let input = |value: &str| RoutingInput {
+            title: value.into(),
+            anti_dpi: value.into(),
+            ..Default::default()
+        };
+        catalog.profiles.push(RoutingProfile {
+            uuid: "home".into(),
+            revision: 1,
+            input: input("local"),
+        });
+        catalog.default_profile_uuid = Some("home".into());
+        catalog.set_provider("a", Some(input("sensitive-url")));
+        assert!(!format!("{catalog:?}").contains("sensitive-url"));
+        let mut choice = RoutingAssignment {
+            ignore_provider: true,
+            ..Default::default()
+        };
+        catalog.assignments.insert("a".into(), choice.clone());
+        let resolved = catalog.resolved(Some("a")).unwrap();
+        assert_eq!(resolved.input.title, "local");
+        assert_eq!(resolved.input.anti_dpi, "sensitive-url");
+        choice.enabled = true;
+        catalog.assignments.insert("a".into(), choice);
+        assert!(catalog.resolved(Some("a")).is_none());
+        catalog.assignments.insert(
+            "a".into(),
+            RoutingAssignment {
+                anti_dpi_source: Some("global".into()),
+                ..Default::default()
+            },
+        );
+        let resolved = catalog.resolved(Some("a")).unwrap();
+        assert_eq!(resolved.input.title, "sensitive-url");
+        assert_eq!(resolved.input.anti_dpi, "local");
+        catalog.set_provider("a", None);
+        assert_eq!(catalog.resolved(Some("a")).unwrap().input, input("local"));
+    }
+
+    #[test]
     fn effective_policy_prefers_enabled_subscription_assignment() {
         let profile = |uuid: &str| RoutingProfile {
             uuid: uuid.into(),
@@ -272,6 +440,7 @@ mod tests {
             },
         };
         let mut routing = RoutingCatalog {
+            providers: BTreeMap::new(),
             profiles: vec![profile("global"), profile("assigned")],
             default_profile_uuid: Some("global".into()),
             assignments: BTreeMap::from([(
@@ -280,6 +449,7 @@ mod tests {
                     enabled: true,
                     profile_uuid: Some("assigned".into()),
                     ignore_provider: false,
+                    anti_dpi_source: None,
                 },
             )]),
         };

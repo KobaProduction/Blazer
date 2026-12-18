@@ -51,8 +51,6 @@ impl ViewFrame<'_> {
         &mut self,
         ui: &mut egui::Ui,
         profile: &UnavailableProfile,
-        display: PingDisplay,
-        subscription_uuid: Option<&str>,
     ) {
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
@@ -69,11 +67,6 @@ impl ViewFrame<'_> {
         } else {
             full_subtitle
         };
-        let control_width = if profile.probe_id.is_some() {
-            (rect.width() * 0.4).min(84.0)
-        } else {
-            0.0
-        };
         server_identity(
             ui,
             rect,
@@ -81,67 +74,8 @@ impl ViewFrame<'_> {
             subtitle,
             full_subtitle,
             rect.width() < 225.0,
-            control_width + 6.0,
+            6.0,
         );
-        if let Some(id) = profile.probe_id.as_deref() {
-            let control = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - control_width * 0.5, rect.center().y),
-                egui::vec2(control_width, SELECTOR_HEIGHT),
-            );
-            self.unavailable_ping_button(ui, control, id, display, subscription_uuid);
-        }
-    }
-
-    fn unavailable_ping_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        id: &str,
-        display: PingDisplay,
-        subscription_uuid: Option<&str>,
-    ) {
-        if self.probe_pending(id, subscription_uuid) {
-            egui::Spinner::new().paint_at(
-                ui,
-                egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.0)),
-            );
-            return;
-        }
-        let latency = self.snapshot.profile_latencies.get(id).copied();
-        let label = match latency {
-            Some(ProfileLatency::Reachable { milliseconds }) => {
-                let text = if display == PingDisplay::Icon {
-                    "●".into()
-                } else {
-                    self.ping_status(ProfileLatency::Reachable { milliseconds })
-                };
-                egui::RichText::new(text).color(theme::ping_color(ui.visuals(), milliseconds))
-            }
-            Some(_) => egui::RichText::new("×").color(theme::ping_failure_color(ui.visuals())),
-            None => egui::RichText::new("TCP"),
-        };
-        let tooltip = latency.map_or_else(
-            || self.tr(Key::PingTcpTest).to_owned(),
-            |latency| {
-                let result = self.ping_status(latency);
-                self.message(Key::PingTcpResult, &[("result", &result)])
-            },
-        );
-        let blocked = self.probe_blocked();
-        let button = egui::Button::new(label)
-            .frame_when_inactive(false)
-            .truncate();
-        let response = ui.put(rect, |ui: &mut egui::Ui| {
-            ui.add_enabled(blocked.is_none(), button)
-        });
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, blocked.is_none(), &tooltip)
-        });
-        if let Some(reason) = blocked {
-            response.on_disabled_hover_text(format!("{tooltip}\n{}", self.tr(reason)));
-        } else if response.on_hover_text(tooltip).clicked() {
-            self.emit(Intent::ProbeProfile(id.to_owned()));
-        }
     }
 
     fn profile_choice(
@@ -151,9 +85,7 @@ impl ViewFrame<'_> {
         profile: &ProfileSummary,
         selected: bool,
     ) -> egui::Response {
-        let can_select = !self.snapshot.busy
-            && self.snapshot.active_mode.is_none()
-            && !self.snapshot.cleanup_required;
+        let can_select = !self.snapshot.busy && !self.snapshot.cleanup_required;
         let enabled = can_select || selected;
         let response = ui
             .add_enabled_ui(enabled, |ui| {
@@ -331,7 +263,11 @@ impl ViewFrame<'_> {
         } else if self.snapshot.cleanup_required {
             Some(Key::CleanupRequired)
         } else if !self.snapshot.profile_probe_available {
-            Some(Key::PingTunUnavailable)
+            if cfg!(target_os = "android") && self.snapshot.active_mode.is_none() {
+                Some(Key::PingRequiresConnection)
+            } else {
+                Some(Key::PingProxyUnavailable)
+            }
         } else {
             None
         }
@@ -345,10 +281,10 @@ impl ViewFrame<'_> {
     }
 
     fn profile_probe_pending(&self, profile: &ProfileSummary) -> bool {
-        self.probe_pending(&profile.profile_uuid, profile.subscription_uuid.as_deref())
+        self.probe_pending(&profile.profile_uuid)
     }
 
-    fn probe_pending(&self, id: &str, _subscription_uuid: Option<&str>) -> bool {
+    fn probe_pending(&self, id: &str) -> bool {
         self.snapshot.profile_probes.get(id).is_some_and(|status| {
             matches!(
                 status.state,

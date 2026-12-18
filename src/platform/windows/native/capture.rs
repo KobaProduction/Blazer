@@ -386,6 +386,7 @@ fn sample_routing() -> ClientSnapshot {
         uuid: "preview-routing-profile".to_owned(),
         revision: 1,
         input: RoutingInput {
+            anti_dpi: String::new(),
             title: "Пример правил".to_owned(),
             rules: vec![RouteRule {
                 target: RouteTarget::DomainSuffix("example.org".to_owned()),

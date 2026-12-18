@@ -15,8 +15,8 @@ pub struct PreparedProfileProbe {
 pub struct ProbeRevision {
     uuid: String,
     profile: Option<ProxyProfile>,
-    endpoint: Option<(String, u16)>,
     settings: ProbeSettings,
+    configured_method: ProbeMethod,
     connection: Option<String>,
 }
 
@@ -30,41 +30,10 @@ impl ClientApplication {
         if !self.can_probe_profile() {
             return Err(ClientError::UnsupportedMode);
         }
-        if let Some(uuid) = subscription_uuid
-            && !self
-                .catalog
-                .subscriptions
-                .iter()
-                .any(|item| item.subscription_uuid == uuid)
-        {
-            return Err(ClientError::SubscriptionNotFound);
-        }
-        let ids = if let Some(uuid) = profile_uuid {
-            vec![uuid.to_owned()]
-        } else {
-            self.catalog
-                .profiles
-                .iter()
-                .filter(|item| {
-                    subscription_uuid
-                        .is_none_or(|uuid| item.subscription_uuid.as_deref() == Some(uuid))
-                })
-                .map(|item| item.profile.profile_uuid.clone())
-                .chain(
-                    self.catalog
-                        .subscriptions
-                        .iter()
-                        .filter(|item| {
-                            subscription_uuid.is_none_or(|uuid| item.subscription_uuid == uuid)
-                        })
-                        .flat_map(|item| &item.unavailable_profiles)
-                        .filter_map(|item| item.probe_id.clone()),
-                )
-                .collect()
+        let ids = match profile_uuid {
+            Some(uuid) => vec![uuid.to_owned()],
+            None => self.probe_ids(subscription_uuid)?,
         };
-        if ids.is_empty() {
-            return Err(ClientError::UnsupportedFeature);
-        }
         let mut jobs = ids
             .into_iter()
             .map(|uuid| self.prepare_one_probe(uuid))
@@ -86,94 +55,44 @@ impl ClientApplication {
 
     fn prepare_one_probe(&self, uuid: String) -> PreparedProfileProbe {
         let profile = self.saved_probe_profile(&uuid);
-        let engine = self.use_active_tunnel_probe()
-            || profile.is_some_and(|profile| self.needs_engine_probe(profile));
-        let method = if engine {
-            ProbeMethod::Proxy
-        } else if self.catalog.settings.probe.method == ProbeMethod::Icmp {
-            ProbeMethod::Icmp
-        } else {
-            ProbeMethod::Tcp
-        };
-        let endpoint = self
-            .probe_target(&uuid)
-            .ok()
-            .map(|(_, (host, port))| (host.to_owned(), port));
         let revision = ProbeRevision {
             uuid: uuid.clone(),
             profile: profile.cloned(),
-            endpoint,
             settings: self.catalog.settings.probe.clone(),
+            configured_method: self.configured_probe_method(),
             connection: self.active.as_ref().map(|item| item.connection_id.clone()),
         };
-        let task = self.prepare_probe_task(&uuid, profile, engine);
+        let task = self.prepare_probe_task(&uuid);
         PreparedProfileProbe {
             profile_uuid: uuid,
-            method,
+            method: profile.map_or(revision.configured_method, |profile| {
+                revision.configured_method.for_protocol(&profile.protocol)
+            }),
             exclusive: profile.is_some_and(wireguard_profile),
             revision,
             task,
         }
     }
 
-    fn prepare_probe_task(
-        &self,
-        uuid: &str,
-        profile: Option<&ProxyProfile>,
-        engine: bool,
-    ) -> Result<OwnedProbeTask, ClientError> {
-        if self.use_active_tunnel_probe() && self.active_profile_uuid() != Some(uuid) {
-            return Err(ClientError::DisconnectFirst);
-        }
-        if engine {
-            let profile = profile.ok_or(ClientError::UnsupportedFeature)?;
-            let supported = if self.active_mode() == Some(ConnectionMode::Tun) {
-                self.services.engine.supports_active_tunnel_probe()
-            } else {
-                self.services.engine.supports_tunnel_probe()
-            };
-            if !supported {
-                return Err(ClientError::UnsupportedFeature);
-            }
-            let active = self
-                .active_profile_uuid()
-                .and_then(|uuid| self.saved_probe_profile(uuid));
-            let reuse = self.active_mode() != Some(ConnectionMode::Tun)
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|item| item.routing.is_none());
-            return self.services.engine.prepare_profile_probe(
-                profile,
-                active,
-                reuse,
-                &self.catalog.settings.probe,
-            );
-        }
-        let (_, (host, port)) = self.probe_target(uuid)?;
-        self.services.profile_probe.prepare_probe(
-            host.to_owned(),
-            port,
-            self.catalog.settings.probe.clone(),
+    fn prepare_probe_task(&self, uuid: &str) -> Result<OwnedProbeTask, ClientError> {
+        let profile = self.checked_probe_profile(uuid)?;
+        let settings = self.resolved_probe_settings(profile)?;
+        self.services.engine.prepare_profile_probe(
+            profile,
+            self.active_probe_profile(),
+            self.reuse_active_proxy(),
+            &settings,
         )
     }
 
     pub fn profile_probe_revision_is_current(&self, revision: &ProbeRevision) -> bool {
         if revision.settings != self.catalog.settings.probe
+            || revision.configured_method != self.configured_probe_method()
             || revision.connection.as_deref()
                 != self.active.as_ref().map(|item| item.connection_id.as_str())
             || revision.profile.as_ref() != self.saved_probe_profile(&revision.uuid)
         {
             return false;
-        }
-        if revision.profile.is_none() {
-            let endpoint = self
-                .probe_target(&revision.uuid)
-                .ok()
-                .map(|(_, (host, port))| (host.to_owned(), port));
-            if endpoint.is_none() || endpoint != revision.endpoint {
-                return false;
-            }
         }
         true
     }
@@ -182,17 +101,12 @@ impl ClientApplication {
         &mut self,
         revision: &ProbeRevision,
         result: Result<Duration, ClientError>,
-        method: ProbeMethod,
+        _method: ProbeMethod,
     ) -> Option<ProfileLatency> {
         if !self.profile_probe_revision_is_current(revision) {
             return None;
         }
-        let value = match result {
-            Err(ClientError::Network) if method == ProbeMethod::Proxy => {
-                ProfileLatency::CheckUnreachable
-            }
-            result => latency(result).unwrap_or_else(ProfileLatency::Failed),
-        };
+        let value = proxy_latency(result).unwrap_or_else(ProfileLatency::Failed);
         self.profile_latencies.insert(revision.uuid.clone(), value);
         Some(value)
     }

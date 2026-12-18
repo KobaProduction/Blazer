@@ -23,6 +23,8 @@ pub use probe::{PreparedProfileProbe, ProbeRevision};
 
 pub struct ClientApplication {
     catalog: Catalog,
+    saved_network: Option<Box<Catalog>>,
+    previous_network: Option<Box<Catalog>>,
     services: ClientServices,
     active: Option<ActiveConnection>,
     profile_latencies: HashMap<String, ProfileLatency>,
@@ -30,6 +32,9 @@ pub struct ClientApplication {
 }
 
 struct ActiveConnection {
+    settings_revision: u64,
+    update_error: Option<crate::session::RuntimeUpdateError>,
+    applied: ProxyProfile,
     connection_id: String,
     profile_uuid: String,
     mode: ConnectionMode,
@@ -54,6 +59,8 @@ impl ClientApplication {
         }
         Ok(Self {
             catalog,
+            saved_network: None,
+            previous_network: None,
             services,
             active: None,
             profile_latencies: HashMap::new(),
@@ -91,7 +98,94 @@ impl ClientApplication {
 
     fn commit(&mut self, candidate: Catalog) -> Result<(), ClientError> {
         candidate.validate()?;
-        self.services.store.save(&candidate)?;
+        let change = self.network_change(&candidate);
+        self.persist_or_stage(&candidate, change.is_some())?;
+        if change.is_some() {
+            self.previous_network = self
+                .saved_network
+                .as_ref()
+                .map(|_| Box::new(self.catalog.clone()));
+        }
+        if let Some(change) = change {
+            self.apply_runtime_change(change);
+        }
+        self.publish_catalog(candidate);
+        Ok(())
+    }
+
+    fn persist_or_stage(&mut self, candidate: &Catalog, changed: bool) -> Result<(), ClientError> {
+        if self.saved_network.is_none() {
+            if !changed {
+                return self.services.store.save(candidate);
+            }
+            self.saved_network = Some(Box::new(self.catalog.clone()));
+        }
+        let Some(saved) = self.saved_network.as_mut() else {
+            return Ok(());
+        };
+        // Changing UI preferences must never implicitly save a draft.
+        if saved.settings != candidate.settings {
+            let mut preferences = saved.as_ref().clone();
+            preferences.settings.clone_from(&candidate.settings);
+            self.services.store.save(&preferences)?;
+            **saved = preferences;
+        }
+        if saved.as_ref() == candidate {
+            self.saved_network = None;
+        }
+        Ok(())
+    }
+
+    pub fn save_runtime(&mut self) -> Result<(), ClientError> {
+        if self.routing_reconnect_pending().is_some() {
+            return Err(ClientError::DisconnectFirst);
+        }
+        if self.saved_network.is_some() {
+            self.services.store.save(&self.catalog)?;
+            self.saved_network = None;
+            self.previous_network = None;
+        }
+        Ok(())
+    }
+
+    pub fn rollback_runtime(&mut self) -> Result<(), ClientError> {
+        let previous = self
+            .previous_network
+            .as_deref()
+            .ok_or(ClientError::InvalidInput)?;
+        if self.active_profile_uuid().is_some_and(|id| {
+            !previous
+                .profiles
+                .iter()
+                .any(|row| row.profile.profile_uuid == id)
+        }) {
+            return Err(ClientError::DisconnectFirst);
+        }
+        let mut candidate = previous.clone();
+        candidate.settings.clone_from(&self.catalog.settings);
+        self.commit(candidate)
+    }
+
+    pub fn revert_runtime(&mut self) -> Result<(), ClientError> {
+        let Some(saved) = self.saved_network.as_ref() else {
+            return Ok(());
+        };
+        if let Some(uuid) = self.active_profile_uuid()
+            && !saved
+                .profiles
+                .iter()
+                .any(|row| row.profile.profile_uuid == uuid)
+        {
+            return Err(ClientError::DisconnectFirst);
+        }
+        let saved = saved.as_ref().clone();
+        self.commit(saved)?;
+        self.previous_network = None;
+        self.last_saved_routing_uuid = None;
+        Ok(())
+    }
+
+    fn publish_catalog(&mut self, candidate: Catalog) {
         if !self.profile_latencies.is_empty() {
             let old_profiles = self
                 .catalog
@@ -118,7 +212,6 @@ impl ClientApplication {
             });
         }
         self.catalog = candidate;
-        Ok(())
     }
 
     pub fn set_language(&mut self, language: Language) -> Result<(), ClientError> {

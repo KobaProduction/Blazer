@@ -40,15 +40,20 @@ rustup, Visual Studio Build Tools с Desktop development with C++, MSVC x64
 cd C:\Users\Koba\VPN\Blazer
 rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
 git config --local core.hooksPath .githooks
+. ./scripts/cargo-cache.ps1
+$env:CARGO_TARGET_DIR = Get-BlazerCargoTargetDirectory $PWD.Path
+$env:CARGO_BUILD_TARGET = 'x86_64-pc-windows-msvc'
 cargo run --locked -p blazer --bin blazer
 ```
 
-Для подключения в Windows поместите закреплённый `blazecore.exe` рядом с
-`blazer.exe`. Перед запуском ядра клиент сверяет его SHA-256. Для этой ветки
-нужна сборка BlazeCore с нативной конфигурацией JSON версии 1. Закрепления
-опубликованных артефактов обновляются после выпуска совместимого ядра.
+Для подключения в Windows выполните `./scripts/build-windows.ps1` и запустите
+`dist/windows/client/blazer.exe`. Сборщик положит рядом закреплённый `blazecore.exe`
+с поддержкой JSON версии 1. Перед запуском ядра клиент сверяет его SHA-256.
+Для `cargo run` поместите этот же файл рядом с исполняемым файлом клиента.
 
-Откройте корень в RustRover как Cargo workspace. GUI использует egui/eframe + Glow.
+Откройте корень в RustRover как Cargo workspace. Чтобы IDE использовала тот же
+кэш, задайте указанные выше `CARGO_TARGET_DIR` и `CARGO_BUILD_TARGET` в её
+окружении Cargo и Run/Debug. GUI использует egui/eframe + Glow.
 Для консольного запуска того же приложения передайте `--cli`:
 
 ```powershell
@@ -61,22 +66,23 @@ cargo run --locked -p blazer -- --cli status
 ядра клиента. `profile select|test|remove <uuid>` работает с каталогом,
 `subscription rename <uuid> <название>` меняет имя без скачивания подписки.
 `profiles test` и `subscription test <uuid>` проверяют серверы всего каталога
-или выбранной подписки. Для UDP и QUIC Windows выполняет контрольный запрос
-через локальный прокси отдельного экземпляра BlazeCore.
-При активном Windows TUN проверка текущего профиля использует действующий
-туннель; второе подключение WireGuard или AmneziaWG не создаётся.
-В «Настройки → Пинг» сохраняются метод (Авто, TCP, ICMP, через прокси),
-GET/HEAD, HTTP(S)-адрес проверки, таймаут 250–10000 мс, прогрев,
-1–5 измерений и результат: последнее значение, минимум, среднее или медиана.
-ICMP использует API Windows; для него активный TUN нужно отключить.
-По умолчанию используются HEAD по HTTPS и два измерения после отдельного прогрева.
-Для HTTPS прогрев обязателен, для HTTP его можно отключить. Время TCP/TLS
-при установке или переустановлении соединения исключается из прогретых замеров.
-Если ресурс не позволяет переиспользовать соединение, проверка сообщает об этом.
-Чистый TCP-метод измеряет установление соединения с сервером; для измерения
-запросов по уже открытому соединению используйте HTTP/HTTPS через прокси.
-Те же настройки читает `blazer --cli ping-settings`. Для изменения передайте
-метод, GET/HEAD, таймаут, `warmup`/`cold`, число измерений и стратегию;
+или выбранной подписки. TCP измеряет время SOCKS CONNECT до хоста и порта
+адреса проверки. HTTP(S) измеряет ответ GET или HEAD через тот же прокси.
+«Авто» выбирает TCP для SOCKS5 и HTTP CONNECT, для остальных профилей — HTTP(S).
+В «Прокси» доступны «Авто», TCP и HTTP(S). У TUN отдельный выбор метода.
+ICMP доступен в активном TUN для WireGuard и AmneziaWG с поддержкой замера
+в BlazeCore. IP-адрес для ICMP задаётся отдельно. Ядро ждёт удалённый Echo Reply. При активном TUN на Windows
+и Android пинг текущего профиля использует защищённый вход действующего ядра.
+На Android для пинга сначала подключите профиль.
+В «Настройки → Пинг» сохраняются метод, GET/HEAD, адрес проверки, таймаут
+250–10000 мс, прогрев, 1–5 измерений и стратегия результата. По умолчанию в
+«Авто» выполняются два измерения. Для HTTP прогрев можно отключить.
+Время установления TCP/TLS исключается из прогретых замеров. Если сервер
+закрывает прогретое соединение, приложение сообщает об этом.
+Те же настройки читает `blazer --cli ping-settings`. Для прокси передайте
+`auto`, `tcp` или `proxy` (HTTP(S)). Добавьте `tun` перед методом, чтобы
+изменить настройку TUN. Для `tun icmp` укажите IP-адрес в stdin. Для остальных
+методов передайте GET/HEAD, таймаут, `warmup`/`cold`, число измерений и стратегию;
 адрес проверки читается из stdin, например:
 
 ```powershell
@@ -146,7 +152,8 @@ cargo run --locked -p blazer -- --cli routing assign global $profileUuid enabled
 
 Заполните `.env` по образцу `.env.example`. Нужны ключ Nightly в формате
 PKCS#12 и его пароль. Установите Android targets для клиента и соберите APK.
-Скрипт сам подготавливает Rust для BlazeCore и компилирует ядро из исходников.
+Для ARM64 скрипт скачивает проверенную библиотеку BlazeCore. Для x86_64 и ARMv7
+он подготавливает Rust и собирает ядро из того же коммита.
 
 ```powershell
 cd C:\Users\Koba\VPN\Blazer
@@ -161,9 +168,15 @@ pwsh -NoProfile -File scripts/build-android.ps1
 `x86_64`, `arm64-v8a` и `armeabi-v7a`. Параметр `-Abi` позволяет выбрать одну архитектуру.
 
 Для сборки ядра Android скрипт берёт закреплённый Git-коммит из соседнего репозитория
-BlazeCore либо из GitHub. Исходники и кеш компиляции хранятся в `target/android`.
+BlazeCore либо из GitHub. Исходники хранятся в `target/android`, а компиляция
+использует [общий кэш Rust](docs/development.md#кэш-rust) с отдельной
+веткой для закреплённого коммита.
 Для проверки системного VPN в отладочном APK передайте `-DebugBuild -WithBlazeCore`.
-Режим `-Acceptance` включает ядро автоматически.
+Режим `-Acceptance` включает ядро автоматически. Для проверки локальных
+изменений в соседнем BlazeCore используйте `-Acceptance -WorkspaceCore -Abi x86_64`
+или `-DebugBuild -WorkspaceCore`. Этот режим не использует закреплённый выпуск,
+не допускает подписи релизным ключом и требует JNI для проверки конфигурации
+и её обновления в работающем туннеле.
 Текущий статус функций описан в [платформенном контракте](docs/platforms.md).
 
 `-DebugBuild` создаёт `target/android/blazer-debug.apk` с локальной debug-подписью
@@ -244,7 +257,8 @@ pwsh -NoProfile -File scripts/verify.ps1
 
 Gate проверяет границы слоёв и отсутствие GUI в headless-графе,
 формат, Clippy (сложность максимум 15), компиляцию, тесты и release-build.
-Результаты Cargo находятся в `target/x86_64-pc-windows-msvc/release`.
+Результаты Cargo находятся в `x86_64-pc-windows-msvc/release` внутри
+[кэша Rust](docs/development.md#кэш-rust).
 Локальный pre-push обязателен.
 GitHub Actions собирает и публикует релизы. Проверки разработки выполняются локально.
 Локальный быстрый цикл и отдельные этапы: [development](docs/development.md).

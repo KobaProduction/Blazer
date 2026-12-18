@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod core_selection;
 mod import_handoff;
+mod runtime_pipe;
 mod updates;
 
 use client_core::{ClientCoreOptions, ClientHandle, SubscriptionRefreshMode};
@@ -43,6 +44,15 @@ pub fn run_window(
 }
 
 pub fn run_cli(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut arguments = arguments.peekable();
+    if arguments.peek().is_some_and(|arg| arg == "runtime") {
+        arguments.next();
+        let data_dir = std::env::var_os("BLAZER_DATA_DIR")
+            .map(Into::into)
+            .unwrap_or_else(|| ClientCoreOptions::default().data_dir);
+        return runtime_pipe::command(&data_dir, arguments);
+    }
+    let mut runtime = None;
     client_cli::launch(arguments, |notify| {
         let mut options = ClientCoreOptions::default();
         if let Some(path) = std::env::var_os("BLAZER_DATA_DIR") {
@@ -52,7 +62,9 @@ pub fn run_cli(arguments: impl Iterator<Item = OsString>) -> ExitCode {
             options.engine_path = path.into();
         }
         let engine_present = options.engine_path.is_file();
+        let directory = options.data_dir.clone();
         let client = ClientHandle::spawn(options)?;
+        runtime = runtime_pipe::Server::start(&directory, client.runtime_control()).ok();
         client.set_notifier(notify);
         Ok((client, engine_present))
     })
@@ -75,6 +87,7 @@ fn open_window(
         }
         eframe::Error::AppCreation(std::io::Error::other(detail).into())
     })?;
+    let _runtime = runtime_pipe::Server::start(&data_dir, client.runtime_control()).ok();
     let options = eframe::NativeOptions {
         persistence_path: Some(data_dir.join("window.ron")),
         persist_window: false,

@@ -7,21 +7,47 @@ use vpn_domain::client::{ClientError, ProbeHttpMethod, ProbeMethod, ProbeSetting
 #[serde(deny_unknown_fields)]
 pub(super) struct ProbeSettingsDto {
     method: MethodDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tun_method: Option<MethodDto>,
     http_method: HttpMethodDto,
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icmp_target: Option<String>,
     timeout_ms: u32,
     attempts: u8,
     warmup: bool,
     strategy: StrategyDto,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MethodDto {
     Automatic,
     Tcp,
     Icmp,
     Proxy,
+}
+
+impl From<ProbeMethod> for MethodDto {
+    fn from(method: ProbeMethod) -> Self {
+        match method {
+            ProbeMethod::Automatic => Self::Automatic,
+            ProbeMethod::Tcp => Self::Tcp,
+            ProbeMethod::Icmp => Self::Icmp,
+            ProbeMethod::Proxy => Self::Proxy,
+        }
+    }
+}
+
+impl From<MethodDto> for ProbeMethod {
+    fn from(method: MethodDto) -> Self {
+        match method {
+            MethodDto::Automatic => Self::Automatic,
+            MethodDto::Tcp => Self::Tcp,
+            MethodDto::Icmp => Self::Icmp,
+            MethodDto::Proxy => Self::Proxy,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,17 +72,14 @@ impl ProbeSettingsDto {
             return None;
         }
         Some(Self {
-            method: match settings.method {
-                ProbeMethod::Automatic => MethodDto::Automatic,
-                ProbeMethod::Tcp => MethodDto::Tcp,
-                ProbeMethod::Icmp => MethodDto::Icmp,
-                ProbeMethod::Proxy => MethodDto::Proxy,
-            },
+            method: settings.method.into(),
+            tun_method: Some(settings.tun_method.into()),
             http_method: match settings.http_method {
                 ProbeHttpMethod::Get => HttpMethodDto::Get,
                 ProbeHttpMethod::Head => HttpMethodDto::Head,
             },
             url: settings.url.clone(),
+            icmp_target: Some(settings.icmp_target.clone()),
             timeout_ms: settings.timeout_ms,
             attempts: settings.attempts,
             warmup: settings.warmup,
@@ -72,16 +95,18 @@ impl ProbeSettingsDto {
     pub(super) fn into_settings(self) -> Result<ProbeSettings, ClientError> {
         let settings = ProbeSettings {
             method: match self.method {
-                MethodDto::Automatic => ProbeMethod::Automatic,
-                MethodDto::Tcp => ProbeMethod::Tcp,
-                MethodDto::Icmp => ProbeMethod::Icmp,
-                MethodDto::Proxy => ProbeMethod::Proxy,
+                MethodDto::Icmp => ProbeMethod::Automatic,
+                method => method.into(),
             },
+            tun_method: self.tun_method.unwrap_or(self.method).into(),
             http_method: match self.http_method {
                 HttpMethodDto::Get => ProbeHttpMethod::Get,
                 HttpMethodDto::Head => ProbeHttpMethod::Head,
             },
             url: self.url,
+            icmp_target: self
+                .icmp_target
+                .unwrap_or_else(|| ProbeSettings::default().icmp_target),
             timeout_ms: self.timeout_ms,
             attempts: self.attempts,
             warmup: self.warmup,
@@ -145,27 +170,65 @@ mod tests {
     fn probe_preferences_round_trip_through_the_catalog_store() {
         let directory = FixtureDirectory::new();
         let store = directory.store();
-        for (method, strategy) in [
-            (ProbeMethod::Automatic, ProbeStrategy::Last),
-            (ProbeMethod::Tcp, ProbeStrategy::Minimum),
-            (ProbeMethod::Icmp, ProbeStrategy::Average),
-            (ProbeMethod::Proxy, ProbeStrategy::Median),
+        for strategy in [
+            ProbeStrategy::Last,
+            ProbeStrategy::Minimum,
+            ProbeStrategy::Average,
+            ProbeStrategy::Median,
         ] {
             let mut catalog = Catalog::default();
             catalog.settings.probe = ProbeSettings {
-                method,
+                method: ProbeMethod::Proxy,
                 http_method: ProbeHttpMethod::Head,
                 url: "https://connectivity.example/check?format=204".into(),
                 timeout_ms: 4_000,
                 attempts: 3,
                 warmup: false,
                 strategy,
+                ..ProbeSettings::default()
             };
             store.save(&catalog).unwrap();
             let restored = store.load().unwrap().unwrap().settings.probe;
             assert_eq!(restored, catalog.settings.probe);
             assert!(!restored.warmup);
             assert!(restored.http_warmup_required());
+        }
+    }
+
+    #[test]
+    fn stored_probe_methods_round_trip_without_resetting_http_settings() {
+        let mut catalog = Catalog::default();
+        catalog.settings.probe.timeout_ms = 1_200;
+        let mut baseline = serde_json::to_value(StoredCatalog::from_catalog(&catalog)).unwrap();
+        baseline["probe"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tun_method");
+        for (method, expected) in [
+            ("automatic", ProbeMethod::Automatic),
+            ("tcp", ProbeMethod::Tcp),
+            ("icmp", ProbeMethod::Icmp),
+            ("proxy", ProbeMethod::Proxy),
+        ] {
+            let mut encoded = baseline.clone();
+            encoded["probe"]["method"] = serde_json::json!(method);
+            let stored: StoredCatalog = serde_json::from_value(encoded).unwrap();
+            let restored = stored.into_catalog().unwrap();
+            let proxy = if expected == ProbeMethod::Icmp {
+                ProbeMethod::Automatic
+            } else {
+                expected
+            };
+            assert_eq!(
+                restored.settings.probe,
+                ProbeSettings {
+                    method: proxy,
+                    tun_method: expected,
+                    ..catalog.settings.probe.clone()
+                }
+            );
+            let serialized = serde_json::to_value(StoredCatalog::from_catalog(&restored)).unwrap();
+            assert_eq!(serialized["probe"]["tun_method"], method);
         }
     }
 

@@ -16,7 +16,14 @@ fn execute<'local>(
     let operation = operation.mutf8_chars(env)?.to_string();
     let payload = payload.mutf8_chars(env)?.to_string();
     let result = match operation.as_str() {
-        "import" => submit_import(payload),
+        "import" => submit(ClientCommand::ImportText {
+            title: "Android acceptance".into(),
+            text: payload.into(),
+        }),
+        "profile" => replace_active(payload),
+        "rollback" => submit(ClientCommand::RollbackRuntime),
+        "revert" => submit(ClientCommand::RevertRuntime),
+        "save" => submit(ClientCommand::SaveRuntime),
         "status" => status(),
         "disconnect" => {
             with_session(|session| session.client.send(ClientCommand::Disconnect));
@@ -28,16 +35,22 @@ fn execute<'local>(
     env.new_string(result.to_string())
 }
 
-fn submit_import(payload: String) -> serde_json::Value {
-    let request = with_session(|session| {
-        session.client.send(ClientCommand::ImportText {
-            title: "Android acceptance".into(),
-            text: payload.into(),
-        })
-    });
-    match request {
+fn replace_active(payload: String) -> serde_json::Value {
+    let active = with_session(|session| session.client.snapshot().active_profile_uuid);
+    let Some(profile_uuid) = active.flatten() else {
+        return json!({"error": "no active profile"});
+    };
+    submit(ClientCommand::UpdateProfile {
+        profile_uuid,
+        text: vpn_presentation::session::Secret::new(payload),
+        title: None,
+    })
+}
+
+fn submit(command: ClientCommand) -> serde_json::Value {
+    match with_session(|session| session.client.send(command)) {
         Some(Ok(request)) => json!({"request": request.0}),
-        _ => json!({"error": "acceptance import submission failed"}),
+        _ => json!({"error": "acceptance command submission failed"}),
     }
 }
 
@@ -48,6 +61,10 @@ fn status() -> serde_json::Value {
             "error": snapshot.last_error.map(|error| format!("{error:?}")),
             "connection": format!("{:?}", snapshot.connection),
             "active": snapshot.active_mode.map(|mode| format!("{mode:?}")),
+            "dirty": snapshot.routing.dirty,
+            "can_rollback": snapshot.routing.can_rollback,
+            "pending_reconnect": snapshot.routing.pending_reconnect.is_some(),
+            "update_error": snapshot.routing.update_error.map(|error| format!("{error:?}")),
             "profiles": snapshot.profiles.len(), "cleanup": snapshot.cleanup_required})
     })
     .unwrap_or_else(|| json!({"error": "acceptance session missing"}))

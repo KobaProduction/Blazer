@@ -16,6 +16,7 @@ mod blazecore;
 mod hysteria2;
 mod json;
 mod links;
+pub(crate) mod policy;
 mod sing_box;
 mod subscription;
 mod wireguard;
@@ -31,6 +32,13 @@ mod tests;
 pub struct SubscriptionNormalizer;
 
 impl ClientNormalizerPort for SubscriptionNormalizer {
+    fn validate_anti_dpi(&self, input: &str) -> Result<(), ClientError> {
+        if !input.is_empty() {
+            policy::policy(input).map_err(|_| ClientError::InvalidInput)?;
+        }
+        Ok(())
+    }
+
     fn normalize(&self, input: &[u8]) -> Result<Vec<ProxyProfile>, ClientError> {
         parse_input(input, parse_document)
     }

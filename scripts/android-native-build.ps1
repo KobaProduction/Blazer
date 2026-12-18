@@ -26,13 +26,30 @@ function Build-AndroidBlazeCore {
     )
 
     $toolchain = '1.99.1-x86_64-pc-windows-msvc'
-    $coreEnvironment = $NativeEnvironment.Clone()
-    if ($ReleasePin) {
-        $coreEnvironment['BLAZECORE_DISTRIBUTION_VERSION'] = $ReleasePin['version']
-        $coreEnvironment['BLAZECORE_RELEASE_TAG'] = $ReleasePin['tag']
-        $coreEnvironment['BLAZECORE_BUILD_REVISION'] = $ReleasePin['commit']
-    }
+    $output = Get-BlazeCoreCargoTargetDirectory $toolchain ($ReleasePin['commit'])
+    Assert-RustCacheHeadroom $output
     $source = Get-BlazeCoreSource $Repository $Work $ReleasePin
+    $result = [pscustomobject]@{ OutputDirectory = $output; SourceDirectory = $source }
+    if ($Targets -contains 'aarch64-linux-android') {
+        $cache = Join-Path $Repository 'target/blazecore-releases'
+        $bundle = Get-BlazeCoreBundle $ReleasePin $cache 'android-arm64'
+        $destination = Join-Path $output 'aarch64-linux-android/release'
+        [void][IO.Directory]::CreateDirectory($destination)
+        try {
+            Copy-Item -LiteralPath $bundle.Engine -Destination $destination -Force
+        } finally {
+            [IO.Directory]::Delete($bundle.Directory, $true)
+        }
+    }
+    # v0.33 has no x86_64 asset. Build the remaining ABIs from the exact published source revision.
+    $Targets = @($Targets | Where-Object { $_ -ne 'aarch64-linux-android' })
+    if (!$Targets.Count) { return $result }
+
+    $coreEnvironment = $NativeEnvironment.Clone()
+    $coreEnvironment['CARGO_TARGET_DIR'] = $output
+    $coreEnvironment['BLAZECORE_DISTRIBUTION_VERSION'] = $ReleasePin['version']
+    $coreEnvironment['BLAZECORE_RELEASE_TAG'] = $ReleasePin['tag']
+    $coreEnvironment['BLAZECORE_BUILD_REVISION'] = $ReleasePin['commit']
     $toolchains = & rustup toolchain list
     if ($LASTEXITCODE -ne 0) { throw 'Could not list Rust toolchains for BlazeCore.' }
     if (-not ($toolchains -match "^$([regex]::Escape($toolchain))(\s|$)")) {
@@ -40,12 +57,25 @@ function Build-AndroidBlazeCore {
     }
     Invoke-Step rustup (@('target', 'add', '--toolchain', $toolchain) + $Targets)
 
-    $output = Join-Path $Work 'blazecore-build'
     $arguments = @("+$toolchain", 'build', '--locked', '--release', '--lib', '--target-dir', $output)
     foreach ($target in $Targets) { $arguments += @('--target', $target) }
     Push-Location -LiteralPath $source
     try { Invoke-Step cargo $arguments $coreEnvironment } finally { Pop-Location }
-    [pscustomobject]@{ OutputDirectory = $output; SourceDirectory = $source }
+    $result
+}
+
+function Assert-BlazeCoreJni {
+    param([string]$ReadElf, [string]$Library, [string]$Abi)
+
+    $exports = Invoke-Step $ReadElf @('--dyn-syms', '--wide', $Library) -CaptureOutput
+    $methods = @('init', 'getVersion', 'start', 'stop', 'isRunning', 'getCapabilities', 'selectOutbound',
+        'validateConfig', 'runtimeConfig')
+    foreach ($method in $methods) {
+        $symbol = "Java_com_blazecore_BlazeCoreNative_$method"
+        if ($exports -cnotmatch "(?m)\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+$symbol\s*$") {
+            throw "BlazeCore for $Abi lacks JNI export $symbol."
+        }
+    }
 }
 
 function Assert-AndroidNativeLibrary {

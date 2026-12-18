@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,9 +23,9 @@ use vpn_application::client::{
     Cancellation, ClientEnginePort, EngineRuntime, ProxyProfile, RunningConnection, StateStorePort,
     UuidPort,
 };
+use vpn_application::session::RuntimeUpdateError;
 use vpn_infrastructure::client_http::HttpSubscriptionSource;
 use vpn_infrastructure::client_normalize::SubscriptionNormalizer;
-use vpn_infrastructure::client_probe::TcpProfileProbe;
 use vpn_infrastructure::client_store::{SealedCatalogStore, UserSecretProtection};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,8 +89,8 @@ fn profile_source_edit_updates_the_selected_profile_and_persists_after_reload() 
 #[test]
 fn profile_manual_amnezia_title_and_config_survive_restart_without_new_identity() {
     let directory = TestDirectory::new();
-    let options = directory.options();
-    let mut backend = TestBackend::start(options.clone());
+    let start = || routing_backend(&directory, RoutingEngineFixture::default());
+    let mut backend = start();
     let input = "[Interface]\nPrivateKey = KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=\n\
         Address = 10.77.0.2/32\nDNS = 10.77.0.1\nI1 = <r 5>\n[Peer]\n\
         PublicKey = F9firNML9eGdhhroCYjRf66PZi9dgLAFP2zHPNqx0mQ=\n\
@@ -102,7 +103,7 @@ fn profile_manual_amnezia_title_and_config_survive_restart_without_new_identity(
     assert_eq!(added.profiles[0].protocol, "AmneziaWG");
     backend.handle.shutdown().unwrap();
 
-    let mut backend = TestBackend::start(options.clone());
+    let mut backend = start();
     let restored = backend.handle.snapshot();
     let source = restored.profiles[0]
         .source
@@ -117,11 +118,7 @@ fn profile_manual_amnezia_title_and_config_survive_restart_without_new_identity(
     let updated_source = source
         .expose()
         .replace("127.0.0.1:51820", "127.0.0.1:51821");
-    let updated = backend.run(ClientCommand::UpdateProfile {
-        profile_uuid: uuid.clone(),
-        text: Secret::new(updated_source),
-        title: Some("Edited Amnezia".into()),
-    });
+    let updated = edit_connected_amnezia(&backend, &uuid, updated_source);
     assert_eq!(updated.profiles.len(), 1);
     assert_eq!(updated.profiles[0].profile_uuid, uuid);
     assert_eq!(updated.profiles[0].name, "Edited Amnezia");
@@ -131,11 +128,49 @@ fn profile_manual_amnezia_title_and_config_survive_restart_without_new_identity(
         profile_uuid: uuid.clone(),
         title: "Renamed Amnezia".into(),
     });
+    assert!(!backend.run(ClientCommand::SaveRuntime).routing.dirty);
     backend.handle.shutdown().unwrap();
 
-    let reopened = TestBackend::start(options);
+    let reopened = start();
     let restored = reopened.handle.snapshot();
     assert_renamed_amnezia_profile(&restored, &uuid);
+}
+
+fn edit_connected_amnezia(
+    backend: &TestBackend,
+    uuid: &str,
+    updated_source: String,
+) -> ClientSnapshot {
+    let connected = backend.run(ClientCommand::Connect {
+        mode: ConnectionMode::LocalProxy,
+    });
+    assert!(connected.routing.pending_reconnect.is_none());
+    let first = backend.run(ClientCommand::UpdateProfile {
+        profile_uuid: uuid.to_owned(),
+        text: Secret::new(updated_source.replace("51821", "51822")),
+        title: None,
+    });
+    let stale = first.routing.pending_reconnect.unwrap();
+    let updated = backend.run(ClientCommand::UpdateProfile {
+        profile_uuid: uuid.to_owned(),
+        text: Secret::new(updated_source),
+        title: Some("Edited Amnezia".into()),
+    });
+    assert_eq!(updated.active_profile_uuid.as_deref(), Some(uuid));
+    let pending = updated
+        .routing
+        .pending_reconnect
+        .clone()
+        .expect("edit awaits consent");
+    assert_eq!(stale.target, pending.target);
+    let request = backend.send(ClientCommand::ReconnectRouting { pending: stale });
+    let rejected = backend.wait(Some(request), "ignore outdated peer confirmation");
+    assert_eq!(rejected.last_error, Some(ClientError::InvalidInput));
+    assert_eq!(rejected.connection, ConnectionStatus::Connected);
+    let applied = backend.run(ClientCommand::ReconnectRouting { pending });
+    assert!(applied.routing.pending_reconnect.is_none());
+    assert_eq!(applied.active_profile_uuid.as_deref(), Some(uuid));
+    updated
 }
 
 fn assert_renamed_amnezia_profile(restored: &ClientSnapshot, uuid: &str) {
@@ -192,7 +227,7 @@ fn profile_subscription_origin_rejects_name_and_config_edits_without_writes() {
 }
 
 #[test]
-fn profile_active_manual_rename_keeps_runtime_and_blocks_config_replacement() {
+fn profile_active_manual_rename_keeps_runtime_and_stages_config_replacement() {
     let directory = TestDirectory::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let backend = routing_backend(
@@ -223,10 +258,15 @@ fn profile_active_manual_rename_keeps_runtime_and_blocks_config_replacement() {
         text: Secret::new("socks5://127.0.0.1:1081#Replacement"),
         title: Some("Replacement".into()),
     });
-    let rejected = backend.wait(Some(request), "reject active config edit");
-    assert_eq!(rejected.last_error, Some(ClientError::DisconnectFirst));
-    assert_eq!(rejected.profiles[0].name, "Renamed while active");
-    assert_eq!(rejected.active_profile_uuid.as_ref(), Some(&uuid));
+    let draft = backend.wait(Some(request), "stage active config edit");
+    assert_eq!(draft.last_error, None);
+    assert!(draft.routing.dirty);
+    assert_eq!(draft.profiles[0].name, "Replacement");
+    assert_eq!(draft.active_profile_uuid.as_ref(), Some(&uuid));
+    assert_eq!(draft.local_proxy, connected.local_proxy);
+    let restored = backend.run(ClientCommand::RevertRuntime);
+    assert_eq!(restored.profiles[0].name, "Renamed while active");
+    assert!(!restored.routing.dirty);
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
@@ -507,7 +547,6 @@ fn idle_worker_publishes_expiry_warning_using_injected_services() {
             source: Box::new(HttpSubscriptionSource::new(directory.path.clone())),
             normalizer: Box::new(SubscriptionNormalizer),
             uuids: Box::new(FixtureUuids),
-            profile_probe: Box::new(TcpProfileProbe),
             engine: Box::new(RoutingEngineFixture::default()),
         },
         ClientServiceOptions {
@@ -1124,7 +1163,12 @@ fn probe_settings_persist_across_restart_and_reject_invalid_updates_atomically()
         text: format!("socks5://{}#Probe", target.local_addr().unwrap()),
     });
     let profile_uuid = added.selected_profile_uuid.unwrap();
-    let measured = backend.run(ClientCommand::ProbeProfile { profile_uuid });
+    let request = backend.send(ClientCommand::ProbeProfile { profile_uuid });
+    let measured = backend.wait(Some(request), "probe failure before changing settings");
+    assert_eq!(
+        probe_error(&measured, request),
+        Some(ClientError::EngineNotFound)
+    );
     assert!(!measured.profile_latencies.is_empty());
     let settings = ProbeSettings {
         method: ProbeMethod::Proxy,
@@ -1134,6 +1178,7 @@ fn probe_settings_persist_across_restart_and_reject_invalid_updates_atomically()
         attempts: 4,
         warmup: true,
         strategy: ProbeStrategy::Median,
+        ..ProbeSettings::default()
     };
     let saved = backend.run(ClientCommand::SetProbeSettings {
         settings: settings.clone(),
@@ -1157,7 +1202,36 @@ fn probe_settings_persist_across_restart_and_reject_invalid_updates_atomically()
 }
 
 #[test]
-fn tcp_probe_reports_the_catalog_endpoint_without_starting_blazecore() {
+fn icmp_probe_requires_an_active_tun_without_contacting_the_server() {
+    let directory = TestDirectory::new();
+    let target = loopback_listener();
+    let backend = TestBackend::start(directory.options());
+    let imported = backend.run(ClientCommand::ImportText {
+        title: "ICMP fixture".into(),
+        text: format!("socks5://{}#ICMP", target.local_addr().unwrap()),
+    });
+    backend.run(ClientCommand::SetProbeSettings {
+        settings: client_core::ProbeSettings {
+            tun_method: client_core::ProbeMethod::Icmp,
+            ..client_core::ProbeSettings::default()
+        },
+    });
+    backend.run(ClientCommand::SetConnectionMode {
+        mode: ConnectionMode::Tun,
+    });
+    let request = backend.send(ClientCommand::ProbeProfile {
+        profile_uuid: imported.selected_profile_uuid.unwrap(),
+    });
+    let snapshot = backend.wait(Some(request), "ICMP requires an active TUN");
+    assert_eq!(
+        probe_error(&snapshot, request),
+        Some(ClientError::ProbeIcmpRequiresTun)
+    );
+    assert_listener_unused(&target);
+}
+
+#[test]
+fn an_unavailable_proxy_engine_does_not_fall_back_to_tcp() {
     let directory = TestDirectory::new();
     let target = loopback_listener();
     let backend = TestBackend::start(directory.options());
@@ -1165,144 +1239,40 @@ fn tcp_probe_reports_the_catalog_endpoint_without_starting_blazecore() {
         title: "TCP fixture".into(),
         text: format!("socks5://{}#Probe", target.local_addr().unwrap()),
     });
-    assert!(imported.profile_probe_available);
-    let profile_uuid = imported.selected_profile_uuid.clone().unwrap();
-    let probe = || ClientCommand::ProbeProfile {
-        profile_uuid: profile_uuid.clone(),
-    };
-    let reachable = backend.run(probe());
-    assert!(reachable.revision > imported.revision);
-    assert_eq!(reachable.profiles.len(), imported.profiles.len());
-    assert_eq!(reachable.profiles[0].name, imported.profiles[0].name);
-    assert_eq!(
-        reachable.selected_profile_uuid,
-        imported.selected_profile_uuid
-    );
+    let profile_uuid = imported.selected_profile_uuid.unwrap();
+    let request = backend.send(ClientCommand::ProbeProfile { profile_uuid });
+    let result = backend.wait(Some(request), "proxy measurement requires the engine");
     assert!(matches!(
-        reachable.profile_latencies.get(&profile_uuid),
-        Some(ProfileLatency::Reachable { .. })
+        probe_error(&result, request),
+        Some(ClientError::EngineNotFound | ClientError::EngineUntrusted)
     ));
-    assert_eq!(reachable.connection, ConnectionStatus::Disconnected);
-    drop(target);
-    let unreachable = backend.run(probe());
-    assert_eq!(
-        unreachable.profile_latencies.get(&profile_uuid),
-        Some(&ProfileLatency::Unreachable)
-    );
-    let removed = backend.run(ClientCommand::RemoveProfile { profile_uuid });
-    assert!(removed.profile_latencies.is_empty());
+    assert_listener_unused(&target);
 }
 
 #[test]
-fn unavailable_xhttp_endpoint_supports_tcp_probe_after_refresh_and_restart() {
+fn an_unrepresentable_profile_cannot_be_probed_by_its_tcp_endpoint() {
     let directory = TestDirectory::new();
     let source = loopback_listener();
     let target = loopback_listener();
     let address = target.local_addr().unwrap();
     let body = format!(
-        "vless://a5c41b77-fc31-4ab0-a275-1c67aa9aab31@{address}?type=xhttp&extra=present#Unavailable\n\
-         vless://invalid@127.0.0.1:0#Invalid"
+        "vless://a5c41b77-fc31-4ab0-a275-1c67aa9aab31@{address}?type=xhttp&extra=present#Unavailable"
     );
-    let mut backend = TestBackend::start(directory.options());
-    let added = provider_add(&backend, &source, &[], &body);
-    assert_eq!(added.last_error, None);
-    assert!(added.profiles.is_empty());
-    assert!(added.selected_profile_uuid.is_none());
-    let uuid = added.subscriptions[0].subscription_uuid.clone();
-    let rows = &added.unavailable_profiles[&uuid];
-    let probe_id = rows[0].probe_id.clone().expect("probeable XHTTP endpoint");
-    assert!(rows[0].probe_endpoint().is_none());
-    assert!(rows[1].probe_id.is_none());
-    assert_listener_unused(&target);
-    let single = backend.run(ClientCommand::ProbeProfile {
-        profile_uuid: probe_id.clone(),
-    });
-    assert!(matches!(
-        single.profile_latencies.get(&probe_id),
-        Some(ProfileLatency::Reachable { .. })
-    ));
-    drop(accept(&target));
-
-    let refreshed = provider_refresh(&backend, &source, &uuid, SUBSCRIPTION_PATH, &[], &body);
-    assert_eq!(
-        refreshed.unavailable_profiles[&uuid][0].probe_id.as_ref(),
-        Some(&probe_id)
-    );
-    backend.handle.shutdown().unwrap();
-
-    let reopened = TestBackend::start(directory.options());
-    let group = reopened.run(ClientCommand::ProbeProfiles {
-        subscription_uuid: Some(uuid.clone()),
-    });
-    assert_eq!(
-        group.unavailable_profiles[&uuid][0].probe_id.as_ref(),
-        Some(&probe_id)
-    );
-    assert_eq!(group.profile_latencies.len(), 1);
-    assert!(matches!(
-        group.profile_latencies.get(&probe_id),
-        Some(ProfileLatency::Reachable { .. })
-    ));
-    assert_eq!(group.connection, ConnectionStatus::Disconnected);
-    drop(accept(&target));
-}
-
-#[test]
-fn tcp_probe_batch_limits_subscription_scope_and_reports_each_endpoint() {
-    let directory = TestDirectory::new();
-    let provider = loopback_listener();
-    let reachable = loopback_listener();
-    let closed = loopback_listener();
-    let closed_addr = closed.local_addr().unwrap();
     let backend = TestBackend::start(directory.options());
-    let added = provider_add(
-        &backend,
-        &provider,
-        &[],
-        &format!(
-            "socks5://{}#Subscribed\nsocks5://{closed_addr}#Closed",
-            reachable.local_addr().unwrap()
-        ),
-    );
-    assert_eq!(added.last_error, None);
-    let subscription_uuid = added.subscriptions[0].subscription_uuid.clone();
-    let subscribed = &added.profiles[0].profile_uuid;
-    let unavailable = &added.profiles[1].profile_uuid;
-    let manual = loopback_listener();
-    backend.run(ClientCommand::ImportText {
-        title: "Manual".into(),
-        text: format!("socks5://{}#Manual", manual.local_addr().unwrap()),
-    });
-    drop(closed);
-    let scoped = backend.run(ClientCommand::ProbeProfiles {
-        subscription_uuid: Some(subscription_uuid),
-    });
-    assert_eq!(scoped.profile_latencies.len(), 2);
-    assert!(matches!(
-        scoped.profile_latencies.get(subscribed),
-        Some(ProfileLatency::Reachable { .. })
-    ));
+    let added = provider_add(&backend, &source, &[], &body);
+    assert!(added.profiles.is_empty());
+    let uuid = &added.subscriptions[0].subscription_uuid;
+    let profile_uuid = added.unavailable_profiles[uuid][0]
+        .probe_id
+        .clone()
+        .unwrap();
+    let request = backend.send(ClientCommand::ProbeProfile { profile_uuid });
+    let result = backend.wait(Some(request), "unsupported profile probe");
     assert_eq!(
-        scoped.profile_latencies.get(unavailable),
-        Some(&ProfileLatency::Unreachable)
+        probe_error(&result, request),
+        Some(ClientError::UnsupportedFeature)
     );
-    assert_listener_unused(&manual);
-
-    let all = backend.run(ClientCommand::ProbeProfiles {
-        subscription_uuid: None,
-    });
-    assert_eq!(all.profile_latencies.len(), 3);
-    let manual_uuid = &all
-        .profiles
-        .iter()
-        .find(|profile| profile.subscription_uuid.is_none())
-        .unwrap()
-        .profile_uuid;
-    assert!(matches!(
-        all.profile_latencies.get(manual_uuid),
-        Some(ProfileLatency::Reachable { .. })
-    ));
-    assert_eq!(all.connection, ConnectionStatus::Disconnected);
+    assert_listener_unused(&target);
 }
 
 #[test]
@@ -1341,44 +1311,8 @@ fn tunnel_reports_its_mode_and_clears_it_on_disconnect() {
     assert_eq!(rejected.last_error, None);
     assert!(rejected.profile_latencies.is_empty());
     let disconnected = backend.run(ClientCommand::Disconnect);
-    assert!(disconnected.profile_probe_available);
+    assert!(!disconnected.profile_probe_available);
     assert_disconnected(&disconnected);
-}
-
-#[test]
-fn explicit_tcp_probe_remains_available_during_a_tunnel_without_starting_an_engine() {
-    let directory = TestDirectory::new();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let backend =
-        tunnel_backend_with_probe(&directory, RunningConnection::Tun, false, calls.clone());
-    let target = loopback_listener();
-    let imported = backend.run(ClientCommand::ImportText {
-        title: "TCP endpoint".into(),
-        text: format!("socks5://{}#Endpoint", target.local_addr().unwrap()),
-    });
-    let other = imported.profiles.last().unwrap().profile_uuid.clone();
-    backend.run(ClientCommand::SetProbeSettings {
-        settings: client_core::ProbeSettings {
-            method: client_core::ProbeMethod::Tcp,
-            warmup: false,
-            ..Default::default()
-        },
-    });
-    let connected = backend.run(ClientCommand::Connect {
-        mode: ConnectionMode::Tun,
-    });
-    assert!(connected.profile_probe_available);
-    let checked = backend.run(ClientCommand::ProbeProfile {
-        profile_uuid: other.clone(),
-    });
-    assert!(matches!(
-        checked.profile_latencies.get(&other),
-        Some(ProfileLatency::Reachable { .. })
-    ));
-    assert_eq!(checked.connection, ConnectionStatus::Connected);
-    assert!(calls.lock().unwrap().is_empty());
-    drop(accept(&target));
-    assert_disconnected(&backend.run(ClientCommand::Disconnect));
 }
 
 #[test]
@@ -1500,6 +1434,85 @@ fn routing_saved_revision_waits_for_reconnect_and_blocks_removal_while_reference
 }
 
 #[test]
+fn invalid_anti_dpi_update_preserves_catalog_and_pending_confirmation() {
+    let directory = TestDirectory::new();
+    let mut backend = routing_backend(&directory, RoutingEngineFixture::default());
+    let (uuid, _) = connect_fixture_routing(&backend);
+    let save = |fallback: &str| {
+        ClientCommand::SaveRoutingProfile {
+        uuid: Some(uuid.clone()),
+        profile: RoutingInput {
+            title: "Web".into(),
+            rules: vec![RouteRule {
+                target: RouteTarget::Domain("test.example".into()),
+                action: RouteAction::Direct,
+            }],
+            anti_dpi: r#"{"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}},"anti_dpi_auto":{"profiles":["web"],"fallback_profile":"FALLBACK","target":"https://test.example/"}}"#.replace("FALLBACK", fallback),
+            ..Default::default()
+        },
+    }
+    };
+    let original = backend.handle.snapshot().routing.catalog;
+    let saved = backend.run(save("web"));
+    assert!(saved.routing.dirty);
+    assert!(saved.routing.pending_reconnect.is_some());
+    let request = backend.send(save("missing"));
+    let rejected = backend.wait(Some(request), "invalid anti-DPI fallback");
+    assert!(rejected.last_error.is_some());
+    assert_eq!(rejected.connection, ConnectionStatus::Connected);
+    assert_eq!(rejected.routing.catalog, saved.routing.catalog);
+    assert_eq!(
+        rejected.routing.pending_reconnect,
+        saved.routing.pending_reconnect
+    );
+    backend.handle.shutdown().unwrap();
+    let reopened = routing_backend(&directory, RoutingEngineFixture::default());
+    assert_eq!(reopened.handle.snapshot().routing.catalog, original);
+}
+
+#[test]
+fn routing_runtime_rollback_uses_previous_draft_and_revert_uses_disk() {
+    let directory = TestDirectory::new();
+    let backend = routing_backend(&directory, RoutingEngineFixture::default());
+    let (uuid, connected) = connect_fixture_routing(&backend);
+    let first = change_fixture_dns(&backend, &uuid, DnsPolicy::System);
+    let second = change_fixture_dns(
+        &backend,
+        &uuid,
+        DnsPolicy::Tcp {
+            endpoint: "127.0.0.1:5353".parse().unwrap(),
+        },
+    );
+    assert!(second.routing.can_rollback);
+    let control = backend.handle.runtime_control();
+    assert!(control.execute("rollback").contains("dirty=true"));
+    assert_eq!(
+        backend.handle.snapshot().routing.catalog,
+        first.routing.catalog
+    );
+    assert!(control.execute("revert").contains("dirty=false"));
+    let restored = backend.handle.snapshot();
+    assert_eq!(restored.routing.catalog, connected.routing.catalog);
+    assert!(!restored.routing.can_rollback);
+    assert!(control.execute("rollback").starts_with("error="));
+    assert_eq!(restored.connection, ConnectionStatus::Connected);
+}
+
+#[test]
+fn routing_runtime_revert_restores_saved_state_without_reconnect() {
+    let directory = TestDirectory::new();
+    let backend = routing_backend(&directory, RoutingEngineFixture::default());
+    let (uuid, connected) = connect_fixture_routing(&backend);
+    let changed = change_fixture_dns(&backend, &uuid, DnsPolicy::System);
+    assert!(changed.routing.dirty);
+    let restored = backend.run(ClientCommand::RevertRuntime);
+    assert!(!restored.routing.dirty);
+    assert_eq!(restored.routing.catalog, connected.routing.catalog);
+    assert!(restored.routing.pending_reconnect.is_none());
+    assert_eq!(restored.connection, ConnectionStatus::Connected);
+}
+
+#[test]
 fn routing_title_and_unused_policy_do_not_require_reconnect() {
     let directory = TestDirectory::new();
     let backend = routing_backend(&directory, RoutingEngineFixture::default());
@@ -1530,6 +1543,106 @@ fn routing_title_and_unused_policy_do_not_require_reconnect() {
 }
 
 #[test]
+fn routing_switch_preserves_engine_and_can_rollback_without_saving() {
+    let directory = TestDirectory::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let backend = routing_backend(
+        &directory,
+        RoutingEngineFixture {
+            live: true,
+            calls: calls.clone(),
+            ..Default::default()
+        },
+    );
+    let (_, connected) = connect_fixture_routing(&backend);
+    let initial = connected.active_profile_uuid.unwrap();
+    let other = connected
+        .profiles
+        .iter()
+        .find(|row| row.profile_uuid != initial)
+        .unwrap()
+        .profile_uuid
+        .clone();
+    let control = backend.handle.runtime_control();
+    let reply = control.execute(&format!("select {other}"));
+    assert!(reply.contains("connection=Connected"));
+    assert!(reply.contains("pending_reconnect=false"));
+    let switched = backend.handle.snapshot();
+    assert_eq!(switched.active_profile_uuid, Some(other));
+    assert!(switched.routing.pending_reconnect.is_none());
+    assert!(switched.routing.dirty);
+    assert!(control.execute("rollback").contains("dirty=false"));
+    let restored = backend.handle.snapshot();
+    assert_eq!(restored.active_profile_uuid, Some(initial));
+    assert!(!restored.routing.dirty);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn stale_live_update_requires_explicit_reconnect_without_replay() {
+    check_unacknowledged_live_update(RuntimeUpdateError::Conflict);
+}
+
+#[test]
+fn unknown_live_update_requires_explicit_reconnect_without_replay() {
+    check_unacknowledged_live_update(RuntimeUpdateError::Unknown);
+}
+
+fn check_unacknowledged_live_update(fault: RuntimeUpdateError) {
+    let directory = TestDirectory::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let backend = routing_backend(
+        &directory,
+        RoutingEngineFixture {
+            live_fault: Some(fault.clone()),
+            attempts: attempts.clone(),
+            calls: calls.clone(),
+            ..Default::default()
+        },
+    );
+    let (uuid, connected) = connect_fixture_routing(&backend);
+    let first = change_fixture_dns(&backend, &uuid, DnsPolicy::System);
+    assert!(first.routing.dirty && first.routing.pending_reconnect.is_some());
+    assert_eq!(first.routing.update_error, Some(fault.clone()));
+    assert_eq!(first.routing.active, connected.routing.active);
+    assert_eq!(first.routing.saved.unwrap().revision, 2);
+
+    let second = change_fixture_dns(
+        &backend,
+        &uuid,
+        DnsPolicy::Tcp {
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 5353)),
+        },
+    );
+    assert_eq!(second.routing.saved.unwrap().revision, 3);
+    assert!(second.routing.can_rollback);
+    let rolled = backend.run(ClientCommand::RollbackRuntime);
+    assert_eq!(rolled.routing.saved.unwrap().revision, 2);
+    let save = backend.send(ClientCommand::SaveRuntime);
+    let refused = backend.wait(Some(save), "save must not publish the unacknowledged draft");
+    assert_eq!(refused.last_error, Some(ClientError::DisconnectFirst));
+    assert_runtime_still_unacknowledged(&backend, &connected, fault);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_disconnected(&backend.run(ClientCommand::Disconnect));
+}
+
+fn assert_runtime_still_unacknowledged(
+    backend: &TestBackend,
+    connected: &ClientSnapshot,
+    fault: RuntimeUpdateError,
+) {
+    let restored = backend.run(ClientCommand::RevertRuntime);
+    assert_eq!(restored.connection, ConnectionStatus::Connected);
+    assert_eq!(restored.routing.catalog, connected.routing.catalog);
+    assert_eq!(restored.routing.active, connected.routing.active);
+    assert_eq!(restored.routing.update_error, Some(fault));
+    assert!(restored.routing.pending_reconnect.is_some());
+    assert!(!restored.routing.dirty);
+}
+
+#[test]
 fn routing_restoring_active_rules_cancels_pending_reconnect() {
     let directory = TestDirectory::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1545,6 +1658,7 @@ fn routing_restoring_active_rules_cancels_pending_reconnect() {
     let change_rules = |rules| ClientCommand::SaveRoutingProfile {
         uuid: Some(uuid.clone()),
         profile: RoutingInput {
+            anti_dpi: String::new(),
             title: "Policy".into(),
             rules,
             ..RoutingInput::default()
@@ -1593,7 +1707,12 @@ fn routing_reconnect_rejects_stale_token_and_applies_latest_to_active_server() {
         profile_uuid: other_server,
     });
     let rejected = backend.wait(Some(change_server), "select another server while connected");
-    assert_eq!(rejected.last_error, Some(ClientError::DisconnectFirst));
+    assert_eq!(rejected.active_profile_uuid.as_ref(), Some(&active_server));
+    assert!(rejected.routing.pending_reconnect.is_some());
+    assert!(rejected.routing.dirty);
+    let restored = backend.run(ClientCommand::RevertRuntime);
+    assert!(restored.routing.pending_reconnect.is_none());
+    assert!(!restored.routing.dirty);
 
     let pending = change_fixture_dns(&backend, &uuid, DnsPolicy::System);
     let stale = pending
@@ -1759,6 +1878,7 @@ fn assign_global_routing(profile_uuid: Option<String>) -> ClientCommand {
             enabled: true,
             profile_uuid,
             ignore_provider: false,
+            anti_dpi_source: None,
         },
     }
 }
@@ -1774,12 +1894,33 @@ enum RoutingEngineCall {
 
 #[derive(Default)]
 struct RoutingEngineFixture {
+    live: bool,
     running: bool,
     calls: Arc<Mutex<Vec<RoutingEngineCall>>>,
     fail_revision: Option<u64>,
+    live_fault: Option<RuntimeUpdateError>,
+    attempts: Arc<AtomicUsize>,
 }
 
 impl ClientEnginePort for RoutingEngineFixture {
+    fn try_update(
+        &mut self,
+        _: &ProxyProfile,
+        _: &ProxyProfile,
+        _: Option<&RoutingProfile>,
+        _: Option<&RoutingProfile>,
+    ) -> Result<(), RuntimeUpdateError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(fault) = &self.live_fault {
+            return Err(fault.clone());
+        }
+        if self.running && self.live {
+            Ok(())
+        } else {
+            Err(RuntimeUpdateError::Unsupported)
+        }
+    }
+
     fn capabilities(&self) -> ModeCapabilities {
         ModeCapabilities {
             local_proxy: true,

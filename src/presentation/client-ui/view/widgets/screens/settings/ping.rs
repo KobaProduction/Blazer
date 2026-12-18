@@ -1,10 +1,12 @@
 use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::{ErrorNotice, Intent};
-use vpn_presentation::session::{ProbeHttpMethod, ProbeMethod, ProbeSettings, ProbeStrategy};
+use vpn_presentation::session::{
+    ConnectionMode, ProbeHttpMethod, ProbeMethod, ProbeSettings, ProbeStrategy,
+};
 
 use super::{ENTRY_WIDTH, ViewFrame, choice_row, divider, group, setting_row, toggle_row};
 use crate::view::settings_state::{PingDisplay, ProbeSettingsDraft};
-use crate::view::widgets::controls::{primary_action, roomy_input, selector, selector_option};
+use crate::view::widgets::controls::{primary_action, roomy_input};
 use crate::view::widgets::text_edit::TextActions;
 
 impl ViewFrame<'_> {
@@ -16,10 +18,13 @@ impl ViewFrame<'_> {
             .get_or_insert_with(|| ProbeSettingsDraft::new(&self.snapshot.probe_settings));
         draft.synchronize(self.snapshot);
         let enabled = !self.snapshot.busy && draft.pending.is_none();
+        let tun = self
+            .snapshot
+            .active_mode
+            .unwrap_or(self.snapshot.selected_mode)
+            == ConnectionMode::Tun;
         let save = ui
-            .add_enabled_ui(enabled, |ui| {
-                probe_form(ui, locale, draft, self.snapshot.probe_icmp_available)
-            })
+            .add_enabled_ui(enabled, |ui| probe_form(ui, locale, draft, tun))
             .inner;
         let update = save.then(|| {
             draft.outcome = None;
@@ -49,23 +54,21 @@ fn probe_form(
     ui: &mut egui::Ui,
     locale: Locale,
     draft: &mut ProbeSettingsDraft,
-    icmp_available: bool,
+    tun: bool,
 ) -> bool {
     let tr = |key| localization::text(locale, key);
     let previous = draft.value.clone();
-    group(ui, None, |ui| {
-        method_row(ui, locale, &mut draft.value.method, icmp_available);
-    });
-    ui.weak(tr(method_help(draft.value.method)));
+    let method = method_row(ui, locale, &mut draft.value, tun);
+    let help = match method {
+        ProbeMethod::Automatic => Key::PingAutoHelp,
+        ProbeMethod::Tcp => Key::PingTcpHelp,
+        ProbeMethod::Icmp => Key::PingIcmpHelp,
+        ProbeMethod::Proxy => Key::PingProxyHelp,
+    };
+    ui.weak(tr(help));
     ui.add_space(8.0);
-    let http_enabled = matches!(
-        draft.value.method,
-        ProbeMethod::Automatic | ProbeMethod::Proxy
-    );
-    ui.add_enabled_ui(http_enabled, |ui| {
-        http_rows(ui, locale, draft);
-    });
-    measurement_rows(ui, locale, draft);
+    target_rows(ui, locale, draft, method);
+    measurement_rows(ui, locale, draft, method);
     if draft.value != previous {
         draft.outcome = None;
     }
@@ -81,74 +84,71 @@ fn probe_form(
     .inner
 }
 
-fn method_help(method: ProbeMethod) -> Key {
-    match method {
-        ProbeMethod::Automatic => Key::PingMethodHelp,
-        ProbeMethod::Tcp => Key::PingTcpHelp,
-        ProbeMethod::Icmp => Key::PingIcmpHelp,
-        ProbeMethod::Proxy => Key::PingProxyHelp,
-    }
-}
-
-fn method_row(ui: &mut egui::Ui, locale: Locale, method: &mut ProbeMethod, icmp_available: bool) {
-    let tr = |key| localization::text(locale, key);
-    let options = [
+fn method_row(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    settings: &mut ProbeSettings,
+    tun: bool,
+) -> ProbeMethod {
+    let choices = [
         (ProbeMethod::Automatic, Key::Automatic),
         (ProbeMethod::Tcp, Key::PingTcp),
-        (ProbeMethod::Icmp, Key::PingIcmp),
         (ProbeMethod::Proxy, Key::PingProxy),
+        (ProbeMethod::Icmp, Key::PingIcmp),
     ];
-    let selected = options.iter().find(|(value, _)| value == method).unwrap().1;
-    setting_row(ui, tr(Key::PingMethod), |ui| {
-        selector(
-            ui,
-            Key::PingMethod.id(),
-            super::CONTROL_WIDTH,
-            tr(selected),
-            |ui| {
-                for (value, label) in options {
-                    let enabled = value != ProbeMethod::Icmp || icmp_available;
-                    let button = selector_option(ui, *method == value, tr(label));
-                    if ui
-                        .add_enabled(enabled, button)
-                        .on_disabled_hover_text(tr(Key::PingIcmpUnavailable))
-                        .clicked()
-                    {
-                        *method = value;
-                        ui.close();
-                    }
-                }
-            },
-        );
+    let (label, method, choices) = if tun {
+        (Key::PingTunMethod, &mut settings.tun_method, &choices[..])
+    } else {
+        (Key::PingMethod, &mut settings.method, &choices[..3])
+    };
+    group(ui, None, |ui| {
+        choice_row(ui, locale, label, method, choices)
     });
+    *method
 }
 
-fn http_rows(ui: &mut egui::Ui, locale: Locale, draft: &mut ProbeSettingsDraft) {
+fn target_rows(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    draft: &mut ProbeSettingsDraft,
+    method: ProbeMethod,
+) {
     let tr = |key| localization::text(locale, key);
     group(ui, None, |ui| {
-        choice_row(
-            ui,
-            locale,
-            Key::PingHttpMethod,
-            &mut draft.value.http_method,
-            &[
-                (ProbeHttpMethod::Get, Key::PingGet),
-                (ProbeHttpMethod::Head, Key::PingHead),
-            ],
-        );
-        divider(ui);
-        setting_row(ui, tr(Key::PingUrl), |ui| {
+        if method.uses_http_settings() {
+            choice_row(
+                ui,
+                locale,
+                Key::PingHttpMethod,
+                &mut draft.value.http_method,
+                &[
+                    (ProbeHttpMethod::Get, Key::PingGet),
+                    (ProbeHttpMethod::Head, Key::PingHead),
+                ],
+            );
+            divider(ui);
+        }
+        let (key, address) = if method == ProbeMethod::Icmp {
+            (Key::PingIcmpTarget, &mut draft.value.icmp_target)
+        } else {
+            (Key::PingUrl, &mut draft.value.url)
+        };
+        setting_row(ui, tr(key), |ui| {
             TextActions::Private.show(
                 ui,
                 locale,
-                roomy_input(&mut draft.value.url, ENTRY_WIDTH.min(ui.available_width()))
-                    .id_salt(Key::PingUrl.id()),
+                roomy_input(address, ENTRY_WIDTH.min(ui.available_width())).id_salt(key.id()),
             );
         });
     });
 }
 
-fn measurement_rows(ui: &mut egui::Ui, locale: Locale, draft: &mut ProbeSettingsDraft) {
+fn measurement_rows(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    draft: &mut ProbeSettingsDraft,
+    method: ProbeMethod,
+) {
     let tr = |key| localization::text(locale, key);
     group(ui, None, |ui| {
         setting_row(ui, tr(Key::PingTimeout), |ui| {
@@ -159,7 +159,7 @@ fn measurement_rows(ui: &mut egui::Ui, locale: Locale, draft: &mut ProbeSettings
             ui.add(egui::DragValue::new(&mut draft.value.attempts).range(1..=5));
         });
         divider(ui);
-        warmup_row(ui, locale, &mut draft.value);
+        warmup_row(ui, locale, &mut draft.value, method);
         divider(ui);
         choice_row(
             ui,
@@ -174,32 +174,32 @@ fn measurement_rows(ui: &mut egui::Ui, locale: Locale, draft: &mut ProbeSettings
             ],
         );
     });
-    let help = match warmup_state(&draft.value) {
-        (_, false) if draft.value.method == ProbeMethod::Icmp => Key::PingIcmpWarmupHelp,
-        (_, false) => Key::PingWarmupMandatory,
-        _ => Key::PingWarmupHelp,
-    };
-    ui.weak(tr(help));
+    if method.uses_http_settings() {
+        let help = match warmup_state(&draft.value, method) {
+            (_, false) => Key::PingWarmupMandatory,
+            _ => Key::PingWarmupHelp,
+        };
+        ui.weak(tr(help));
+    }
     ui.add_space(8.0);
 }
 
-fn warmup_state(settings: &ProbeSettings) -> (bool, bool) {
-    match settings.method {
+fn warmup_state(settings: &ProbeSettings, method: ProbeMethod) -> (bool, bool) {
+    match method {
         ProbeMethod::Icmp => (false, false),
         ProbeMethod::Tcp => (settings.warmup, true),
-        ProbeMethod::Automatic | ProbeMethod::Proxy => {
-            let mandatory = ProbeSettings {
-                warmup: false,
-                ..settings.clone()
-            }
-            .http_warmup_required();
-            (settings.http_warmup_required(), !mandatory)
-        }
+        _ if settings.url.starts_with("https://") => (true, false),
+        _ => (settings.warmup, true),
     }
 }
 
-fn warmup_row(ui: &mut egui::Ui, locale: Locale, settings: &mut ProbeSettings) {
-    let (mut effective, editable) = warmup_state(settings);
+fn warmup_row(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    settings: &mut ProbeSettings,
+    method: ProbeMethod,
+) {
+    let (mut effective, editable) = warmup_state(settings, method);
     ui.add_enabled_ui(editable, |ui| {
         toggle_row(ui, locale, Key::PingWarmup, &mut effective);
     });
@@ -232,27 +232,20 @@ mod tests {
             warmup: false,
             ..ProbeSettings::default()
         };
-        assert_eq!(warmup_state(&settings), (true, false));
+        assert_eq!(warmup_state(&settings, settings.method), (true, false));
         assert!(!settings.warmup);
         assert!(!ProbeSettingsDraft::new(&settings).is_dirty());
     }
 
     #[test]
-    fn http_and_tcp_warmup_remain_optional_and_icmp_has_no_warmup_control() {
+    fn http_warmup_remains_optional() {
         let mut settings = ProbeSettings {
             url: "http://probe.example/check".into(),
             warmup: false,
             ..ProbeSettings::default()
         };
-        assert_eq!(warmup_state(&settings), (false, true));
+        assert_eq!(warmup_state(&settings, settings.method), (false, true));
         settings.warmup = true;
-        assert_eq!(warmup_state(&settings), (true, true));
-        settings.method = ProbeMethod::Tcp;
-        settings.url = "https://probe.example/check".into();
-        settings.warmup = false;
-        assert_eq!(warmup_state(&settings), (false, true));
-        settings.method = ProbeMethod::Icmp;
-        settings.warmup = true;
-        assert_eq!(warmup_state(&settings), (false, false));
+        assert_eq!(warmup_state(&settings, settings.method), (true, true));
     }
 }

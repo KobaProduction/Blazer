@@ -3,6 +3,7 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Debug',
     [string]$OutputDirectory,
+    [switch]$WorkspaceCore,
     [string]$BlazeCorePath,
     [string]$BlazeCoreLicensePath,
     [switch]$StableInstaller,
@@ -17,7 +18,12 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'release-version.ps1')
 . (Join-Path $PSScriptRoot 'installer/toolchain.ps1')
 . (Join-Path $PSScriptRoot 'blazecore-release-input.ps1')
+. (Join-Path $PSScriptRoot 'cargo-cache.ps1')
+. (Join-Path $PSScriptRoot 'blazecore-source.ps1')
 $buildInstaller = $Installer -or $StableInstaller -or $DevelopmentInstaller
+if ($WorkspaceCore -and ($Configuration -ne 'Debug' -or $buildInstaller -or $BlazeCorePath -or $BlazeCoreLicensePath)) {
+    throw 'WorkspaceCore requires a debug client without an installer or external engine paths.'
+}
 $installerChannel = if ($StableInstaller) { 'stable' } else { 'nightly' }
 if ($buildInstaller -and $Configuration -ne 'Release') { throw 'Installer/release packaging requires -Configuration Release.' }
 if ($DevelopmentInstaller -and ($Installer -or $StableInstaller)) {
@@ -241,7 +247,7 @@ function Resolve-PackageWintun {
             $driver = $candidate
         }
     }
-    Get-BlazerWintunDriver -Driver $driver -CacheDirectory (Join-Path $targetDirectory 'windows-inputs')
+    Get-BlazerWintunDriver -Driver $driver -CacheDirectory (Join-Path $repo 'target/windows-inputs')
 }
 
 function Get-PackageBuildIdentity {
@@ -273,8 +279,8 @@ $releaseCommit = if ($identity) { $identity.Commit } else { $null }
 $releaseSequence = if ($identity) { $identity.Sequence } else { $null }
 $releaseRevision = if ($Installer) { Get-NightlyRevision $repo $releaseVersion }
 $target = 'x86_64-pc-windows-msvc'
-$targetDirectory = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $repo) }
-    else { Join-Path $repo 'target' }
+$targetDirectory = Get-BlazerCargoTargetDirectory $repo
+Assert-RustCacheHeadroom $targetDirectory
 $targetPlatformDirectory = Join-Path $targetDirectory $target
 $buildDirectory = Join-Path $targetPlatformDirectory $Configuration.ToLowerInvariant()
 $profileArguments = @('--features', 'demo')
@@ -293,6 +299,7 @@ function Resolve-EnginePackage {
             (Join-Path $neighbor "BlazeCore/downstream/artifacts/$target/release/blazecore.exe")
             (Join-Path $neighbor "BlazeCore/target/$target/debug/blazecore.exe")
             (Join-Path $targetPlatformDirectory 'release/blazecore.exe')
+            (Join-Path $repo "target/$target/release/blazecore.exe")
         )
         $BlazeCorePath = $candidates | Where-Object {
             (Test-Path -LiteralPath $_ -PathType Leaf) -and
@@ -330,7 +337,14 @@ function Resolve-EnginePackage {
     @{ Engine = $BlazeCorePath; License = $BlazeCoreLicensePath; EngineHash = $engineSha256 }
 }
 
-$enginePin = if ($Installer -or $StableInstaller) { Get-BlazeCorePin $installerChannel }
+$enginePin = if ($WorkspaceCore) {
+    $core = Build-WorkspaceBlazeCore $repo @($target)
+    $BlazeCorePath = Join-Path $core.OutputDirectory "$target/debug/blazecore.exe"
+    $BlazeCoreLicensePath = Join-Path $core.SourceDirectory 'LICENSE'
+    @{ version = $core.Version; executable_sha256 = (Get-FileHash -LiteralPath $BlazeCorePath -Algorithm SHA256).Hash.ToLowerInvariant() }
+} elseif ($Installer -or $StableInstaller -or (-not $BlazeCorePath -and -not $BlazeCoreLicensePath)) {
+    Get-BlazeCorePin $installerChannel
+}
 $releaseBundle = $null
 $mutex = [Threading.Mutex]::new($false, 'Local\Blazer.WindowsPackage')
 $locked = $false
@@ -342,11 +356,11 @@ try {
     }
     if (-not $locked) { throw 'Another Blazer Windows package build is running. Retry after it finishes.' }
 
-    if ($enginePin) {
+    if ($enginePin -and -not $WorkspaceCore) {
         if ($BlazeCorePath -or $BlazeCoreLicensePath) {
             throw 'Public Windows builds use only the pinned BlazeCore release and its bundled notices.'
         }
-        $releaseBundle = Get-BlazeCoreBundle $enginePin (Join-Path $targetDirectory 'blazecore-releases')
+        $releaseBundle = Get-BlazeCoreBundle $enginePin (Join-Path $repo 'target/blazecore-releases')
         $BlazeCorePath = $releaseBundle.Engine
         $BlazeCoreLicensePath = $releaseBundle.License
     }
@@ -370,7 +384,7 @@ try {
     $mutex.Dispose()
     if ($releaseBundle) {
         $resolved = (Resolve-Path -LiteralPath $releaseBundle.Directory).ProviderPath
-        $cache = [IO.Path]::GetFullPath((Join-Path $targetDirectory 'blazecore-releases'))
+        $cache = [IO.Path]::GetFullPath((Join-Path $repo 'target/blazecore-releases'))
         if ($resolved -ceq $releaseBundle.Directory -and
             (Split-Path -Parent (Split-Path -Parent $resolved)) -ceq $cache) {
             [IO.Directory]::Delete($resolved, $true)

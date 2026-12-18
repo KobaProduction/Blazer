@@ -74,6 +74,21 @@ fn profile() -> ProxyProfile {
 }
 
 #[test]
+fn probe_ingress_cannot_use_a_direct_graph_default_or_fallback() {
+    let mut profile = profile();
+    let ProxyProtocol::Graph(graph) = &mut profile.protocol else {
+        unreachable!();
+    };
+    assert!(can_probe_default(graph));
+    graph.groups[0].strategy = GraphStrategy::LeastPing {
+        fallback: Some("system-direct".into()),
+    };
+    assert!(!can_probe_default(graph));
+    graph.default_target = GraphTarget::Outbound("system-direct".into());
+    assert!(!can_probe_default(graph));
+}
+
+#[test]
 fn least_ping_uses_a_selector_with_explicit_initial_fallback() {
     let mut profile = profile();
     let ProxyProtocol::Graph(provider) = &mut profile.protocol else {
@@ -157,6 +172,7 @@ fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
         uuid: "local-policy".into(),
         revision: 1,
         input: RoutingInput {
+            anti_dpi: String::new(),
             title: "Local policy".into(),
             dns: DnsPolicy::System,
             rules: vec![

@@ -19,16 +19,22 @@ mod android_profile;
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 mod apple_tunnel;
 mod config;
+#[cfg(target_os = "android")]
+pub(crate) use config::network_candidates;
 mod graph;
 mod least_ping;
 #[cfg(target_os = "linux")]
 mod linux_tunnel;
+#[cfg(any(windows, target_os = "linux"))]
+mod live;
 #[cfg(any(target_os = "linux", windows))]
 mod managed_tunnel;
 mod private;
-#[cfg(not(target_os = "android"))]
+pub(crate) mod probe_listener;
 mod profile_probe;
 mod routing;
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+pub(crate) mod runtime_edit;
 mod runtime_process;
 #[cfg(windows)]
 mod system_proxy;
@@ -50,7 +56,7 @@ pub use android_profile::validate_android_profile;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use apple_tunnel::render_apple_tunnel;
 #[cfg(target_os = "android")]
-pub use config::{render_android_tunnel, render_android_tunnel_document};
+pub use config::{render_android_routed, render_android_tunnel, render_android_tunnel_document};
 
 pub fn validate_profile(profile: &ProxyProfile) -> Result<(), ClientError> {
     config::validate(profile)
@@ -60,9 +66,9 @@ pub fn validate_profile(profile: &ProxyProfile) -> Result<(), ClientError> {
 mod import_tests;
 
 pub const APPROVED_ENGINE_SHA256: &str =
-    "CCA53DEC21570B841D2CBC9F414410CA5CB84F1209865296B31DCB89837E5DCF";
-pub const APPROVED_ENGINE_VERSION: &str = "0.3.7+gb90121c0406c";
-pub const APPROVED_ENGINE_REVISION: &str = "b90121c0406c406bb8eeee90e8405bdb9a508c59";
+    "5CAF6E90D1D40B3C059BBB8386B61040DCB5ADA2254809070B8CDE541338F7C4";
+pub const APPROVED_ENGINE_VERSION: &str = "0.31";
+pub const APPROVED_ENGINE_REVISION: &str = "57b28919a1ef8f0d72e627c60eac9d13ba5e92ae";
 
 #[derive(Clone)]
 pub struct TrustedEngineSpec {
@@ -80,6 +86,12 @@ pub struct BlazeCoreProcess {
     private_directory: Option<private::PrivateDirectory>,
     connection: Option<RunningConnection>,
     port_override: u16,
+    #[cfg(any(windows, target_os = "linux"))]
+    live: Option<live::Session>,
+    #[cfg(not(target_os = "android"))]
+    pending_probe: Option<probe_listener::ProbeListener>,
+    #[cfg(not(target_os = "android"))]
+    probe_endpoint: Option<probe_listener::ProbeEndpoint>,
     #[cfg(not(target_os = "android"))]
     pending_observer: Option<least_ping::Prepared>,
     #[cfg(not(target_os = "android"))]
@@ -99,6 +111,12 @@ impl BlazeCoreProcess {
             private_directory: None,
             connection: None,
             port_override,
+            #[cfg(any(windows, target_os = "linux"))]
+            live: None,
+            #[cfg(not(target_os = "android"))]
+            pending_probe: None,
+            #[cfg(not(target_os = "android"))]
+            probe_endpoint: None,
             #[cfg(not(target_os = "android"))]
             pending_observer: None,
             #[cfg(not(target_os = "android"))]
@@ -143,19 +161,68 @@ impl BlazeCoreProcess {
         cancel: &Cancellation,
     ) -> Result<private::PrivateDirectory, ClientError> {
         #[cfg(not(target_os = "android"))]
-        if let Some(prepared) = least_ping::Prepared::for_profile(profile)? {
+        {
+            let observer = least_ping::Prepared::for_profile(profile)?;
+            let mut probe = probe_listener::ProbeListener::reserve(profile)?;
             let mut configuration: serde_json::Value =
                 serde_json::from_slice(document).map_err(|_| ClientError::EngineInvalid)?;
-            prepared.decorate(&mut configuration)?;
-            let document = Zeroizing::new(
-                serde_json::to_vec(&configuration).map_err(|_| ClientError::EngineInvalid)?,
-            );
-            let directory = self.prepare_using(spec, &document, cancel)?;
-            self.pending_observer = Some(prepared);
-            return Ok(directory);
+            if let Some(prepared) = &observer {
+                prepared.decorate(&mut configuration)?;
+            }
+            if let Some(listener) = &mut probe {
+                if configuration["inbounds"][config::MAIN_INGRESS]["tun"].is_object() {
+                    listener.enable_icmp(profile)?;
+                }
+                listener.decorate(&mut configuration);
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                self.live = live::Session::attach(&mut configuration, &spec.expected_version);
+            }
+            let result = match self.check_probe_configuration(spec, &configuration, cancel) {
+                Err(ClientError::EngineInvalid)
+                    if probe
+                        .as_mut()
+                        .is_some_and(|listener| listener.remove_icmp(&mut configuration)) =>
+                {
+                    self.check_probe_configuration(spec, &configuration, cancel)
+                }
+                result => result,
+            };
+            #[cfg(any(windows, target_os = "linux"))]
+            let result = if matches!(result, Err(ClientError::EngineInvalid))
+                && self.live.take().is_some()
+            {
+                // Optional live management must not prevent ordinary startup.
+                // This is config validation, not a second runtime mutation.
+                live::remove_listener(&mut configuration);
+                self.check_probe_configuration(spec, &configuration, cancel)
+            } else {
+                result
+            };
+            let directory = result?;
+            self.pending_observer = observer;
+            self.pending_probe = probe;
+            Ok(directory)
         }
-        let _ = profile;
-        self.prepare_using(spec, document, cancel)
+        #[cfg(target_os = "android")]
+        {
+            let _ = profile;
+            self.prepare_using(spec, document, cancel)
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn check_probe_configuration(
+        &self,
+        spec: &TrustedEngineSpec,
+        configuration: &serde_json::Value,
+        cancel: &Cancellation,
+    ) -> Result<private::PrivateDirectory, ClientError> {
+        let document = Zeroizing::new(
+            serde_json::to_vec(configuration).map_err(|_| ClientError::EngineInvalid)?,
+        );
+        self.prepare_using(spec, &document, cancel)
     }
 
     #[cfg(all(test, windows))]
@@ -213,6 +280,7 @@ impl BlazeCoreProcess {
         #[cfg(not(target_os = "android"))]
         if let Err(error) = cancel.check() {
             self.pending_observer = None;
+            self.pending_probe = None;
             return Err(error);
         }
         let profile_path = directory.0.join(private::RUNTIME_PROFILE);
@@ -222,6 +290,11 @@ impl BlazeCoreProcess {
         if let Some(prepared) = observer.as_mut() {
             prepared.release_ports();
         }
+        #[cfg(not(target_os = "android"))]
+        let probe = self
+            .pending_probe
+            .take()
+            .map(probe_listener::ProbeListener::release);
         let (child, stdout) = RuntimeProcess::spawn(&directory.0, &profile_path)
             .map_err(|_| ClientError::EngineStart)?;
         self.child = Some(child);
@@ -245,7 +318,15 @@ impl BlazeCoreProcess {
             self.stop()?;
             return Err(error);
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(session) = self.live.as_mut() {
+            session.initialize();
+        }
         self.connection = Some(connection);
+        #[cfg(not(target_os = "android"))]
+        {
+            self.probe_endpoint = probe;
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(prepared) = observer {
             match prepared.start(cancel) {
@@ -271,6 +352,7 @@ impl ClientEnginePort for BlazeCoreProcess {
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
         let mut context = Self::new(self.proxy_spec(), self.data_directory.clone(), 0);
         context.connection = self.connection;
+        context.probe_endpoint = self.probe_endpoint.clone();
         let profile = profile.clone();
         let active = active.cloned();
         let settings = settings.clone();
@@ -293,6 +375,18 @@ impl ClientEnginePort for BlazeCoreProcess {
         }
     }
 
+    fn validate_network(
+        &self,
+        profiles: &[ProxyProfile],
+        policy: Option<&vpn_domain::routing::RoutingInput>,
+        cancel: &Cancellation,
+    ) -> Result<(), ClientError> {
+        for text in config::network_candidates(profiles, policy)? {
+            self.prepare_using(&self.proxy_spec(), text.as_bytes(), cancel)?;
+        }
+        Ok(())
+    }
+
     fn validate_profile(&self, profile: &ProxyProfile) -> Result<(), ClientError> {
         validate_profile(profile)
     }
@@ -302,8 +396,18 @@ impl ClientEnginePort for BlazeCoreProcess {
         true
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn supports_icmp_probe(&self) -> bool {
+        self.connection == Some(RunningConnection::Tun)
+            && self
+                .probe_endpoint
+                .as_ref()
+                .is_some_and(probe_listener::ProbeEndpoint::supports_icmp)
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn supports_active_tunnel_probe(&self) -> bool {
-        cfg!(windows)
+        self.probe_endpoint.is_some()
     }
 
     #[cfg(not(target_os = "android"))]
@@ -316,6 +420,24 @@ impl ClientEnginePort for BlazeCoreProcess {
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
         self.probe_tunnel_with_settings(profile, active, reuse_active_proxy, settings, cancel)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn try_update(
+        &mut self,
+        old: &ProxyProfile,
+        new: &ProxyProfile,
+        current: Option<&RoutingProfile>,
+        next: Option<&RoutingProfile>,
+    ) -> Result<(), vpn_application::session::RuntimeUpdateError> {
+        use vpn_application::session::RuntimeUpdateError as Failure;
+        let session = self.live.as_mut().ok_or(Failure::Unsupported)?;
+        let tunnel = self.connection == Some(RunningConnection::Tun);
+        if tunnel && !session.preserves_tun {
+            return Err(Failure::Unsupported);
+        }
+        let changes = live::edits(old, new, current, next, tunnel).ok_or(Failure::Unsupported)?;
+        session.update(changes)
     }
 
     fn supports_routing(&self, mode: ConnectionMode) -> bool {
@@ -395,6 +517,8 @@ impl ClientEnginePort for BlazeCoreProcess {
             }
             self.observer = None;
             self.pending_observer = None;
+            self.pending_probe = None;
+            self.probe_endpoint = None;
         }
         #[cfg(windows)]
         if let Some(guard) = self.system_proxy.as_mut() {
@@ -406,6 +530,10 @@ impl ClientEnginePort for BlazeCoreProcess {
         }
         self.child = None;
         self.connection = None;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.live = None;
+        }
         self.private_directory = None;
         Ok(())
     }

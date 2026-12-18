@@ -98,6 +98,7 @@ mod tests {
             uuid: "fixture".into(),
             revision: 1,
             input: RoutingInput {
+                anti_dpi: String::new(),
                 title: "Fixture".into(),
                 rules: vec![RouteRule {
                     target: RouteTarget::Cidr("203.0.113.0/24".into()),

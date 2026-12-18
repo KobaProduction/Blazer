@@ -1,39 +1,25 @@
 {
-  "schema": 1,
-  "windows-x86_64": {
-    "stable": {
-      "tag": "stable-0.1.2",
-      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
-      "version": "0.1.2",
-      "archive_sha256": "d85bb9ea8b3f360c31b803fda3facd1da0836535a781eeb3a4969e5ef740b294",
-      "executable_sha256": "3dcb1895b4fc7b39ba26d339a0bce5144bd426228c787d6d7fc951b69b02dd63",
-      "proxy_contract": 1
-    },
-    "nightly": {
-      "tag": "nightly-0.1.2",
-      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
-      "version": "0.1.2",
-      "archive_sha256": "ae4099548d84075b716d23bbe73b2ab59bba2a79151102fdf9741e0e8b37808d",
-      "executable_sha256": "2a84b7f147c409c665b8021caa4a6cdec02a1e541f6f4b9e9ac54b73b87904f3",
-      "proxy_contract": 1
-    }
+  "schema": 2,
+  "channels": {
+    "stable": "v0.33",
+    "nightly": "v0.33"
   },
-  "linux-x86_64": {
-    "stable": {
-      "tag": "stable-0.1.2",
-      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
-      "version": "0.1.2",
-      "archive_sha256": "2df5ec869c9a2dc208990769caa09367f680f4df056f81e7c5eed1bf6f53a0e7",
-      "executable_sha256": "84eb2455070e6ae736f619b2c6177eda8567b795f97ac6cf82f467a7be35a5a5",
-      "proxy_contract": 1
-    },
-    "nightly": {
-      "tag": "nightly-0.1.2",
-      "commit": "54e14e8aadb01271ecf27f38831789ce1bf24e90",
-      "version": "0.1.2",
-      "archive_sha256": "2df5ec869c9a2dc208990769caa09367f680f4df056f81e7c5eed1bf6f53a0e7",
-      "executable_sha256": "84eb2455070e6ae736f619b2c6177eda8567b795f97ac6cf82f467a7be35a5a5",
-      "proxy_contract": 1
+  "releases": {
+    "v0.33": {
+      "commit": "ee51e782f3e72f582d2142c10c46daf8efb17b24",
+      "proxy_contract": 1,
+      "windows-x86_64": {
+        "archive_sha256": "532d01d97f425f5e865e4756f7a1a40822a9c3634515be9457fea3e782ff1253",
+        "executable_sha256": "16386bb7c05dd7fc4a0fd22532b9a9575f06bf374ccd795975a5d7211acf32cf"
+      },
+      "linux-x86_64": {
+        "archive_sha256": "4c8b097f12c8873b3103af6c1de6919cdffd5d9dabbc943b50f1a33c5f5bcc7c",
+        "executable_sha256": "0ad8d1c0c87fcef0f0613d7437c8289e7d42377174b5befc11519e3f1ae87ffc"
+      },
+      "android-arm64": {
+        "archive_sha256": "e9019cb670591a5c471f193257e7a0c7390c4361c69bad297af599fbaeb32ef3",
+        "executable_sha256": "3824286d66e060d41c4dfcee8e665f6b7754e9f1c366a85afca34915f00aa136"
+      }
     }
   }
 }

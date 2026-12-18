@@ -167,6 +167,7 @@ fn backend(directory: &TestDirectory, control: Arc<Control>, count: usize) -> Te
             attempts: 3,
             warmup: false,
             strategy: ProbeStrategy::Minimum,
+            ..ProbeSettings::default()
         },
     });
     backend

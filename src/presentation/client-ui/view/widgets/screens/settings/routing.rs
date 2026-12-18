@@ -2,20 +2,28 @@ use vpn_presentation::localization::{self, Key, Locale};
 use vpn_presentation::model::Intent;
 use vpn_presentation::session::{
     RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingProfile, RoutingSelection,
+    RuntimeUpdateError,
 };
 
 use super::{
     GROUP_GAP, ROW_HEIGHT, ViewFrame, choice_row, divider, group, link_row, row_note, setting_row,
-    text_row, toggle_row,
+    text_row,
 };
 use crate::view::settings_state::{DnsType, RoutingDialog, RoutingProfileDraft};
-use crate::view::view_model::{Screen, SettingsPage};
+use crate::view::view_model::{RoutingReconnectPath, Screen, SettingsPage};
 use crate::view::widgets::controls::{roomy_input, select_value, selector};
 use crate::view::widgets::text_edit::TextActions;
 
 const ROUTING_DIALOG_WIDTH: f32 = 360.0;
 const PROFILE_TITLE_LIMIT: usize = 127;
 const DETAIL_BUTTON_WIDTH: f32 = 28.0;
+
+fn reconnect_action(path: RoutingReconnectPath) -> Key {
+    match path {
+        RoutingReconnectPath::Direct => Key::RoutingApplyNow,
+        RoutingReconnectPath::ThroughHost => Key::RoutingOpenConnection,
+    }
+}
 const PREVIEW_GEOIP: &str =
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat";
 const PREVIEW_GEOSITE: &str =
@@ -109,10 +117,78 @@ impl<'a> ViewFrame<'a> {
 
     pub(super) fn routing_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(self.tr(Key::RoutingExplanation));
+        self.runtime_actions(ui);
         self.routing_status(ui);
         self.default_routing_profile(ui);
         self.routing_profiles(ui);
+        self.anti_dpi_library(ui);
         self.routing_subscriptions(ui);
+    }
+
+    fn runtime_actions(&mut self, ui: &mut egui::Ui) {
+        if !self.snapshot.routing.dirty {
+            return;
+        }
+        ui.label(self.tr(Key::RuntimeDirty));
+        ui.horizontal_wrapped(|ui| {
+            let enabled = self.routing_writable();
+            if ui
+                .add_enabled(
+                    enabled && self.snapshot.routing.pending_reconnect.is_none(),
+                    egui::Button::new(self.tr(Key::RuntimeSave)),
+                )
+                .clicked()
+            {
+                self.emit(Intent::SaveRuntime);
+            }
+            if ui
+                .add_enabled(
+                    enabled && self.snapshot.routing.can_rollback,
+                    egui::Button::new(self.tr(Key::RuntimeRollback)),
+                )
+                .clicked()
+            {
+                self.emit(Intent::RollbackRuntime);
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new(self.tr(Key::RuntimeRevert)))
+                .clicked()
+            {
+                self.emit(Intent::RevertRuntime);
+            }
+        });
+    }
+
+    fn anti_dpi_library(&mut self, ui: &mut egui::Ui) {
+        let mut open = None;
+        group(ui, Some("Anti-DPI"), |ui| {
+            for profile in &self.snapshot.routing.catalog.profiles {
+                if !profile.input.anti_dpi.is_empty()
+                    && ui
+                        .push_id(("anti-dpi", &profile.uuid), |ui| {
+                            link_row(ui, &profile.input.title)
+                        })
+                        .inner
+                {
+                    open = Some(RoutingProfileDraft::from_profile(profile));
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.routing_writable(),
+                    egui::Button::new(self.tr(Key::AntiDpiNew)),
+                )
+                .clicked()
+            {
+                open = Some(RoutingProfileDraft {
+                    anti_dpi: crate::view::widgets::network_forms::default_policy(),
+                    ..Default::default()
+                });
+            }
+        });
+        if let Some(draft) = open {
+            self.open_routing_editor(Some(draft), false);
+        }
     }
 
     fn routing_status(&mut self, ui: &mut egui::Ui) {
@@ -141,33 +217,76 @@ impl<'a> ViewFrame<'a> {
             });
         });
         if let Some(pending) = &routing.pending_reconnect {
-            ui.weak(self.tr(Key::RoutingPendingReconnect));
-            if ui
-                .add_enabled(
-                    self.routing_writable(),
-                    egui::Button::new(self.tr(Key::RoutingApplyNow)),
-                )
-                .clicked()
-            {
-                self.view.routing_reconnect.confirmation = Some(pending.clone());
+            self.runtime_notice(ui);
+            let path = self.view.routing_reconnect_path();
+            if path.can_offer(routing.update_error.as_ref()) {
+                self.reconnect_offer(ui, path, pending);
             }
         }
+    }
+
+    fn reconnect_offer(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: RoutingReconnectPath,
+        pending: &vpn_presentation::session::RoutingReconnect,
+    ) {
+        if path == RoutingReconnectPath::ThroughHost {
+            ui.weak(self.tr(Key::RoutingHostReconnectHelp));
+        }
+        if ui
+            .add_enabled(
+                self.routing_writable(),
+                egui::Button::new(self.tr(reconnect_action(path))),
+            )
+            .clicked()
+        {
+            match path {
+                RoutingReconnectPath::Direct => {
+                    self.view.routing_reconnect.confirmation = Some(pending.clone());
+                }
+                RoutingReconnectPath::ThroughHost => {
+                    self.emit(Intent::ReconnectRouting(pending.clone()));
+                }
+            }
+        }
+    }
+
+    fn runtime_notice(&self, ui: &mut egui::Ui) {
+        let message = match self.snapshot.routing.update_error.as_ref() {
+            Some(RuntimeUpdateError::RestartRequired(fields)) => {
+                ui.label(self.tr(Key::RuntimeIncompatible));
+                for path in fields {
+                    ui.monospace(path);
+                }
+                return;
+            }
+            Some(RuntimeUpdateError::Rejected) => Key::RuntimeRejected,
+            Some(RuntimeUpdateError::Conflict) => Key::RuntimeConflict,
+            Some(RuntimeUpdateError::Unknown) => Key::RuntimeUnknown,
+            _ => Key::RoutingPendingReconnect,
+        };
+        ui.weak(self.tr(message));
     }
 
     pub(in crate::view::widgets) fn routing_reconnect_dialog(&mut self, ui: &egui::Ui) {
         let Some(pending) = self.view.routing_reconnect.confirmation.take() else {
             return;
         };
+        let path = self.view.routing_reconnect_path();
         let modal = egui::Modal::new(egui::Id::unique("routing-reconnect")).show(ui.ctx(), |ui| {
             ui.set_width(routing_dialog_width(ui));
             ui.heading(self.tr(Key::RoutingConfirmReconnect));
-            ui.label(self.tr(Key::RoutingPendingReconnect));
+            self.runtime_notice(ui);
+            if path == RoutingReconnectPath::ThroughHost {
+                ui.weak(self.tr(Key::RoutingHostReconnectHelp));
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 let apply = ui
                     .add_enabled(
                         self.routing_writable(),
-                        egui::Button::new(self.tr(Key::RoutingApplyNow)),
+                        egui::Button::new(self.tr(reconnect_action(path))),
                     )
                     .clicked();
                 let defer = ui
@@ -191,6 +310,14 @@ impl<'a> ViewFrame<'a> {
         };
         let title = self
             .routing_profile_by_uuid(&selection.profile_uuid)
+            .or_else(|| {
+                self.snapshot
+                    .routing
+                    .catalog
+                    .providers
+                    .values()
+                    .find(|p| p.uuid == selection.profile_uuid)
+            })
             .map_or(self.tr(Key::RoutingProfile), |profile| {
                 profile.input.title.as_str()
             });
@@ -228,6 +355,7 @@ impl<'a> ViewFrame<'a> {
                     enabled: selected.is_some(),
                     profile_uuid: selected,
                     ignore_provider: false,
+                    anti_dpi_source: None,
                 },
             });
         }
@@ -307,23 +435,69 @@ impl<'a> ViewFrame<'a> {
         let catalog = &self.snapshot.routing.catalog;
         let current = catalog.assignments.get(uuid).cloned().unwrap_or_default();
         let mut assignment = current.clone();
-        self.subscription_routing_options(ui, &source.title, &mut assignment);
+        ui.label(&source.title);
+        if !self
+            .snapshot
+            .provider_subscriptions
+            .iter()
+            .any(|p| p.subscription_uuid == *uuid && p.raw_config_hidden)
+            && let Some(policy) = catalog.providers.get(uuid)
+        {
+            ui.collapsing(self.tr(Key::RoutingFromProvider), |ui| {
+                ui.label(&policy.input.title);
+                for rule in &policy.input.rules {
+                    ui.monospace(format!("{:?} → {:?}", rule.target, rule.action));
+                }
+                if !policy.input.anti_dpi.is_empty() {
+                    ui.monospace(&policy.input.anti_dpi);
+                }
+            });
+        }
+        ui.add_enabled_ui(self.routing_writable(), |ui| {
+            ui.label("Anti-DPI");
+            ui.selectable_value(
+                &mut assignment.anti_dpi_source,
+                None,
+                self.tr(Key::Automatic),
+            );
+            ui.selectable_value(
+                &mut assignment.anti_dpi_source,
+                Some("off".into()),
+                self.tr(Key::SettingDisabled),
+            );
+            ui.selectable_value(
+                &mut assignment.anti_dpi_source,
+                Some("global".into()),
+                self.tr(Key::RoutingUseGlobal),
+            );
+            for profile in &catalog.profiles {
+                if !profile.input.anti_dpi.is_empty() {
+                    ui.selectable_value(
+                        &mut assignment.anti_dpi_source,
+                        Some(profile.uuid.clone()),
+                        &profile.input.title,
+                    );
+                }
+            }
+        });
         let mut open = None;
         group(ui, Some(self.tr(Key::RoutingRuleSelection)), |ui| {
             let writable = self.routing_writable();
-            if subscription_rule(
-                ui,
-                self.tr(Key::RoutingUseGlobal),
-                None,
-                &mut assignment.profile_uuid,
-                writable,
-            ) {
-                open = Some(
-                    catalog
-                        .default_profile_uuid
-                        .as_deref()
-                        .and_then(|uuid| catalog.lookup(uuid)),
-                );
+            for (key, enabled, ignore) in [
+                (Key::Automatic, false, false),
+                (Key::RoutingUseGlobal, false, true),
+                (Key::RoutingOff, true, true),
+            ] {
+                let selected = assignment.profile_uuid.is_none()
+                    && (assignment.enabled, assignment.ignore_provider) == (enabled, ignore);
+                if ui
+                    .add_enabled(writable, egui::RadioButton::new(selected, self.tr(key)))
+                    .clicked()
+                {
+                    assignment.profile_uuid = None;
+                    assignment.enabled = enabled;
+                    assignment.ignore_provider = ignore;
+                }
             }
             for profile in &catalog.profiles {
                 divider(ui);
@@ -339,6 +513,10 @@ impl<'a> ViewFrame<'a> {
                 }
             }
         });
+        if assignment.profile_uuid.is_some() && assignment.profile_uuid != current.profile_uuid {
+            assignment.enabled = true;
+            assignment.ignore_provider = false;
+        }
         if assignment != current {
             self.emit(Intent::SetRoutingAssignment {
                 subscription_uuid: Some(uuid.clone()),
@@ -348,35 +526,6 @@ impl<'a> ViewFrame<'a> {
         if let Some(profile) = open {
             self.open_routing_editor(profile.map(RoutingProfileDraft::from_profile), true);
         }
-    }
-
-    fn subscription_routing_options(
-        &self,
-        ui: &mut egui::Ui,
-        title: &str,
-        assignment: &mut RoutingAssignment,
-    ) {
-        let locale = self.view.locale;
-        group(ui, Some(self.tr(Key::RoutingGeneral)), |ui| {
-            setting_row(ui, self.tr(Key::SubscriptionName), |ui| {
-                ui.add(egui::Label::new(title).truncate());
-            });
-            divider(ui);
-            ui.add_enabled_ui(self.routing_writable(), |ui| {
-                toggle_row(ui, locale, Key::RoutingEnabled, &mut assignment.enabled);
-            });
-            divider(ui);
-            ui.add_enabled_ui(false, |ui| {
-                toggle_row(
-                    ui,
-                    locale,
-                    Key::RoutingIgnoreImport,
-                    &mut assignment.ignore_provider,
-                );
-            })
-            .response
-            .on_disabled_hover_text(self.tr(Key::SettingUnavailable));
-        });
     }
 
     fn routing_profile_by_uuid(&self, uuid: &str) -> Option<&'a RoutingProfile> {
@@ -801,6 +950,22 @@ fn profile_editor(
             );
         });
         rule_editor(ui, locale, &mut draft.rules);
+        ui.collapsing("Anti-DPI", |ui| {
+            crate::view::widgets::network_forms::anti_dpi(
+                ui,
+                locale,
+                &mut draft.anti_dpi,
+                &draft.rules,
+            );
+            ui.label("JSON");
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.anti_dpi)
+                    .code_editor()
+                    .desired_rows(7)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(65536),
+            );
+        });
         ui.add_enabled(
             !draft.title.trim().is_empty(),
             egui::Button::new(localization::text(locale, Key::Save)),
@@ -935,6 +1100,7 @@ enum TargetKind {
     Domain,
     Suffix,
     Cidr,
+    Predicate,
 }
 
 fn target_editor(ui: &mut egui::Ui, locale: Locale, target: &mut RouteTarget) {
@@ -942,6 +1108,7 @@ fn target_editor(ui: &mut egui::Ui, locale: Locale, target: &mut RouteTarget) {
         RouteTarget::Domain(value) => (TargetKind::Domain, value),
         RouteTarget::DomainSuffix(value) => (TargetKind::Suffix, value),
         RouteTarget::Cidr(value) => (TargetKind::Cidr, value),
+        RouteTarget::Predicate(value) => (TargetKind::Predicate, value),
     };
     let mut kind = original;
     choice_row(
@@ -953,6 +1120,7 @@ fn target_editor(ui: &mut egui::Ui, locale: Locale, target: &mut RouteTarget) {
             (TargetKind::Domain, Key::RoutingExactDomain),
             (TargetKind::Suffix, Key::RoutingDomainSuffix),
             (TargetKind::Cidr, Key::RoutingCidr),
+            (TargetKind::Predicate, Key::RoutingPredicate),
         ],
     );
     text_row(ui, locale, Key::RoutingRuleValue, value);
@@ -962,6 +1130,7 @@ fn target_editor(ui: &mut egui::Ui, locale: Locale, target: &mut RouteTarget) {
             TargetKind::Domain => RouteTarget::Domain(value),
             TargetKind::Suffix => RouteTarget::DomainSuffix(value),
             TargetKind::Cidr => RouteTarget::Cidr(value),
+            TargetKind::Predicate => RouteTarget::Predicate(value),
         };
     }
 }

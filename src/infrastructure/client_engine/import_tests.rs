@@ -385,6 +385,7 @@ fn approved_blazecore_validates_scoped_routing_and_dns_options() {
         uuid: "e3005818-0152-4e86-ac8a-4ee982318128".into(),
         revision: 1,
         input: RoutingInput {
+            anti_dpi: String::new(),
             title: "Policy".into(),
             rules: vec![
                 RouteRule {
@@ -430,6 +431,308 @@ fn approved_blazecore_validates_scoped_routing_and_dns_options() {
         check.arg("check").arg(&input);
         run_bounded(check, &cancellation(), ClientError::EngineInvalid).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Windows BlazeCore executable"]
+fn approved_blazecore_validates_anti_dpi_subscription() {
+    let binary = trusted_binary();
+    let temp = FixtureRoot::new();
+    let private = private::PrivateDirectory::create(&temp.0).unwrap();
+    let entry = json!({
+        "version":1,
+        "settings":{"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}}},
+        "outbounds":{"vpn":{"protocol":{"type":"socks"},"server":"127.0.0.1:1080"}},
+        "inbounds":{"client":{"listen":"127.0.0.1:1081","protocol":{"type":"mixed"},"routing":"egress"}},
+        "routing":{"egress":{"rules":[
+            {"match":{"domain":["test.example"]},"action":{"type":"route","target":"direct"},"anti_dpi":"web"},
+            {"match":{"domain":["blocked.example"]},"action":{"type":"reject"}}
+        ],"default":{"type":"route","target":"vpn"}}}
+    });
+    let parsed = SubscriptionNormalizer
+        .normalize_subscription(entry.to_string().as_bytes())
+        .unwrap();
+    let routing = RoutingProfile {
+        uuid: "test".into(),
+        revision: 1,
+        input: parsed.routing.unwrap(),
+    };
+    let profile = &parsed.profiles[0];
+    let bytes = config::render(profile, 40_000, Some(&routing)).unwrap();
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let android = config::render_android_routed(profile, 42, 1080, Some(&routing)).unwrap();
+    for doc in [&document, &android] {
+        assert_eq!(doc["settings"], entry["settings"]);
+        assert_eq!(
+            doc["routing"][config::MAIN_INGRESS]["rules"],
+            entry["routing"]["egress"]["rules"]
+        );
+    }
+    let input = private.0.join("routing.json");
+    fs::write(&input, bytes).unwrap();
+    let mut check = engine_command(&binary, &private.0);
+    check.arg("check").arg(&input);
+    run_bounded(check, &cancellation(), ClientError::EngineInvalid).unwrap();
+}
+
+fn management_engine() -> (FixtureRoot, BlazeCoreProcess) {
+    let path = PathBuf::from(std::env::var_os("BLAZER_DEV_CORE").expect("debug core path"));
+    let root = FixtureRoot::new();
+    let engine = BlazeCoreProcess::new(
+        TrustedEngineSpec {
+            expected_sha256: std::env::var("BLAZER_DEV_CORE_HASH").unwrap(),
+            expected_version: std::env::var("BLAZER_DEV_CORE_VERSION").unwrap(),
+            source_path: path,
+        },
+        root.0.clone(),
+        0,
+    );
+    (root, engine)
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied local management-capable debug core"]
+fn live_managed_selector_closes_old_stream_and_keeps_generation() {
+    let (_root, mut engine) = management_engine();
+    let peer = SubscriptionNormalizer
+        .normalize(b"socks5://127.0.0.1:1080#Live")
+        .unwrap()
+        .remove(0);
+    engine
+        .start(ConnectionMode::LocalProxy, &peer, 0, &cancellation())
+        .unwrap();
+    let Some(RunningConnection::LocalProxy(address)) = engine.connection else {
+        panic!()
+    };
+    let api = engine.live.as_ref().unwrap();
+    let mut current = api.request_json("GET", "/v1/runtime", "").unwrap();
+    let mut doc: Value =
+        serde_json::from_slice(&config::render(&peer, address.port(), None).unwrap()).unwrap();
+    doc["outbounds"] =
+        json!({"east":{"protocol":{"type":"direct"}},"west":{"protocol":{"type":"direct"}}});
+    doc["groups"] = json!({"exit":{"type":"selector","default":"east","client_chains":[{"chain":["east"]},{"chain":["west"]}]}});
+    doc["routing"][config::MAIN_INGRESS]["default"] = routing::route("exit");
+    current.as_object_mut().unwrap().remove("ready");
+    current["config"] = doc;
+    let applied = api
+        .request_json("PUT", "/v1/runtime/config", &current.to_string())
+        .unwrap();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = local_socks_stream(address, target.local_addr().unwrap().port().to_be_bytes());
+    target.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut server = loop {
+        match target.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(error) => panic!("missing outbound connection: {error}"),
+        }
+    };
+    server.set_nonblocking(false).unwrap();
+    tune_stream(&server);
+    client.write_all(b"ping").unwrap();
+    let mut data = [0; 4];
+    server.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"ping");
+    api.request_json("PUT", "/proxies/exit", r#"{"name":"west"}"#);
+    assert_eq!(
+        api.request_json("GET", "/proxies/exit", "").unwrap()["now"],
+        "west"
+    );
+    match client.read(&mut data) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("old flow remained open: {other:?}"),
+    }
+    let final_state = api.request_json("GET", "/v1/runtime", "").unwrap();
+    assert_eq!(final_state["epoch"], applied["epoch"]);
+    assert_eq!(final_state["generation"], applied["generation"]);
+    proxy_echo(address);
+    let mut stream = local_socks_stream(address, target.local_addr().unwrap().port().to_be_bytes());
+    let patch = |state: &Value, key: &str, value: Value| {
+        let request = json!({"epoch":state["epoch"],"generation":state["generation"],"changes":[{
+            "op":"set","path":format!("/routing/{}/{key}",config::MAIN_INGRESS),"value":value
+        }]});
+        api.request_json("PATCH", "/v1/runtime/config", &request.to_string())
+            .unwrap()
+    };
+    let unchanged = patch(
+        &final_state,
+        "rules",
+        json!([{"match":{"domain":["test.example"]},"action":{"type":"reject"}}]),
+    );
+    stream.write_all(b"kept").unwrap();
+    let (mut retained, _) = target.accept().unwrap();
+    retained.set_nonblocking(false).unwrap();
+    tune_stream(&retained);
+    retained.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"kept");
+    patch(&unchanged, "default", routing::route("east"));
+    match stream.read(&mut data) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("rule switch retained the old flow: {other:?}"),
+    }
+    engine.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied local management-capable debug core"]
+fn live_transaction_preview_replace_rollback_and_revert() {
+    let (_root, mut engine) = management_engine();
+    let peer = SubscriptionNormalizer
+        .normalize(b"socks5://127.0.0.1:1080#Live")
+        .unwrap()
+        .remove(0);
+    engine
+        .start(ConnectionMode::LocalProxy, &peer, 0, &cancellation())
+        .unwrap();
+    let Some(RunningConnection::LocalProxy(address)) = engine.connection else {
+        panic!()
+    };
+    let api = engine.live.as_ref().unwrap();
+    let call = |method: &str, endpoint: &str, body: &Value| {
+        api.request_json(method, endpoint, &body.to_string())
+    };
+    let state = || api.request_json("GET", "/v1/runtime", "").unwrap();
+    let revision =
+        |current: &Value| json!({"epoch":current["epoch"],"generation":current["generation"]});
+    let initial = state();
+    let mut request = revision(&initial);
+    let mut document: Value =
+        serde_json::from_slice(&config::render(&peer, address.port(), None).unwrap()).unwrap();
+    document["outbounds"][routing::PROXY_OUTBOUND]["server"] = json!("127.0.0.1:1082");
+    request["config"] = document;
+    let preview = call("POST", "/v1/runtime/config/preview", &request).unwrap();
+    assert_eq!(preview["valid"], true);
+    assert_eq!(state(), initial);
+    let applied = call("PUT", "/v1/runtime/config", &request).unwrap();
+    assert_ne!(applied["generation"], initial["generation"]);
+    assert!(call("PUT", "/v1/runtime/config", &request).is_none());
+    let summary = api.request_json("GET", "/v1/runtime/config", "").unwrap();
+    assert_eq!(summary["dirty"], true);
+    assert!(!summary.to_string().contains("127.0.0.1"));
+    let rolled = call("POST", "/v1/runtime/config/rollback", &revision(&applied)).unwrap();
+    assert_eq!(
+        api.request_json("GET", "/v1/runtime/config", "").unwrap()["dirty"],
+        false
+    );
+    let mut patch = revision(&rolled);
+    patch["changes"] = json!([{"op":"set","path":format!("/routing/{}/rules",config::MAIN_INGRESS),"value":[{"match":{"domain":["test.example"]},"action":{"type":"reject"}}]}]);
+    let changed = call("PATCH", "/v1/runtime/config", &patch).unwrap();
+    call("POST", "/v1/runtime/config/revert", &revision(&changed)).unwrap();
+    assert_eq!(state()["epoch"], initial["epoch"]);
+    assert_eq!(
+        engine.connection,
+        Some(RunningConnection::LocalProxy(address))
+    );
+    engine.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied local management-capable debug core"]
+fn live_anti_dpi_switch_uses_private_pipe() {
+    let (_root, mut engine) = management_engine();
+    let profile = SubscriptionNormalizer
+        .normalize(b"socks5://127.0.0.1:1080#Routing")
+        .unwrap()
+        .remove(0);
+    let input = RoutingInput {
+        title: "test".into(),
+        rules: vec![RouteRule {
+            target: RouteTarget::Domain("test.example".into()),
+            action: RouteAction::Direct,
+        }],
+        ..Default::default()
+    };
+    let old = RoutingProfile {
+        uuid: "test".into(),
+        revision: 1,
+        input,
+    };
+    let mut next = old.clone();
+    next.input.anti_dpi =
+        json!({"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}},"anti_dpi":"web"})
+            .to_string();
+    engine
+        .start_with_routing(
+            ConnectionMode::LocalProxy,
+            &profile,
+            0,
+            Some(&old),
+            &cancellation(),
+        )
+        .unwrap();
+    engine
+        .validate_network(&[], Some(&next.input), &cancellation())
+        .unwrap();
+    let running = engine.poll().unwrap();
+    let mut invalid = next.clone();
+    invalid.input.anti_dpi =
+        json!({"anti_dpi_profiles":{"web":{"strategy":"not-a-strategy"}},"anti_dpi":"web"})
+            .to_string();
+    assert_eq!(
+        engine.validate_network(&[], Some(&invalid.input), &cancellation()),
+        Err(ClientError::EngineInvalid)
+    );
+    assert!(
+        engine
+            .try_update(&profile, &profile, Some(&old), Some(&invalid))
+            .is_err()
+    );
+    assert_eq!(engine.poll().unwrap(), running);
+    engine
+        .try_update(&profile, &profile, Some(&old), Some(&next))
+        .unwrap();
+    assert_eq!(engine.poll().unwrap(), running);
+    engine
+        .try_update(&profile, &profile, Some(&next), Some(&old))
+        .unwrap();
+    engine.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly supplied local management-capable debug core"]
+fn live_amnezia_switch_uses_private_pipe() {
+    let (_root, mut engine) = management_engine();
+    let input = format!(
+        "[Interface]\nPrivateKey = {WG_CLIENT_PRIVATE}\nAddress = 10.77.0.2/32\n[Peer]\nPublicKey = {WG_SERVER_PUBLIC}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:51820\n"
+    );
+    let plain = SubscriptionNormalizer
+        .normalize(input.as_bytes())
+        .unwrap()
+        .remove(0);
+    let awg = SubscriptionNormalizer
+        .normalize(
+            input
+                .replace("[Peer]", "Jc = 2\nJmin = 12\nJmax = 34\n[Peer]")
+                .as_bytes(),
+        )
+        .unwrap()
+        .remove(0);
+    engine
+        .start(ConnectionMode::LocalProxy, &plain, 0, &cancellation())
+        .unwrap();
+    engine
+        .validate_network(&[plain.clone(), awg.clone()], None, &cancellation())
+        .unwrap();
+    let running = engine.poll().unwrap();
+    engine.try_update(&plain, &awg, None, None).unwrap();
+    assert_eq!(engine.poll().unwrap(), running);
+    engine.try_update(&awg, &plain, None, None).unwrap();
+    engine.stop().unwrap();
 }
 
 pub(super) fn cancellation() -> Cancellation {
@@ -978,6 +1281,22 @@ fn proxy_echo(local: SocketAddr) {
     proxy_echo_exchanges(local, &[(REQUEST, RESPONSE)]);
 }
 
+fn local_socks_stream(local: SocketAddr, port: [u8; 2]) -> TcpStream {
+    let mut proxy = TcpStream::connect_timeout(&local, Duration::from_secs(3)).unwrap();
+    tune_stream(&proxy);
+    proxy.write_all(&[5, 1, 0]).unwrap();
+    let mut method = [0; 2];
+    proxy.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    proxy
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port[0], port[1]])
+        .unwrap();
+    let mut reply = [0; 10];
+    proxy.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    proxy
+}
+
 fn proxy_echo_exchanges(local: SocketAddr, exchanges: &'static [EchoExchange]) {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("own echo target");
     target.set_nonblocking(true).unwrap();
@@ -1006,18 +1325,7 @@ fn proxy_echo_exchanges(local: SocketAddr, exchanges: &'static [EchoExchange]) {
             }
         }
     });
-    let mut proxy = TcpStream::connect_timeout(&local, Duration::from_secs(3)).unwrap();
-    tune_stream(&proxy);
-    proxy.write_all(&[5, 1, 0]).unwrap();
-    let mut method = [0; 2];
-    proxy.read_exact(&mut method).unwrap();
-    assert_eq!(method, [5, 0]);
-    proxy
-        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port[0], port[1]])
-        .unwrap();
-    let mut reply = [0; 10];
-    proxy.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let mut proxy = local_socks_stream(local, port);
     for &(request, response) in exchanges {
         proxy.write_all(request).unwrap();
         let mut received = vec![0; response.len()];

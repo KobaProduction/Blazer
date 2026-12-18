@@ -38,7 +38,16 @@ fn profile() -> ProxyProfile {
         outbounds: ["a", "b", "fallback"]
             .map(|tag| GraphOutbound {
                 tag: tag.into(),
-                kind: GraphOutboundKind::Direct,
+                kind: if tag == "fallback" {
+                    GraphOutboundKind::Direct
+                } else {
+                    use vpn_application::client::ClientNormalizerPort;
+                    let proxy = crate::client_normalize::SubscriptionNormalizer
+                        .normalize(b"socks5://127.0.0.1:1080#Observer")
+                        .unwrap()
+                        .remove(0);
+                    GraphOutboundKind::Proxy(Box::new(proxy))
+                },
             })
             .into(),
         groups: vec![GraphGroup {

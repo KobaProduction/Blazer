@@ -43,7 +43,7 @@ pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             let context = &creation.egui_ctx;
-            let controller = open_controller(context).map_err(|error| {
+            let (controller, runtime) = open_controller(context).map_err(|error| {
                 std::io::Error::other(localization::text(Locale::Russian, error_key(error)))
             })?;
             let host = UiHost {
@@ -55,26 +55,36 @@ pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(import) = import {
                 view.prefill_import(import);
             }
-            Ok(Box::new(NativeView(view)))
+            Ok(Box::new(NativeView {
+                view,
+                _runtime: runtime,
+            }))
         }),
     )?;
     Ok(())
 }
 
-struct NativeView(BlazerView);
+struct NativeView {
+    view: BlazerView,
+    _runtime: Option<crate::runtime_socket::Server>,
+}
 
 impl eframe::App for NativeView {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.0.ui(ui);
+        self.view.ui(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.0.close();
+        self.view.close();
     }
 }
 
-fn open_controller(context: &egui::Context) -> Result<Controller, ClientError> {
-    let client = open_session(data_directory()?)?;
+fn open_controller(
+    context: &egui::Context,
+) -> Result<(Controller, Option<crate::runtime_socket::Server>), ClientError> {
+    let directory = data_directory()?;
+    let client = open_session(directory.clone())?;
+    let runtime = crate::runtime_socket::Server::start(directory, client.runtime_control()).ok();
     let dirty = Arc::new(AtomicBool::new(true));
     let signal = Arc::clone(&dirty);
     let context = context.clone();
@@ -82,7 +92,7 @@ fn open_controller(context: &egui::Context) -> Result<Controller, ClientError> {
         signal.store(true, Ordering::Release);
         context.request_repaint();
     }));
-    Ok(Controller::new(client, dirty))
+    Ok((Controller::new(client, dirty), runtime))
 }
 
 fn open_session(directory: PathBuf) -> Result<ClientHandle, ClientError> {
@@ -96,7 +106,7 @@ fn open_session(directory: PathBuf) -> Result<ClientHandle, ClientError> {
     )
 }
 
-fn data_directory() -> Result<PathBuf, ClientError> {
+pub(crate) fn data_directory() -> Result<PathBuf, ClientError> {
     let unavailable = ClientError::StorageUnavailable;
     let base = absolute_env_path("XDG_DATA_HOME")
         .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))

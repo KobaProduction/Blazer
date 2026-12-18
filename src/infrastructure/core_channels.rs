@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use vpn_application::updates::ReleaseChannel;
@@ -14,8 +13,8 @@ use crate::app_updates::{asset_response, read_response, valid_sha256};
 use crate::client_engine::TrustedEngineSpec;
 
 const PINS: &str = include_str!("../../scripts/blazecore-release-pins.json");
-const ASSET: &str = "blazecore-x86_64-pc-windows-msvc.tar.gz";
-const DOWNLOAD_ROOT: &str = "https://github.com/ArthurKoba/BlazeCore/releases/download";
+const ASSET: &str = "blazecore-windows-amd64.zip";
+const DOWNLOAD_ROOT: &str = "https://github.com/KobaProduction/BlazeCore/releases/download";
 const MAX_COMPRESSED: u64 = 128 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 192 * 1024 * 1024;
 const EXECUTABLE: &str = "blazecore.exe";
@@ -24,55 +23,58 @@ const EXECUTABLE: &str = "blazecore.exe";
 #[serde(deny_unknown_fields)]
 struct Catalog {
     schema: u32,
+    channels: Channels,
+    releases: std::collections::BTreeMap<String, Release>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Channels {
+    stable: String,
+    nightly: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    commit: String,
+    proxy_contract: u32,
     #[serde(rename = "windows-x86_64")]
-    windows: DesktopPins,
+    windows: Digests,
     #[serde(rename = "linux-x86_64")]
-    linux: DesktopPins,
+    linux: Digests,
+    #[serde(rename = "android-arm64")]
+    android: Digests,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DesktopPins {
-    #[serde(deserialize_with = "present_pin")]
-    stable: Option<Pin>,
-    #[serde(deserialize_with = "present_pin")]
-    nightly: Option<Pin>,
+struct Digests {
+    archive_sha256: String,
+    executable_sha256: String,
 }
 
-fn present_pin<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Pin>, D::Error> {
-    Option::deserialize(input)
+impl Release {
+    fn valid(&self) -> bool {
+        self.commit.len() == 40
+            && self.commit.bytes().all(is_lower_hex)
+            && self.proxy_contract == 1
+            && [&self.windows, &self.linux, &self.android]
+                .iter()
+                .all(|asset| {
+                    valid_sha256(&asset.archive_sha256) && valid_sha256(&asset.executable_sha256)
+                })
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Pin {
     tag: String,
-    commit: String,
     version: String,
     archive_sha256: String,
     executable_sha256: String,
-    proxy_contract: u32,
 }
 
 impl Pin {
-    fn valid(&self, channel: ReleaseChannel) -> bool {
-        self.valid_tag(channel)
-            && self.commit.len() == 40
-            && self.commit.bytes().all(is_lower_hex)
-            && valid_sha256(&self.archive_sha256)
-            && valid_sha256(&self.executable_sha256)
-            && self.proxy_contract == 1
-    }
-
-    fn valid_tag(&self, channel: ReleaseChannel) -> bool {
-        let prefix = match channel {
-            ReleaseChannel::Stable => "stable-",
-            ReleaseChannel::Nightly => "nightly-",
-        };
-        self.tag.strip_prefix(prefix) == Some(self.version.as_str())
-            && numeric_version(&self.version)
-    }
-
     fn specification(&self, path: PathBuf) -> TrustedEngineSpec {
         TrustedEngineSpec {
             source_path: path,
@@ -88,7 +90,7 @@ fn is_lower_hex(byte: u8) -> bool {
 
 fn numeric_version(value: &str) -> bool {
     let mut parts = value.split('.');
-    parts.clone().count() == 3
+    parts.clone().count() == 2
         && parts.all(|part| {
             part.parse::<u32>()
                 .is_ok_and(|number| number.to_string() == part)
@@ -97,25 +99,28 @@ fn numeric_version(value: &str) -> bool {
 }
 
 fn pin(channel: ReleaseChannel) -> Result<Pin, &'static str> {
-    let catalog: Catalog = serde_json::from_str(PINS).map_err(|_| "CoreCatalog: invalid JSON")?;
-    if catalog.schema != 1
-        || [&catalog.windows, &catalog.linux].into_iter().any(|pins| {
-            pins.stable
-                .as_ref()
-                .is_some_and(|pin| !pin.valid(ReleaseChannel::Stable))
-                || pins
-                    .nightly
-                    .as_ref()
-                    .is_some_and(|pin| !pin.valid(ReleaseChannel::Nightly))
-        })
-    {
-        return Err("CoreCatalog: invalid release pins");
-    }
-    match channel {
-        ReleaseChannel::Stable => catalog.windows.stable,
-        ReleaseChannel::Nightly => catalog.windows.nightly,
-    }
-    .ok_or("CoreCatalog: no approved release for this channel")
+    let mut catalog: Catalog =
+        serde_json::from_str(PINS).map_err(|_| "CoreCatalog: invalid JSON")?;
+    let tag = match channel {
+        ReleaseChannel::Stable => catalog.channels.stable,
+        ReleaseChannel::Nightly => catalog.channels.nightly,
+    };
+    let version = tag
+        .strip_prefix('v')
+        .filter(|v| numeric_version(v))
+        .ok_or("CoreCatalog: invalid release tag")?
+        .to_owned();
+    let release = catalog
+        .releases
+        .remove(&tag)
+        .filter(|release| catalog.schema == 2 && release.valid())
+        .ok_or("CoreCatalog: invalid release pins")?;
+    Ok(Pin {
+        tag,
+        version,
+        archive_sha256: release.windows.archive_sha256,
+        executable_sha256: release.windows.executable_sha256,
+    })
 }
 
 fn channel_name(channel: ReleaseChannel) -> &'static str {
@@ -222,41 +227,27 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
 }
 
 fn extract_engine(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    const REQUIRED: [&str; 4] = [
-        EXECUTABLE,
-        "LICENSE",
-        "THIRD_PARTY_NOTICES.md",
-        "licenses/dependencies.txt",
-    ];
-    let mut archive = tar::Archive::new(GzDecoder::new(bytes).take(MAX_EXTRACTED));
-    let mut present = [false; REQUIRED.len()];
-    let mut executable = Vec::new();
-    for entry in archive.entries().map_err(archive_error)? {
-        let mut entry = entry.map_err(archive_error)?;
-        let path = entry.path().map_err(archive_error)?;
-        let path = path.strip_prefix(".").unwrap_or(&path);
-        let Some(index) = REQUIRED.iter().position(|name| path == Path::new(name)) else {
-            continue;
-        };
-        if !entry.header().entry_type().is_file()
-            || present[index]
-            || entry.size() == 0
-            || entry.size() > MAX_COMPRESSED
-        {
-            return Err("CoreArchive: invalid or duplicate required entry".into());
-        }
-        present[index] = true;
-        if index == 0 {
-            entry.read_to_end(&mut executable).map_err(archive_error)?;
-        }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(archive_error)?;
+    if archive.len() != 1 {
+        return Err("CoreArchive: expected one executable".into());
     }
-    if !present.into_iter().all(|found| found) {
-        return Err("CoreArchive: executable or required notices are missing".into());
+    let entry = archive.by_index(0).map_err(archive_error)?;
+    let size = entry.size();
+    if entry.name() != EXECUTABLE || !entry.is_file() || !(1..=MAX_EXTRACTED).contains(&size) {
+        return Err("CoreArchive: invalid executable".into());
+    }
+    let mut executable = Vec::new();
+    entry
+        .take(size + 1)
+        .read_to_end(&mut executable)
+        .map_err(archive_error)?;
+    if executable.len() as u64 != size {
+        return Err("CoreArchive: incorrect executable size".into());
     }
     Ok(executable)
 }
 
-fn archive_error(error: std::io::Error) -> String {
+fn archive_error(error: impl std::fmt::Display) -> String {
     format!("CoreArchive: {error}")
 }
 
@@ -276,7 +267,7 @@ fn write_atomic(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::{Compression, write::GzEncoder};
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn both_channels_resolve_to_numbered_releases() {
@@ -287,30 +278,26 @@ mod tests {
     }
 
     fn bundle(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for &(name, bytes) in entries {
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(bytes.len() as u64);
-            header.set_cksum();
-            archive.append_data(&mut header, name, bytes).unwrap();
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
         }
-        archive.into_inner().unwrap().finish().unwrap()
+        archive.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn requires_notices_and_rejects_duplicate_binary() {
-        let entries: [(&str, &[u8]); 4] = [
-            ("blazecore.exe", b"fixture"),
-            ("LICENSE", b"MIT"),
-            ("THIRD_PARTY_NOTICES.md", b"notice"),
-            ("licenses/dependencies.txt", b"dependencies"),
-        ];
-        let bytes = bundle(&entries);
+    fn only_accepts_the_pinned_executable_layout() {
+        let bytes = bundle(&[(EXECUTABLE, b"fixture")]);
         assert_eq!(extract_engine(&bytes).unwrap(), b"fixture");
         assert!(verify_digest(&bytes, &"a".repeat(64)).is_err());
-        assert!(extract_engine(&bundle(&entries[..3])).is_err());
-        assert!(extract_engine(&bundle(&[entries[0], entries[0]])).is_err());
+        assert!(extract_engine(&bundle(&[(EXECUTABLE, b"")])).is_err());
+        assert!(extract_engine(&bundle(&[("nested/blazecore.exe", b"x")])).is_err());
+        assert!(extract_engine(&bundle(&[(EXECUTABLE, b"x"), ("extra", b"x")])).is_err());
+        assert!(extract_engine(&bytes[..8]).is_err());
+        assert!(!numeric_version("0.1.2"));
     }
 
     #[test]

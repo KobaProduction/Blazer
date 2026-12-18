@@ -74,6 +74,8 @@ pub enum ClientError {
     UnsupportedFormat,
     UnsupportedFeature,
     ProbeConnectionNotReusable,
+    ProbeIcmpUnsupported,
+    ProbeIcmpRequiresTun,
     UnsupportedXhttpUploadMethod,
     PayloadTooLarge,
     InvalidUrl,
@@ -184,6 +186,16 @@ pub enum ProxyProtocol {
 }
 
 impl ProxyProtocol {
+    pub fn is_wireguard(&self) -> bool {
+        matches!(
+            self,
+            Self::Native(NativeProxy {
+                kind: NativeProxyKind::WireGuard | NativeProxyKind::AmneziaWg,
+                ..
+            })
+        )
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Graph(_) => "Xray graph",

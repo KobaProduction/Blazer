@@ -63,7 +63,11 @@ impl ClientApplication {
             return Err(ClientError::InvalidInput);
         }
         let active = self.active.as_ref().ok_or(ClientError::InvalidInput)?;
-        let profile_uuid = active.profile_uuid.clone();
+        let profile_uuid = self
+            .catalog
+            .selected_profile_uuid
+            .clone()
+            .ok_or(ClientError::NoProfileSelected)?;
         let mode = active.mode;
         cancel.check()?;
         on_start(self);
@@ -86,20 +90,23 @@ impl ClientApplication {
         let routing = self
             .catalog
             .routing
-            .effective(profile.subscription_uuid.as_deref());
+            .resolved(profile.subscription_uuid.as_deref());
         cancel.check()?;
         self.services.engine.start_with_routing(
             mode,
             &profile.profile,
             self.catalog.settings.local_proxy_port,
-            routing,
+            routing.as_ref(),
             cancel,
         )?;
         self.active = Some(ActiveConnection {
+            settings_revision: 0,
+            update_error: None,
+            applied: profile.profile.clone(),
             connection_id: self.services.uuids.new_uuid(),
             profile_uuid: profile.profile.profile_uuid.clone(),
             mode,
-            routing: routing.cloned(),
+            routing,
         });
         Ok(())
     }

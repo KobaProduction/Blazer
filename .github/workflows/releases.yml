@@ -67,7 +67,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Stable requires a commit merged into main.' }
           }
           . ./scripts/blazecore-release-input.ps1
-          foreach ($platform in 'windows-x86_64', 'linux-x86_64') {
+          foreach ($platform in 'windows-x86_64', 'linux-x86_64', 'android-arm64') {
             Get-BlazeCorePin $env:BLAZER_RELEASE_CHANNEL $platform | Out-Null
           }
 
@@ -76,6 +76,8 @@ jobs:
     if: needs.preflight.outputs.channel != ''
     runs-on: windows-2025
     timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: target
     permissions:
       contents: read
     outputs:
@@ -89,6 +91,11 @@ jobs:
       - name: Install project toolchain
         shell: pwsh
         run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: blazer-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Windows installer
         shell: pwsh
         run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
@@ -113,6 +120,7 @@ jobs:
       contents: read
     env:
       RUSTUP_TOOLCHAIN: 1.95.0
+      CARGO_TARGET_DIR: target
     outputs:
       artifact-id: ${{ steps.package.outputs.artifact-id }}
     steps:
@@ -127,6 +135,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dpkg-dev rpm
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: blazer-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux client and native installers
         shell: pwsh
         run: ./scripts/release-github.ps1 -Stage Build -Platform linux-x86_64
@@ -149,6 +162,9 @@ jobs:
     if: needs.preflight.outputs.channel != ''
     runs-on: windows-2025
     timeout-minutes: 120
+    env:
+      CARGO_TARGET_DIR: target/android-client
+      KOBA_RUST_TARGET_ROOT: ${{ github.workspace }}/target/rust-target-ci
     environment: ${{ needs.preflight.outputs.channel }}
     permissions:
       contents: read
@@ -173,6 +189,14 @@ jobs:
         shell: pwsh
         run: |
           & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --sdk_root="$env:ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.1' 'ndk;27.2.12479018'
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: blazer-android-${{ hashFiles('scripts/blazecore-release-pins.json', 'scripts/android-native-build.ps1') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target/android-client
+            . -> target/rust-target-ci/blazecore
       - name: Build and sign the Android Nightly APK
         if: github.ref == 'refs/heads/main'
         shell: pwsh

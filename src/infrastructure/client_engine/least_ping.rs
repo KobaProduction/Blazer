@@ -72,10 +72,10 @@ impl Prepared {
                 .iter()
                 .find(|outbound| outbound.tag == tag)
                 .ok_or(ClientError::InvalidInput)?;
-            let address = if matches!(outbound.kind, GraphOutboundKind::Block) {
-                None
-            } else {
+            let address = if matches!(outbound.kind, GraphOutboundKind::Proxy(_)) {
                 Some(reserve(&mut reservations)?)
+            } else {
+                None
             };
             endpoints.push(Endpoint { tag, address });
         }

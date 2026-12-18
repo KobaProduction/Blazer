@@ -49,6 +49,7 @@ mod tests {
             uuid: "test".into(),
             revision: 1,
             input: RoutingInput {
+                anti_dpi: String::new(),
                 title: "TUN routing".into(),
                 rules: vec![RouteRule {
                     target: RouteTarget::Cidr("198.51.100.0/24".into()),

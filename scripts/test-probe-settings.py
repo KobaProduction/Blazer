@@ -24,6 +24,7 @@ HOST = "blazer-ping-fixture.invalid"
 HTTPS_HOST = "connectivitycheck.gstatic.com"
 HTTPS_URL = f"https://{HTTPS_HOST}/generate_204"
 HEAD_PATH = "/custom/ping?configured=head"
+HTTP_DELAY_MS = 80
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -67,7 +68,9 @@ def set_settings(executable, environment, method, http_method, attempts, strateg
     expected = {
         "ping_method": method, "ping_http_method": http_method,
         "ping_timeout_ms": "5000", "ping_warmup": str(warmup).lower(),
-        "ping_http_warmup_required": str(warmup or url.startswith("https://")).lower(),
+        "ping_http_warmup_required": str(
+            method in ("proxy", "auto") and (warmup or url.startswith("https://"))
+        ).lower(),
         "ping_attempts": str(attempts), "ping_strategy": strategy, "ping_url": url,
     }
     assert all(actual.get(key) == value for key, value in expected.items()), (
@@ -77,9 +80,9 @@ def set_settings(executable, environment, method, http_method, attempts, strateg
 
 def test_profile(executable, environment, profile):
     output = cli(executable, environment, "profile", "test", profile)
-    assert re.search(r"probe=reachable milliseconds=\d+", output), (
-        f"probe did not report reachable: {output}"
-    )
+    match = re.search(r"probe=reachable milliseconds=(\d+)", output)
+    assert match, f"probe did not report reachable: {output}"
+    return int(match[1])
 
 
 def read_exact(stream, count):
@@ -102,6 +105,7 @@ class FixtureServer(socketserver.ThreadingTCPServer):
         self.requests = []
         self.errors = []
         self.http_port = None
+        self.connect_delay_ms = 0
         self.allow_https = False
 
 
@@ -118,21 +122,12 @@ def serving(handler):
         worker.join(timeout=2)
 
 
-class TcpFixture(socketserver.BaseRequestHandler):
-    def handle(self):
-        self.server.connections.append(self.client_address)
-        self.request.settimeout(10)
-        with contextlib.suppress(OSError):
-            # TCP probes establish a connection and close it without payload.
-            while self.request.recv(1024):
-                pass
-
-
 class HttpFixture(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_HEAD(self):
         self.server.requests.append(("HEAD", self.path, self.client_address))
+        time.sleep(HTTP_DELAY_MS / 1000)
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -168,6 +163,7 @@ class SocksFixture(socketserver.BaseRequestHandler):
                 raise AssertionError(f"fixture rejected destination {destination}:{port}")
             with socket.create_connection(target, timeout=10) as remote:
                 self.server.connections.append((destination, port))
+                time.sleep(self.server.connect_delay_ms / 1000)
                 self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
                 self.forward(remote)
         except (OSError, EOFError):
@@ -186,33 +182,42 @@ class SocksFixture(socketserver.BaseRequestHandler):
                 (remote if source is self.request else self.request).sendall(data)
 
 
-def wait_for_count(values, expected):
-    deadline = time.monotonic() + 2
-    while len(values) < expected and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert len(values) == expected, f"expected {expected} connections, observed {len(values)}"
-
-
 def offline_checks(executable, directory):
-    icmp = environment_for(executable, directory / "icmp")
-    default = cli(executable, icmp, "ping-settings")
+    environment = environment_for(executable, directory / "defaults")
+    default = cli(executable, environment, "ping-settings")
     assert "ping_method=auto" in default and "ping_warmup=true" in default
     assert "ping_http_method=head" in default and "ping_attempts=2" in default
     assert "ping_http_warmup_required=true" in default
-    profile = import_socks(executable, icmp, 9)
-    set_settings(executable, icmp, "icmp", "get", 2, "median", HTTPS_URL)
-    test_profile(executable, icmp, profile)
-    print("PASS persisted preferences and native Windows ICMP")
-
-    with serving(TcpFixture) as tcp:
-        environment = environment_for(executable, directory / "tcp")
-        profile = import_socks(executable, environment, tcp.server_address[1])
-        set_settings(executable, environment, "tcp", "get", 3, "average", HTTPS_URL)
-        test_profile(executable, environment, profile)
-        wait_for_count(tcp.connections, 4)
-    print("PASS TCP warmup plus three measured connections")
-
     proxy_http_check(executable, directory)
+    proxy_transport_checks(executable, directory)
+
+
+def proxy_transport_checks(executable, directory):
+    with serving(HttpFixture) as http, serving(SocksFixture) as socks:
+        socks.http_port = http.server_address[1]
+        socks.connect_delay_ms = HTTP_DELAY_MS
+        environment = environment_for(executable, directory / "transport")
+        profile = import_socks(executable, environment, socks.server_address[1])
+        url = f"http://{HOST}{HEAD_PATH}"
+        for method in ("tcp", "auto"):
+            socks.connections.clear()
+            set_settings(executable, environment, method, "head", 2, "min", url, warmup=False)
+            latency = test_profile(executable, environment, profile)
+            assert latency >= socks.connect_delay_ms, f"{method} returned before upstream CONNECT: {latency}ms"
+            assert socks.connections == [(HOST, 80)] * 2, socks.connections
+            assert not http.requests, http.requests
+            assert not socks.errors, socks.errors
+            print(f"PASS {method} waited for upstream TCP CONNECT: {latency}ms")
+
+        socks.connections.clear()
+        cli(executable, environment, "ping-settings", "tun", "icmp", "head", "1000",
+            "cold", "1", "last", input_text="192.0.2.1\n")
+        settings = cli(executable, environment, "ping-settings")
+        assert "ping_method=auto" in settings and "ping_tun_method=icmp" in settings
+        assert "ping_icmp_target=192.0.2.1" in settings
+        test_profile(executable, environment, profile)
+        assert socks.connections == [(HOST, 80)]
+    print("PASS selecting ICMP for TUN preserves the proxy measurement")
 
 
 def proxy_http_check(executable, directory):
@@ -223,7 +228,8 @@ def proxy_http_check(executable, directory):
         url = f"http://{HOST}{HEAD_PATH}"
         set_settings(executable, environment, "proxy", "head", 2, "min", url)
         try:
-            test_profile(executable, environment, profile)
+            latency = test_profile(executable, environment, profile)
+            assert latency >= HTTP_DELAY_MS, f"HTTP delay was missing from the result: {latency}ms"
         except AssertionError:
             print(f"HTTP fixture diagnostics: errors={socks.errors}, requests={http.requests}, connections={socks.connections}")
             raise
@@ -232,7 +238,7 @@ def proxy_http_check(executable, directory):
         assert all(method == "HEAD" and path == HEAD_PATH for method, path, _ in http.requests)
         assert len({peer for _, _, peer in http.requests}) == 1, "HTTP connection was not reused"
         assert socks.connections == [(HOST, 80)], f"proxy connection was not reused: {socks.connections}"
-    print("PASS imported profile, custom HEAD URL and one warmed proxy connection")
+    print(f"PASS custom HEAD URL through one warmed proxy connection: {latency}ms with {HTTP_DELAY_MS}ms fixture delay")
 
 
 def online_https_check(executable, directory):

@@ -271,7 +271,7 @@ impl<'a> ViewFrame<'a> {
     fn server_ping_order(&self, row: &ServerRow<'_>) -> (u8, u64) {
         let profile_uuid = match row {
             ServerRow::Available(profile) => Some(profile.profile_uuid.as_str()),
-            ServerRow::Unavailable(profile) => profile.probe_id.as_deref(),
+            ServerRow::Unavailable(_) => None,
         };
         let Some(profile_uuid) = profile_uuid else {
             return (3, 0);
@@ -340,7 +340,7 @@ impl<'a> ViewFrame<'a> {
                     );
                 });
                 if !closed {
-                    self.catalog_rows(ui, profiles, self.group_ping_display(None), None);
+                    self.catalog_rows(ui, profiles, self.group_ping_display(None));
                 }
             });
         });
@@ -379,7 +379,7 @@ impl<'a> ViewFrame<'a> {
                     if let Some(display) = display {
                         self.provider_announcement(ui, display);
                     }
-                    self.catalog_rows(ui, profiles, self.group_ping_display(display), Some(uuid));
+                    self.catalog_rows(ui, profiles, self.group_ping_display(display));
                 }
             });
         });
@@ -451,13 +451,7 @@ impl<'a> ViewFrame<'a> {
         });
     }
 
-    fn catalog_rows(
-        &mut self,
-        ui: &mut egui::Ui,
-        profiles: &[ServerRow<'_>],
-        ping: PingDisplay,
-        subscription_uuid: Option<&str>,
-    ) {
+    fn catalog_rows(&mut self, ui: &mut egui::Ui, profiles: &[ServerRow<'_>], ping: PingDisplay) {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (index, profile) in profiles.iter().enumerate() {
             if index > 0 {
@@ -467,7 +461,7 @@ impl<'a> ViewFrame<'a> {
                 ServerRow::Available(profile) => self.profile_row(ui, profile, ping),
                 ServerRow::Unavailable(profile) => {
                     ui.push_id(("unavailable", index), |ui| {
-                        self.unavailable_profile_row(ui, profile, ping, subscription_uuid)
+                        self.unavailable_profile_row(ui, profile)
                     });
                 }
             }
@@ -836,15 +830,7 @@ impl<'a> ViewFrame<'a> {
         let has_profiles = self.snapshot.profiles.iter().any(|profile| {
             subscription_uuid.is_none_or(|uuid| profile.subscription_uuid.as_deref() == Some(uuid))
         });
-        let has_probe_targets =
-            self.snapshot
-                .unavailable_profiles
-                .iter()
-                .any(|(uuid, profiles)| {
-                    subscription_uuid.is_none_or(|selected| selected == uuid)
-                        && profiles.iter().any(|profile| profile.probe_id.is_some())
-                });
-        (!has_profiles && !has_probe_targets).then_some(Key::NoAvailableServers)
+        (!has_profiles).then_some(Key::NoAvailableServers)
     }
 
     fn ping_menu_item(&mut self, ui: &mut egui::Ui, key: Key, subscription_uuid: Option<&str>) {

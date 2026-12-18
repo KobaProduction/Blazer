@@ -34,6 +34,7 @@ impl ClientApplication {
         }
         let update = self.fetch_subscription_update(url, ProviderState::default(), cancel)?;
         let NormalizedSubscription {
+            routing,
             profiles,
             mut unavailable_profiles,
         } = update.profiles.ok_or(ClientError::Network)?;
@@ -42,6 +43,7 @@ impl ClientApplication {
         let title = self.subscription_title(title, &update.url, &update.provider)?;
         let subscription_uuid = self.services.uuids.new_uuid();
         let mut candidate = self.catalog.clone();
+        candidate.routing.set_provider(&subscription_uuid, routing);
         candidate.subscriptions.push(Subscription {
             subscription_uuid: subscription_uuid.clone(),
             title,
@@ -100,8 +102,10 @@ impl ClientApplication {
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         Subscription::validate_title_override(title)?;
-        self.reject_active_subscription(subscription_uuid)?;
         let current = self.subscription(subscription_uuid)?;
+        if current.url.expose() != url {
+            self.reject_active_subscription(subscription_uuid)?;
+        }
         let state = if current.url.expose() == url {
             current.provider.clone()
         } else {
@@ -122,11 +126,22 @@ impl ClientApplication {
                 &current.unavailable_profiles,
             );
             subscription.unavailable_profiles = profiles.unavailable_profiles;
+            candidate
+                .routing
+                .set_provider(subscription_uuid, profiles.routing);
             self.replace_subscription_profiles(
                 &mut candidate,
                 subscription_uuid,
                 profiles.profiles,
             )?;
+            if let Some(active) = self.active_profile_uuid()
+                && !candidate
+                    .profiles
+                    .iter()
+                    .any(|row| row.profile.profile_uuid == active)
+            {
+                return Err(ClientError::DisconnectFirst);
+            }
         }
         cancel.check()?;
         self.commit(candidate)
@@ -257,6 +272,11 @@ impl ClientApplication {
                 .normalize_subscription(&document.body)?,
         )?;
         cancel.check()?;
+        self.services.engine.validate_network(
+            &profiles.profiles,
+            profiles.routing.as_ref(),
+            cancel,
+        )?;
         let request_url = primary.url.clone();
         let (url, mut state) = stage_provider(
             source,
@@ -415,6 +435,7 @@ impl ClientApplication {
             .subscriptions
             .retain(|item| item.subscription_uuid != subscription_uuid);
         candidate.routing.assignments.remove(subscription_uuid);
+        candidate.routing.providers.remove(subscription_uuid);
         candidate
             .profiles
             .retain(|item| item.subscription_uuid.as_deref() != Some(subscription_uuid));

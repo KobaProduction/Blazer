@@ -30,6 +30,13 @@ pub trait SubscriptionSourcePort: Send {
 }
 
 pub trait ClientNormalizerPort: Send {
+    fn validate_anti_dpi(&self, input: &str) -> Result<(), ClientError> {
+        if input.is_empty() {
+            Ok(())
+        } else {
+            Err(ClientError::UnsupportedFeature)
+        }
+    }
     /// Translates supported input formats into profiles for the application.
     fn normalize(&self, input: &[u8]) -> Result<Vec<ProxyProfile>, ClientError>;
 
@@ -38,6 +45,7 @@ pub trait ClientNormalizerPort: Send {
 
 #[derive(Debug, Default)]
 pub struct NormalizedSubscription {
+    pub routing: Option<vpn_domain::routing::RoutingInput>,
     pub profiles: Vec<ProxyProfile>,
     pub unavailable_profiles: Vec<UnavailableProfile>,
 }
@@ -49,27 +57,6 @@ pub trait UuidPort: Send {
 /// An owned, cancellable measurement. It must release its resources before returning.
 pub type OwnedProbeTask = Box<dyn FnOnce(&Cancellation) -> Result<Duration, ClientError> + Send>;
 pub const MAX_CONCURRENT_PROFILE_PROBES: usize = 5;
-
-pub trait ProfileProbePort: Send {
-    fn prepare_probe(
-        &self,
-        _host: String,
-        _port: u16,
-        _settings: ProbeSettings,
-    ) -> Result<OwnedProbeTask, ClientError> {
-        Err(ClientError::UnsupportedFeature)
-    }
-    fn supports_icmp(&self) -> bool {
-        false
-    }
-    /// Each result corresponds to the endpoint at the same index.
-    fn connect_times(
-        &self,
-        endpoints: &[(&str, u16)],
-        settings: &ProbeSettings,
-        cancel: &Cancellation,
-    ) -> Result<Vec<Result<Duration, ClientError>>, ClientError>;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineRuntime {
@@ -114,6 +101,18 @@ pub trait ClientEnginePort: Send {
     fn capabilities(&self) -> ModeCapabilities;
     /// Checks that this engine can represent the profile without starting a connection.
     fn validate_profile(&self, profile: &ProxyProfile) -> Result<(), ClientError>;
+    fn validate_network(
+        &self,
+        _profiles: &[ProxyProfile],
+        _policy: Option<&vpn_domain::routing::RoutingInput>,
+        _cancel: &Cancellation,
+    ) -> Result<(), ClientError> {
+        Ok(())
+    }
+    /// Can generate and observe a remote ICMP echo through the selected profile.
+    fn supports_icmp_probe(&self) -> bool {
+        false
+    }
     fn supports_tunnel_probe(&self) -> bool {
         false
     }
@@ -138,6 +137,16 @@ pub trait ClientEnginePort: Send {
         local_port: u16,
         cancel: &Cancellation,
     ) -> Result<(), ClientError>;
+    /// Only acknowledge an edit after the engine confirms a new generation.
+    fn try_update(
+        &mut self,
+        _old: &ProxyProfile,
+        _new: &ProxyProfile,
+        _current: Option<&RoutingProfile>,
+        _next: Option<&RoutingProfile>,
+    ) -> Result<(), crate::session::RuntimeUpdateError> {
+        Err(crate::session::RuntimeUpdateError::Unsupported)
+    }
     fn supports_routing(&self, _mode: ConnectionMode) -> bool {
         false
     }
@@ -163,6 +172,5 @@ pub struct ClientServices {
     pub source: Box<dyn SubscriptionSourcePort>,
     pub normalizer: Box<dyn ClientNormalizerPort>,
     pub uuids: Box<dyn UuidPort>,
-    pub profile_probe: Box<dyn ProfileProbePort>,
     pub engine: Box<dyn ClientEnginePort>,
 }

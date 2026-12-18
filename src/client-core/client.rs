@@ -20,7 +20,6 @@ use vpn_infrastructure::client_engine::{
 };
 use vpn_infrastructure::client_http::HttpSubscriptionSource;
 use vpn_infrastructure::client_normalize::SubscriptionNormalizer;
-use vpn_infrastructure::client_probe::TcpProfileProbe;
 use vpn_infrastructure::client_store::{CatalogProtection, SealedCatalogStore};
 
 use crate::telemetry::Telemetry;
@@ -30,7 +29,11 @@ const COMMAND_CAPACITY: usize = 32;
 const ENGINE_CHECK_INTERVAL: Duration = Duration::from_millis(400);
 const EXPIRY_CLOCK_RECHECK: Duration = Duration::from_secs(60);
 mod probes;
+#[cfg(any(windows, target_os = "linux"))]
+mod runtime_control;
 use probes::ProbeQueue;
+#[cfg(any(windows, target_os = "linux"))]
+pub use runtime_control::RuntimeControl;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum SubscriptionRefreshMode {
@@ -92,6 +95,13 @@ struct Envelope {
 
 enum Work {
     Command(ClientCommand),
+    #[cfg(any(windows, target_os = "linux"))]
+    Runtime {
+        command: ClientCommand,
+        revision: u64,
+        deadline: Instant,
+        reply: SyncSender<Result<String, ClientError>>,
+    },
     Foreground(bool),
     PeriodicRefresh(Arc<CancellationSignal>),
     Shutdown,
@@ -683,7 +693,6 @@ fn default_services(
         source: Box::new(source),
         normalizer: Box::new(SubscriptionNormalizer),
         uuids: Box::new(SystemUuids),
-        profile_probe: Box::new(TcpProfileProbe),
         engine,
     };
     WorkerServices {
@@ -803,6 +812,40 @@ impl WorkerState {
         self.check_connected_engine(application, context);
         match message.work {
             Work::Shutdown => return false,
+            #[cfg(any(windows, target_os = "linux"))]
+            Work::Runtime {
+                command,
+                revision,
+                deadline,
+                reply,
+            } => {
+                let result = if Instant::now() >= deadline {
+                    Err(ClientError::Timeout)
+                } else if context
+                    .snapshot
+                    .read()
+                    .is_ok_and(|s| s.revision == revision)
+                {
+                    self.handle_queued(
+                        application,
+                        context,
+                        command,
+                        message.request_id,
+                        &mut refresh.schedule,
+                    );
+                    context
+                        .snapshot
+                        .read()
+                        .map_err(|_| ClientError::EngineStopped)
+                        .and_then(|s| {
+                            s.last_error
+                                .map_or_else(|| Ok(runtime_control::status(&s)), Err)
+                        })
+                } else {
+                    Err(ClientError::EngineReadiness)
+                };
+                let _ = reply.send(result);
+            }
             Work::Command(command) => self.handle_queued(
                 application,
                 context,
@@ -1104,7 +1147,6 @@ impl WorkerState {
             snapshot.profile_probe_available =
                 !self.cleanup_required && application.can_probe_profile();
             snapshot.probe_settings.clone_from(&catalog.settings.probe);
-            snapshot.probe_icmp_available = application.supports_icmp_probe();
             snapshot.subscriptions = subscriptions;
             snapshot.unavailable_profiles = catalog
                 .subscriptions
@@ -1494,6 +1536,9 @@ fn execute(
         ClientCommand::ReconnectRouting { pending } => {
             application.reconnect_routing(&pending, cancel, |_| {})
         }
+        ClientCommand::SaveRuntime => application.save_runtime(),
+        ClientCommand::RevertRuntime => application.revert_runtime(),
+        ClientCommand::RollbackRuntime => application.rollback_runtime(),
         ClientCommand::Disconnect => application.disconnect(),
         ClientCommand::SetLanguage { language } => application.set_language(language),
         ClientCommand::SetConnectionMode { mode } => application.set_connection_mode(mode),
@@ -1628,7 +1673,10 @@ fn command_event(command: &ClientCommand) -> Option<ClientEventKind> {
         ClientCommand::SelectProfile { .. } => ClientEventKind::ProfileSelected,
         ClientCommand::ProbeProfile { .. }
         | ClientCommand::ProbeProfiles { .. }
+        | ClientCommand::RollbackRuntime
+        | ClientCommand::RevertRuntime
         | ClientCommand::ReconnectRouting { .. } => return None,
+        ClientCommand::SaveRuntime => ClientEventKind::SettingsSaved,
         ClientCommand::RemoveProfile { .. } => ClientEventKind::ProfileRemoved,
         ClientCommand::Connect { mode } => ClientEventKind::Connected(*mode),
         ClientCommand::Disconnect => ClientEventKind::Disconnected,

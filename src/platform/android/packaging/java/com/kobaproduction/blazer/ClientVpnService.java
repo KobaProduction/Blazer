@@ -12,6 +12,8 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import com.blazecore.BlazeCoreNative;
@@ -20,14 +22,17 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 public final class ClientVpnService extends VpnService {
     private static final String CHANNEL = "vpn";
     private static final String TUN_ADDRESS = "10.233.0.1";
-    private static volatile ClientVpnService active;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicReference<ClientVpnService> active = new AtomicReference<>();
+    private final VpnTunnelLease tunnelLease = new VpnTunnelLease();
     private volatile boolean revoked;
-    private ParcelFileDescriptor descriptor;
+    private volatile ParcelFileDescriptor descriptor;
     private volatile long engineHandle;
     private long startRequest;
     private volatile RouteObserver routeObserver;
@@ -38,26 +43,26 @@ public final class ClientVpnService extends VpnService {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         startForeground(1, notification());
-        if (active != null) return START_NOT_STICKY;
-        active = this;
+        if (!active.compareAndSet(null, this)) return START_NOT_STICKY;
         startRequest = NativeSession.requestTunnelStart();
-        if (startRequest == 0) abandonStart();
+        if (startRequest == 0) releaseService();
         return START_NOT_STICKY;
     }
 
     static void onNativeUpdate() {
-        ClientVpnService service = active;
+        ClientVpnService service = active.get();
         if (service == null || service.startRequest == 0) return;
         int outcome = NativeSession.tunnelStartOutcome(service.startRequest);
         if (outcome == 0) return;
         service.startRequest = 0;
-        if (outcome < 0) service.abandonStart();
+        if (outcome < 0) service.releaseService();
     }
 
-    private void abandonStart() {
-        if (active != this) return;
-        active = null;
-        stopSelf();
+    private void releaseService() {
+        if (!active.compareAndSet(this, null)) return;
+        MAIN.post(() -> {
+            if (active.get() != this) stopSelf();
+        });
     }
 
     @Override public void onRevoke() {
@@ -65,22 +70,27 @@ public final class ClientVpnService extends VpnService {
     }
 
     @Override public void onDestroy() {
-        if (active == this) disconnect();
+        if (active.get() == this) disconnect();
         super.onDestroy();
     }
 
-    private void disconnect() {
+    private synchronized void disconnect() {
+        if (revoked) return;
         revoked = true;
-        NativeSession.disconnect();
+        tunnelLease.invalidate();
+        // A replacement may start before this callback runs; service startup also runs on main.
+        MAIN.post(() -> {
+            if (active.get() == this) NativeSession.disconnect();
+        });
     }
 
     static int openTunnel() {
-        ClientVpnService service = active;
+        ClientVpnService service = active.get();
         return service == null ? -1 : service.establishTunnel();
     }
 
     private int establishTunnel() {
-        if (revoked || descriptor != null) return -1;
+        if (revoked || active.get() != this || descriptor != null) return -1;
         try {
             RouteObserver observer = new RouteObserver(SystemClock::elapsedRealtime);
             NetworkRequest vpn = new NetworkRequest.Builder()
@@ -101,56 +111,79 @@ public final class ClientVpnService extends VpnService {
     }
 
     static boolean startTunnel(String config) {
-        ClientVpnService service = active;
-        if (service == null || service.revoked) return false;
-        service.engineHandle = BlazeCoreNative.start(config, service);
-        return service.engineHandle > 0;
+        ClientVpnService service = active.get();
+        return service != null && service.startOwnedTunnel(config);
+    }
+
+    private boolean startOwnedTunnel(String config) {
+        ParcelFileDescriptor tunnel = ownedInterface();
+        if (tunnel == null || engineHandle > 0 || !BlazeCoreNative.validConfig(config)
+                || ownedInterface() != tunnel) return false;
+        engineHandle = BlazeCoreNative.start(config, this);
+        if (engineHandle <= 0 || ownedInterface() != tunnel) return false;
+        tunnelLease.publish(tunnel, engineHandle);
+        return tunnelLease.capture(this::ownedInterface).getAsLong() == engineHandle;
+    }
+
+    private ParcelFileDescriptor ownedInterface() {
+        return !revoked && active.get() == this ? descriptor : null;
     }
 
     static boolean tunnelRunning() {
-        ClientVpnService service = active;
+        ClientVpnService service = active.get();
         return service != null && !service.revoked && service.engineHandle > 0 && BlazeCoreNative.isRunning();
     }
 
     static long tunnelHandle() {
-        ClientVpnService service = active;
-        return service == null || service.revoked ? 0 : service.engineHandle;
+        return ownedTunnel().getAsLong();
+    }
+
+    static String runtimeConfig(long expectedHandle, String request) {
+        return BlazeCoreNative.runtimeConfigForSession(expectedHandle, request, ownedTunnel());
+    }
+
+    private static LongSupplier ownedTunnel() {
+        ClientVpnService service = active.get();
+        return service == null ? () -> 0 : service.tunnelLease.capture(service::ownedInterface);
     }
 
     static boolean selectorControlReady(long expectedHandle) {
-        return expectedHandle > 0 && tunnelHandle() == expectedHandle
-            && BlazeCoreNative.selectorControlAvailable() && tunnelRunning();
+        LongSupplier lease = ownedTunnel();
+        return expectedHandle > 0 && lease.getAsLong() == expectedHandle
+            && BlazeCoreNative.selectorControlAvailable() && BlazeCoreNative.isRunning()
+            && lease.getAsLong() == expectedHandle;
     }
 
     static boolean selectOutbound(long expectedHandle, String group, String member) {
-        ClientVpnService service = active;
-        if (service == null || service.revoked || expectedHandle <= 0 || service.engineHandle != expectedHandle
-                || !BlazeCoreNative.selectorControlAvailable()) return false;
+        LongSupplier lease = ownedTunnel();
+        if (expectedHandle <= 0 || lease.getAsLong() != expectedHandle
+                || !BlazeCoreNative.selectorControlAvailable() || lease.getAsLong() != expectedHandle) return false;
         try {
-            return BlazeCoreNative.selectOutbound(expectedHandle, group, member) == 0;
+            return BlazeCoreNative.selectOutbound(expectedHandle, group, member) == 0
+                && lease.getAsLong() == expectedHandle;
         } catch (UnsatisfiedLinkError unavailableAbi) {
             return false;
         }
     }
 
     static long tunnelRouteLossMillis() {
-        ClientVpnService service = active;
+        ClientVpnService service = active.get();
         if (service == null || service.revoked) return Long.MAX_VALUE;
         RouteObserver observer = service.routeObserver;
         return observer == null ? Long.MAX_VALUE : observer.lossMillis();
     }
 
     static boolean stopTunnel() {
-        ClientVpnService service = active;
+        ClientVpnService service = active.get();
         if (service == null) return true;
+        service.tunnelLease.invalidate();
         if (service.engineHandle > 0) {
             BlazeCoreNative.stop(service.engineHandle);
             if (BlazeCoreNative.isRunning()) return false;
             service.engineHandle = 0;
         }
-        active = null;
         service.closeTunnel();
-        service.stopSelf();
+        service.releaseService();
         return true;
     }
 

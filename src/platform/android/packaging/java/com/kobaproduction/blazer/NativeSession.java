@@ -69,11 +69,19 @@ final class NativeSession {
 
     static boolean loadEngine() { return BlazeCoreNative.available(); }
     static int openTunnel() { return ClientVpnService.openTunnel(); }
+    static boolean validateConfig(String config) {
+        return com.blazecore.BlazeCoreNative.validConfig(config);
+    }
+
     static boolean startTunnel(String config) { return ClientVpnService.startTunnel(config); }
     static boolean tunnelRunning() { return ClientVpnService.tunnelRunning(); }
     static long tunnelRouteLossMillis() { return ClientVpnService.tunnelRouteLossMillis(); }
     static boolean stopTunnel() { return ClientVpnService.stopTunnel(); }
     static boolean selectorControlAvailable() { return BlazeCoreNative.selectorControlAvailable(); }
+    static boolean icmpProbeAvailable() { return BlazeCoreNative.icmpProbeAvailable(); }
+    static String runtimeConfig(long expectedHandle, String request) {
+        return ClientVpnService.runtimeConfig(expectedHandle, request);
+    }
     static long tunnelHandle() { return ClientVpnService.tunnelHandle(); }
     static boolean selectorControlReady(long expectedHandle) { return ClientVpnService.selectorControlReady(expectedHandle); }
     static boolean selectOutbound(long expectedHandle, String group, String member) { return ClientVpnService.selectOutbound(expectedHandle, group, member); }

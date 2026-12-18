@@ -32,6 +32,9 @@ pub struct DiagnosticSummary {
 }
 
 pub enum ClientCommand {
+    SaveRuntime,
+    RollbackRuntime,
+    RevertRuntime,
     AddSubscription {
         title: String,
         url: String,
@@ -360,12 +363,28 @@ impl From<&RoutingProfile> for RoutingSelection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingReconnect {
+    /// Also changes for peer edits and independent anti-DPI assignments.
+    pub settings_revision: u64,
     pub connection_id: String,
     pub target: Option<RoutingSelection>,
 }
 
+/// Host-independent outcome of an attempted live change. A missing reply
+/// must not be interpreted as either a rejection or an applied configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeUpdateError {
+    Unsupported,
+    RestartRequired(Vec<String>),
+    Rejected,
+    Conflict,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RoutingSnapshot {
+    pub update_error: Option<RuntimeUpdateError>,
+    pub dirty: bool,
+    pub can_rollback: bool,
     pub catalog: RoutingCatalog,
     pub saved: Option<RoutingSelection>,
     pub saved_for_active: Option<RoutingSelection>,
@@ -415,7 +434,6 @@ pub struct ClientSnapshot {
     pub probe_completions: Vec<ProbeCompletion>,
     pub profile_probe_available: bool,
     pub probe_settings: ProbeSettings,
-    pub probe_icmp_available: bool,
     pub selected_profile_uuid: Option<String>,
     pub active_profile_uuid: Option<String>,
     pub connection: ConnectionStatus,
@@ -456,7 +474,6 @@ impl Default for ClientSnapshot {
             probe_completions: Vec::new(),
             profile_probe_available: false,
             probe_settings: ProbeSettings::default(),
-            probe_icmp_available: false,
             selected_profile_uuid: None,
             active_profile_uuid: None,
             connection: ConnectionStatus::Disconnected,

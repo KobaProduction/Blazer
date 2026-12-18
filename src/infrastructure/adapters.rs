@@ -7,7 +7,6 @@ pub mod app_updates;
 pub mod client_engine;
 pub mod client_http;
 pub mod client_normalize;
-pub mod client_probe;
 pub mod client_store;
 #[cfg(windows)]
 pub mod core_channels;

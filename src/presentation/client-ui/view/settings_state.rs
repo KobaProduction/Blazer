@@ -271,6 +271,7 @@ pub(super) struct RoutingProfileDraft {
     pub profile_uuid: Option<String>,
     pub title: String,
     pub rules: Vec<RouteRule>,
+    pub anti_dpi: String,
     pub dns_type: DnsType,
     pub dns_endpoint: String,
     pub dns_server_name: String,
@@ -330,6 +331,7 @@ impl RoutingProfileDraft {
         let mut draft = Self {
             title: input.title.clone(),
             rules: input.rules.clone(),
+            anti_dpi: input.anti_dpi.clone(),
             ..Self::default()
         };
         match &input.dns {
@@ -365,6 +367,7 @@ impl RoutingProfileDraft {
         Some(RoutingInput {
             title: self.title.trim().to_owned(),
             rules: self.rules.clone(),
+            anti_dpi: self.anti_dpi.trim().to_owned(),
             dns: self.dns_policy()?,
         })
     }

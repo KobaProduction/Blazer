@@ -60,6 +60,33 @@ fn active_tunnel() -> BlazeCoreProcess {
     process
 }
 
+#[test]
+fn an_active_tunnel_without_a_probe_listener_never_uses_direct_http() {
+    let profile = wireguard(false);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    assert_eq!(
+        active_tunnel().probe_tunnel_at(&profile, Some(&profile), false, &cancellation(), &url),
+        Err(ClientError::UnsupportedFeature)
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+const PASSWORD: &str = "probe-fixture-password";
+
+fn tunnel_through(url: &str) -> BlazeCoreProcess {
+    let url = url::Url::parse(url).unwrap();
+    let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), url.port().unwrap());
+    let mut process = active_tunnel();
+    process.probe_endpoint =
+        Some(crate::client_engine::probe_listener::ProbeEndpoint::for_test(address, PASSWORD));
+    process
+}
+
 fn cancellation() -> Cancellation {
     Cancellation::new(Arc::default(), 1)
 }
@@ -68,17 +95,56 @@ fn accept_probe(listener: &TcpListener) -> std::net::TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(7);
     loop {
-        if let Ok((stream, _)) = listener.accept() {
+        if let Ok((mut stream, _)) = listener.accept() {
             stream.set_nonblocking(false).unwrap();
             stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            authorize_probe(&mut stream);
             return stream;
         }
         assert!(
             Instant::now() < deadline,
-            "probe never reached the OS network path"
+            "probe never reached the authenticated SOCKS listener"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn authorize_probe(stream: &mut std::net::TcpStream) {
+    fn read(stream: &mut std::net::TcpStream, size: usize) -> Vec<u8> {
+        let mut bytes = vec![0; size];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    let greeting = read(stream, 2);
+    assert_eq!(greeting[0], 5);
+    assert!(read(stream, usize::from(greeting[1])).contains(&2));
+    stream.write_all(&[5, 2]).unwrap();
+    let login = read(stream, 2);
+    assert_eq!(login[0], 1);
+    assert_eq!(read(stream, usize::from(login[1])), b"blazer-probe");
+    let password_length = usize::from(read(stream, 1)[0]);
+    assert_eq!(read(stream, password_length), PASSWORD.as_bytes());
+    stream.write_all(&[1, 0]).unwrap();
+
+    let request = read(stream, 4);
+    assert_eq!(request[..3], [5, 1, 0]);
+    match request[3] {
+        1 => {
+            read(stream, 4);
+        }
+        3 => {
+            let count = usize::from(read(stream, 1)[0]);
+            assert_eq!(read(stream, count), b"127.0.0.1");
+        }
+        other => panic!("unexpected SOCKS address type: {other}"),
+    }
+    let port = u16::from_be_bytes(read(stream, 2).try_into().unwrap());
+    assert_eq!(port, stream.local_addr().unwrap().port());
+    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
 }
 
 fn endpoint(status: &str) -> (String, std::thread::JoinHandle<()>) {
@@ -99,11 +165,11 @@ fn endpoint(status: &str) -> (String, std::thread::JoinHandle<()>) {
 }
 
 #[test]
-fn active_wireguard_and_amnezia_probe_uses_os_route_without_second_handshake() {
+fn active_wireguard_and_amnezia_probe_uses_authenticated_socks_without_second_handshake() {
     for amnezia in [false, true] {
-        let process = active_tunnel();
         let profile = wireguard(amnezia);
         let (url, worker) = endpoint("204 No Content");
+        let process = tunnel_through(&url);
         let result =
             process.probe_tunnel_at(&profile, Some(&profile), false, &cancellation(), &url);
         worker.join().unwrap();
@@ -138,9 +204,9 @@ fn active_tunnel_does_not_test_another_profile_through_a_nested_connection() {
 
 #[test]
 fn active_tunnel_probe_reports_http_failure_without_a_successful_ping() {
-    let process = active_tunnel();
     let profile = wireguard(true);
     let (url, worker) = endpoint("503 Service Unavailable");
+    let process = tunnel_through(&url);
     let result = process.probe_tunnel_at(&profile, Some(&profile), true, &cancellation(), &url);
     worker.join().unwrap();
     assert_eq!(result, Err(ClientError::Network));
@@ -148,10 +214,10 @@ fn active_tunnel_probe_reports_http_failure_without_a_successful_ping() {
 
 #[test]
 fn active_tunnel_probe_can_be_cancelled_while_waiting_for_the_response() {
-    let process = active_tunnel();
     let profile = wireguard(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let url = format!("http://{}/generate_204", listener.local_addr().unwrap());
+    let process = tunnel_through(&url);
     let signal = Arc::new(CancellationSignal::default());
     let cancel = Cancellation::new(Arc::clone(&signal), 1);
     let (done, release) = mpsc::channel();
@@ -223,9 +289,9 @@ fn keep_alive_endpoint(
 
 #[test]
 fn configured_head_and_custom_url_reuse_the_warmed_http_connection() {
-    let process = active_tunnel();
     let profile = wireguard(true);
     let (url, worker) = keep_alive_endpoint("HEAD", &[0, 0, 0], b"not-sent-for-head");
+    let process = tunnel_through(&url);
     let settings = ProbeSettings {
         http_method: ProbeHttpMethod::Head,
         url,
@@ -246,9 +312,9 @@ fn configured_head_and_custom_url_reuse_the_warmed_http_connection() {
 
 #[test]
 fn get_consumes_success_body_and_discards_warmup_from_average() {
-    let process = active_tunnel();
     let profile = wireguard(false);
     let (url, worker) = keep_alive_endpoint("GET", &[300, 10, 20], b"ready");
+    let process = tunnel_through(&url);
     let settings = ProbeSettings {
         http_method: ProbeHttpMethod::Get,
         url,
@@ -275,10 +341,10 @@ fn get_consumes_success_body_and_discards_warmup_from_average() {
 
 #[test]
 fn configured_timeout_applies_while_waiting_for_the_http_response() {
-    let process = active_tunnel();
     let profile = wireguard(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let url = format!("http://{}/generate_204", listener.local_addr().unwrap());
+    let process = tunnel_through(&url);
     let (done, release) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let mut stream = accept_probe(&listener);
@@ -311,9 +377,9 @@ fn configured_timeout_applies_while_waiting_for_the_http_response() {
 
 #[test]
 fn failed_warmup_aborts_without_publishing_a_latency() {
-    let process = active_tunnel();
     let profile = wireguard(true);
     let (url, worker) = endpoint("503 Service Unavailable");
+    let process = tunnel_through(&url);
     let settings = ProbeSettings {
         url,
         http_method: ProbeHttpMethod::Get,
@@ -382,7 +448,7 @@ fn a_server_that_closes_every_connection_cannot_publish_cold_samples_as_warm() {
         warmup: true,
         ..ProbeSettings::default()
     };
-    let process = active_tunnel();
+    let process = tunnel_through(&settings.url);
     let profile = wireguard(true);
     let result = process.probe_tunnel_with_settings(
         &profile,
@@ -411,7 +477,7 @@ fn reconnect_discards_the_new_handshake_and_rewarms_before_measuring() {
         strategy: ProbeStrategy::Average,
         ..ProbeSettings::default()
     };
-    let process = active_tunnel();
+    let process = tunnel_through(&settings.url);
     let profile = wireguard(true);
     let result = process.probe_tunnel_with_settings(
         &profile,

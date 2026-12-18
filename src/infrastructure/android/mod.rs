@@ -1,12 +1,14 @@
 //! Android adapters for the application ports.
 
 mod observatory;
+mod runtime;
+mod runtime_protocol;
 mod tunnel;
 
 use std::sync::Arc;
 
 use crate::client_store::CatalogProtection;
-use jni::objects::{Global, JByteArray, JClass, JValue};
+use jni::objects::{Global, JByteArray, JClass, JString, JValue};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 use vpn_application::client::ClientError;
 
@@ -56,15 +58,49 @@ impl AndroidPlatform {
     }
 
     fn start_tunnel(&self, config: &str) -> jni::errors::Result<bool> {
+        self.config_hook(jni_str!("startTunnel"), config)
+    }
+
+    fn config_hook(
+        &self,
+        method: &jni::strings::JNIStr,
+        config: &str,
+    ) -> jni::errors::Result<bool> {
         self.vm.attach_current_thread(|env| {
             let config = env.new_string(config)?;
             env.call_static_method(
                 &*self.hooks,
-                jni_str!("startTunnel"),
+                method,
                 jni_sig!("(Ljava/lang/String;)Z"),
                 &[JValue::Object(&config)],
             )?
             .z()
+        })
+    }
+
+    fn runtime_config(&self, handle: i64, request: &str) -> jni::errors::Result<Option<String>> {
+        self.vm.attach_current_thread(|env| {
+            let input = env.new_string(request)?;
+            let result = env
+                .call_static_method(
+                    &*self.hooks,
+                    jni_str!("runtimeConfig"),
+                    jni_sig!("(JLjava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Long(handle), JValue::Object(&input)],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let reply = JString::cast_local(env, result)?;
+            let units = env
+                .call_method(&reply, jni_str!("length"), jni_sig!("()I"), &[])?
+                .i()?;
+            if units < 0 || units as usize > runtime_protocol::MAX_MESSAGE_BYTES {
+                return Ok(None);
+            }
+            let decoded = reply.try_to_string(env)?;
+            Ok((decoded.len() <= runtime_protocol::MAX_MESSAGE_BYTES).then_some(decoded))
         })
     }
 
