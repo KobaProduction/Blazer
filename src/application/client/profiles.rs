@@ -62,7 +62,9 @@ impl ClientApplication {
             .iter()
             .position(|item| item.profile.profile_uuid == profile_uuid)
             .ok_or(ClientError::ProfileNotFound)?;
-        if self.catalog.profiles[index].subscription_uuid.is_some() {
+        if profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI
+            || self.catalog.profiles[index].subscription_uuid.is_some()
+        {
             return Err(ClientError::UnsupportedFeature);
         }
         Ok(index)
@@ -147,6 +149,9 @@ impl ClientApplication {
     }
 
     pub fn remove_profile(&mut self, profile_uuid: &str) -> Result<(), ClientError> {
+        if profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI {
+            return Err(ClientError::UnsupportedFeature);
+        }
         if self.active_profile_uuid() == Some(profile_uuid) {
             return Err(ClientError::DisconnectFirst);
         }

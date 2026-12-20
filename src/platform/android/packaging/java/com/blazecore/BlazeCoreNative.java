@@ -34,6 +34,7 @@ public final class BlazeCoreNative {
 
     // Bit 0 is the reviewed core ABI's named-selector control capability.
     public static native long getCapabilities();
+    public static native String offlineProbe(String profile);
     private static native String runtimeConfig(long handle, String request);
     public static native int selectOutbound(long handle, String group, String member);
 
@@ -41,6 +42,15 @@ public final class BlazeCoreNative {
         if (!AVAILABLE) return false;
         try {
             return (getCapabilities() & 1L) != 0;
+        } catch (UnsatisfiedLinkError unavailableAbi) {
+            return false;
+        }
+    }
+
+    public static boolean runtimeConfigAvailable() {
+        if (!AVAILABLE) return false;
+        try {
+            return (getCapabilities() & 16L) != 0;
         } catch (UnsatisfiedLinkError unavailableAbi) {
             return false;
         }

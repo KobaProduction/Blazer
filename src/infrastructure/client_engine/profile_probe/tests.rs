@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 use vpn_application::client::{CancellationSignal, ClientNormalizerPort};
 
 use super::*;
+use crate::client_engine::RunningConnection;
 use crate::client_engine::TrustedEngineSpec;
 use crate::client_normalize::SubscriptionNormalizer;
 use vpn_domain::client::ProbeStrategy;
@@ -304,6 +305,7 @@ fn configured_head_and_custom_url_reuse_the_warmed_http_connection() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     worker.join().unwrap();
@@ -328,6 +330,7 @@ fn get_consumes_success_body_and_discards_warmup_from_average() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     worker.join().unwrap();
@@ -367,6 +370,7 @@ fn configured_timeout_applies_while_waiting_for_the_http_response() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     let _ = done.send(());
@@ -392,6 +396,7 @@ fn failed_warmup_aborts_without_publishing_a_latency() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     worker.join().unwrap();
@@ -455,6 +460,7 @@ fn a_server_that_closes_every_connection_cannot_publish_cold_samples_as_warm() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     let _ = done.send(());
@@ -484,6 +490,7 @@ fn reconnect_discards_the_new_handshake_and_rewarms_before_measuring() {
         Some(&profile),
         false,
         &settings,
+        None,
         &cancellation(),
     );
     worker.join().unwrap();

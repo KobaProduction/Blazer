@@ -31,6 +31,7 @@ impl Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsPage {
+    AntiDpi,
     Index,
     Routing,
     RoutingProfile,
@@ -52,6 +53,7 @@ impl SettingsPage {
     pub fn key(self) -> Key {
         match self {
             Self::Index => Key::Settings,
+            Self::AntiDpi => Key::AntiDpi,
             Self::Routing => Key::RoutingRules,
             Self::RoutingProfile => Key::RoutingProfile,
             Self::SubscriptionRouting => Key::Routing,
@@ -292,6 +294,7 @@ impl SubscriptionErrors {
 }
 
 pub(super) struct ProfileEditor {
+    pub expanded: bool,
     pub uuid: String,
     pub title: String,
     pub text: String,
@@ -392,6 +395,7 @@ pub struct ViewState {
     pub(super) routing_reconnect: RoutingReconnectPrompt,
     pub(super) refreshed_subscription: Option<(String, Instant)>,
     pub(super) subscription_errors: SubscriptionErrors,
+    pub(super) dismissed_anti_dpi: u64,
     pub(super) dismissed_error: Option<(u64, ErrorNotice)>,
     pub(super) tun_start_notice: TunStartNotice,
     pub(super) settings: ViewSettings,
@@ -421,6 +425,7 @@ impl Default for ViewState {
             routing_reconnect: RoutingReconnectPrompt::default(),
             refreshed_subscription: None,
             subscription_errors: SubscriptionErrors::default(),
+            dismissed_anti_dpi: 0,
             dismissed_error: None,
             tun_start_notice: TunStartNotice::default(),
             settings: ViewSettings::default(),
@@ -597,7 +602,12 @@ impl ViewState {
     }
 
     pub(super) fn open_profile_editor(&mut self, profile: &ProfileSummary) {
+        if profile.profile_uuid == vpn_presentation::session::LOCAL_ANTI_DPI {
+            self.open(Screen::Settings(SettingsPage::AntiDpi));
+            return;
+        }
         self.profile_editor = Some(ProfileEditor {
+            expanded: false,
             uuid: profile.profile_uuid.clone(),
             title: profile.name.clone(),
             text: profile

@@ -107,6 +107,7 @@ fn backend_command(intent: Intent) -> ClientCommand {
         Intent::Disconnect => ClientCommand::Disconnect,
         Intent::ChangeMode(mode) => ClientCommand::SetConnectionMode { mode },
         Intent::SetLocalProxyPort(port) => ClientCommand::SetLocalProxyPort { port },
+        Intent::SetNetworkOptions(options) => ClientCommand::SetNetworkOptions(options),
         Intent::SetProbeSettings(settings) => ClientCommand::SetProbeSettings { settings },
         Intent::SetSubscriptionHwid(enabled) => ClientCommand::SetSubscriptionHwid { enabled },
         Intent::SetSubscriptionUserAgent(value) => {

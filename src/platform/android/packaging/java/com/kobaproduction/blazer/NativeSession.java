@@ -78,7 +78,17 @@ final class NativeSession {
     static long tunnelRouteLossMillis() { return ClientVpnService.tunnelRouteLossMillis(); }
     static boolean stopTunnel() { return ClientVpnService.stopTunnel(); }
     static boolean selectorControlAvailable() { return BlazeCoreNative.selectorControlAvailable(); }
+    static boolean runtimeConfigAvailable() { return BlazeCoreNative.runtimeConfigAvailable(); }
     static boolean icmpProbeAvailable() { return BlazeCoreNative.icmpProbeAvailable(); }
+    static String offlineProbe(String profile) {
+        if (ClientVpnService.tunnelRunning() || !BlazeCoreNative.available()) return null;
+        try {
+            return BlazeCoreNative.offlineProbe(profile);
+        } catch (UnsatisfiedLinkError unavailableAbi) {
+            return null;
+        }
+    }
+
     static String runtimeConfig(long expectedHandle, String request) {
         return ClientVpnService.runtimeConfig(expectedHandle, request);
     }

@@ -32,6 +32,7 @@ impl ViewFrame<'_> {
             SettingsPage::Index => self.settings_index(ui),
             SettingsPage::Advanced => self.advanced_settings(ui),
             SettingsPage::ExcludedRoutes => self.excluded_routes(ui),
+            SettingsPage::AntiDpi => self.anti_dpi_settings(ui),
             SettingsPage::Routing => self.routing_settings(ui),
             SettingsPage::RoutingProfile => self.routing_profile(ui),
             SettingsPage::SubscriptionRouting => self.subscription_routing(ui),
@@ -74,6 +75,20 @@ impl ViewFrame<'_> {
             divider(ui);
             self.interface_rows(ui);
         });
+        group(ui, None, |ui| {
+            self.page_link(ui, Key::AntiDpi, SettingsPage::AntiDpi);
+            divider(ui);
+            let mut options = self.snapshot.routing.catalog.options.clone();
+            if ui
+                .add_enabled(
+                    !self.snapshot.busy,
+                    egui::Checkbox::new(&mut options.close_on_switch, self.tr(Key::CloseOnSwitch)),
+                )
+                .changed()
+            {
+                self.emit(Intent::SetNetworkOptions(options));
+            }
+        });
         self.tunnel_settings(ui);
         self.proxy_core_selection(ui);
         self.advanced_links(ui);
@@ -90,8 +105,7 @@ impl ViewFrame<'_> {
                 divider(ui);
             }
             let settings = &mut self.view.settings.tunnel;
-            toggle_row(ui, locale, Key::Fragmentation, &mut settings.fragmentation);
-            divider(ui);
+
             toggle_row(ui, locale, Key::Multiplex, &mut settings.multiplex);
             divider(ui);
             setting_row(ui, self.tr(Key::PreferredIp), |ui| {

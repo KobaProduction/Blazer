@@ -46,6 +46,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let routing = RoutingProfile {
+            overlay: None,
             uuid: "test".into(),
             revision: 1,
             input: RoutingInput {

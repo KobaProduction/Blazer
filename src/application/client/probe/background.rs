@@ -18,6 +18,7 @@ pub struct ProbeRevision {
     settings: ProbeSettings,
     configured_method: ProbeMethod,
     connection: Option<String>,
+    routing: Option<crate::session::RoutingProfile>,
 }
 
 impl ClientApplication {
@@ -34,7 +35,7 @@ impl ClientApplication {
             Some(uuid) => vec![uuid.to_owned()],
             None => self.probe_ids(subscription_uuid)?,
         };
-        let mut jobs = ids
+        let jobs = ids
             .into_iter()
             .map(|uuid| self.prepare_one_probe(uuid))
             .collect::<Vec<_>>();
@@ -43,13 +44,6 @@ impl ClientApplication {
         {
             return Err(error);
         }
-        if jobs.iter().all(|job| job.task.is_err()) && !self.use_active_tunnel_probe() {
-            return Err(jobs
-                .remove(0)
-                .task
-                .err()
-                .expect("no eligible probe targets"));
-        }
         Ok(jobs)
     }
 
@@ -57,6 +51,7 @@ impl ClientApplication {
         let profile = self.saved_probe_profile(&uuid);
         let revision = ProbeRevision {
             uuid: uuid.clone(),
+            routing: self.probe_routing(&uuid),
             profile: profile.cloned(),
             settings: self.catalog.settings.probe.clone(),
             configured_method: self.configured_probe_method(),
@@ -66,12 +61,22 @@ impl ClientApplication {
         PreparedProfileProbe {
             profile_uuid: uuid,
             method: profile.map_or(revision.configured_method, |profile| {
-                revision.configured_method.for_protocol(&profile.protocol)
+                self.resolved_probe_settings(profile)
+                    .map_or(revision.configured_method, |s| s.method)
             }),
             exclusive: profile.is_some_and(wireguard_profile),
             revision,
             task,
         }
+    }
+
+    fn probe_routing(&self, uuid: &str) -> Option<crate::session::RoutingProfile> {
+        let item = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|item| item.profile.profile_uuid == uuid)?;
+        self.catalog.routing.for_profile(item)
     }
 
     fn prepare_probe_task(&self, uuid: &str) -> Result<OwnedProbeTask, ClientError> {
@@ -82,6 +87,7 @@ impl ClientApplication {
             self.active_probe_profile(),
             self.reuse_active_proxy(),
             &settings,
+            self.probe_routing(uuid),
         )
     }
 
@@ -90,6 +96,7 @@ impl ClientApplication {
             || revision.configured_method != self.configured_probe_method()
             || revision.connection.as_deref()
                 != self.active.as_ref().map(|item| item.connection_id.as_str())
+            || revision.routing != self.probe_routing(&revision.uuid)
             || revision.profile.as_ref() != self.saved_probe_profile(&revision.uuid)
         {
             return false;

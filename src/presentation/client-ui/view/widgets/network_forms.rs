@@ -61,7 +61,7 @@ pub(super) fn wireguard(ui: &mut egui::Ui, text: &mut String, create: bool) -> b
 pub(super) fn default_policy() -> String {
     format!(
         "{:#}",
-        json!({"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}},"anti_dpi":"web"})
+        json!({"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"},"quic":{"strategy":"quic_initial_repeat"}},"anti_dpi":{"tcp":"web","udp":"quic"}})
     )
 }
 
@@ -87,6 +87,7 @@ pub(super) fn anti_dpi(
     let names: Vec<_> = profiles.keys().cloned().collect();
     let mut changed = false;
     ui.label(label(locale, Key::AntiDpiDirect));
+    changed |= transport_binding(ui, &mut doc, &names);
     for name in &names {
         if ui
             .radio(doc["anti_dpi"].as_str() == Some(name), name)
@@ -106,19 +107,17 @@ pub(super) fn anti_dpi(
         && doc.get("anti_dpi_auto").is_none()
     {
         doc.as_object_mut().unwrap().remove("anti_dpi");
-        doc["anti_dpi_auto"] = json!({"profiles":names,"target":"https://"});
+        let tcp = auto_candidates(&doc, &names, false);
+        let http3 = tcp.is_empty();
+        let candidates = if http3 {
+            auto_candidates(&doc, &names, true)
+        } else {
+            tcp
+        };
+        doc["anti_dpi_auto"] = json!({"profiles":candidates,"target":"https://","transport":if http3 {"http3"} else {"https"}});
         changed = true;
     }
-    if let Some(auto) = doc.get_mut("anti_dpi_auto").filter(|item| item.is_object()) {
-        changed |= field(ui, auto, "target", Kind::Text);
-        changed |= field(ui, auto, "profiles", Kind::List);
-        changed |= fields(
-            ui,
-            auto,
-            &["fallback_profile", "transport", "quic_version"],
-            Kind::Text,
-        );
-    }
+    changed |= auto_form(ui, &mut doc, &names);
     for name in &names {
         changed |= ui
             .collapsing(name, |ui| {
@@ -142,6 +141,98 @@ pub(super) fn anti_dpi(
     if ui.button(label(locale, Key::SettingDisabled)).clicked() {
         text.clear();
     }
+}
+
+fn auto_candidates(doc: &Value, names: &[String], http3: bool) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            let kind = doc["anti_dpi_profiles"][name]["strategy"]
+                .as_str()
+                .unwrap_or_default();
+            if http3 {
+                matches!(kind, "quic_initial_repeat" | "quic_initial_reorder")
+            } else {
+                !udp_profile(doc, name) && kind != "http_host_case"
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn auto_form(ui: &mut egui::Ui, doc: &mut Value, names: &[String]) -> bool {
+    if !doc["anti_dpi_auto"].is_object() {
+        return false;
+    }
+    let previous = doc["anti_dpi_auto"]["transport"] == "http3";
+    let mut http3 = previous;
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(&mut http3, false, "HTTPS / TCP");
+        ui.radio_value(&mut http3, true, "HTTP/3 / QUIC");
+    });
+    let mut changed = http3 != previous;
+    if changed {
+        let candidates = auto_candidates(doc, names, http3);
+        let auto = &mut doc["anti_dpi_auto"];
+        auto["profiles"] = json!(candidates);
+        auto["transport"] = json!(if http3 { "http3" } else { "https" });
+        auto.as_object_mut().unwrap().remove("fallback_profile");
+        auto.as_object_mut().unwrap().remove("quic_version");
+    }
+    let auto = &mut doc["anti_dpi_auto"];
+    if http3 {
+        let mut v2 = auto["quic_version"] == "v2";
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut v2, false, "QUIC v1");
+            ui.radio_value(&mut v2, true, "QUIC v2");
+        });
+        if v2 != (auto["quic_version"] == "v2") {
+            auto["quic_version"] = json!(if v2 { "v2" } else { "v1" });
+            changed = true;
+        }
+    }
+    changed |= field(ui, auto, "target", Kind::Text);
+    changed |= field(ui, auto, "profiles", Kind::List);
+    changed | field(ui, auto, "fallback_profile", Kind::Text)
+}
+
+fn udp_profile(doc: &Value, name: &str) -> bool {
+    let kind = doc["anti_dpi_profiles"][name]["strategy"]
+        .as_str()
+        .unwrap_or_default();
+    kind.ends_with("_repeat") || kind == "quic_initial_reorder"
+}
+
+fn transport_binding(ui: &mut egui::Ui, doc: &mut Value, names: &[String]) -> bool {
+    let (udp, tcp): (Vec<_>, Vec<_>) = names.iter().partition(|name| udp_profile(doc, name));
+    let current = &doc["anti_dpi"];
+    let pair = current["tcp"].is_string() && current["udp"].is_string();
+    let mut changed = false;
+    if ui
+        .add_enabled(
+            !tcp.is_empty() && !udp.is_empty(),
+            egui::RadioButton::new(pair, "TCP + UDP / QUIC"),
+        )
+        .clicked()
+        && !pair
+    {
+        doc["anti_dpi"] = json!({"tcp":tcp[0], "udp":udp[0]});
+        doc.as_object_mut().unwrap().remove("anti_dpi_auto");
+        changed = true;
+    }
+    if pair || changed {
+        for (key, options) in [("tcp", tcp), ("udp", udp)] {
+            let selected = &mut doc["anti_dpi"][key];
+            egui::ComboBox::from_label(key.to_uppercase())
+                .selected_text(selected.as_str().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for name in options {
+                        changed |= ui.selectable_value(selected, json!(name), name).changed();
+                    }
+                });
+        }
+    }
+    changed
 }
 
 const STRATEGIES: &[&str] = &[
@@ -253,16 +344,23 @@ fn direct_bindings(
         let current = doc["rules"]
             .as_array()
             .and_then(|items| items.iter().find(|r| r["match"] == predicate))
-            .and_then(|r| r["anti_dpi"].as_str())
-            .map(str::to_owned);
+            .and_then(|r| r.get("anti_dpi"))
+            .cloned();
         let mut selected = current.clone();
         ui.label(predicate.to_string());
         egui::ComboBox::from_id_salt(("direct", index))
-            .selected_text(current.as_deref().unwrap_or(inherit))
+            .selected_text(current.as_ref().map_or_else(
+                || inherit.to_owned(),
+                |v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                },
+            ))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut selected, None, inherit);
                 for name in names {
-                    ui.selectable_value(&mut selected, Some(name.clone()), name);
+                    ui.selectable_value(&mut selected, Some(json!(name)), name);
                 }
             });
         if current != selected {
@@ -384,4 +482,20 @@ fn field(ui: &mut egui::Ui, object: &mut Value, key: &str, kind: Kind) -> bool {
         };
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_dpi_transport_candidates_keep_quic_separate_from_tls_and_other_udp() {
+        let mut policy: Value = serde_json::from_str(&default_policy()).unwrap();
+        assert_eq!(policy["anti_dpi"], json!({"tcp":"web","udp":"quic"}));
+        policy["anti_dpi_profiles"]["stun"] = json!({"strategy":"stun_binding_repeat"});
+        policy["anti_dpi_profiles"]["order"] = json!({"strategy":"quic_initial_reorder"});
+        let names = ["web", "quic", "stun", "order"].map(String::from);
+        assert_eq!(auto_candidates(&policy, &names, false), ["web"]);
+        assert_eq!(auto_candidates(&policy, &names, true), ["quic", "order"]);
+    }
 }

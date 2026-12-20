@@ -14,9 +14,11 @@ pub use vpn_domain::provider::{
     ProviderChangeKind, ProviderKey, ProviderMetadataClass, SubscriptionExpiry, SubscriptionUsage,
 };
 pub use vpn_domain::routing::{
-    DnsPolicy, RouteAction, RouteRule, RouteTarget, RoutingAssignment, RoutingCatalog,
-    RoutingInput, RoutingProfile,
+    DnsPolicy, FlowPolicy, LOCAL_ANTI_DPI, NetworkOptions, RouteAction, RouteRule, RouteTarget,
+    RoutingAssignment, RoutingCatalog, RoutingInput, RoutingProfile,
 };
+
+pub const MANUAL_GROUP: &str = "manual-servers";
 
 /// Nonblocking session operations consumed by presentation adapters.
 pub trait ClientSession: Send {
@@ -32,6 +34,7 @@ pub struct DiagnosticSummary {
 }
 
 pub enum ClientCommand {
+    SetNetworkOptions(NetworkOptions),
     SaveRuntime,
     RollbackRuntime,
     RevertRuntime,
@@ -432,6 +435,7 @@ pub struct ClientSnapshot {
     pub profile_probes: HashMap<String, ProfileProbeStatus>,
     pub probe_batches: Vec<ProbeBatchProgress>,
     pub probe_completions: Vec<ProbeCompletion>,
+    pub anti_dpi_failures: u64,
     pub profile_probe_available: bool,
     pub probe_settings: ProbeSettings,
     pub selected_profile_uuid: Option<String>,
@@ -472,6 +476,7 @@ impl Default for ClientSnapshot {
             profile_probes: HashMap::new(),
             probe_batches: Vec::new(),
             probe_completions: Vec::new(),
+            anti_dpi_failures: 0,
             profile_probe_available: false,
             probe_settings: ProbeSettings::default(),
             selected_profile_uuid: None,

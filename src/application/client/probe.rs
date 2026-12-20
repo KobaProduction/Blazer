@@ -11,9 +11,6 @@ pub use background::{PreparedProfileProbe, ProbeRevision};
 impl ClientApplication {
     pub fn set_probe_settings(&mut self, settings: ProbeSettings) -> Result<(), ClientError> {
         settings.validate()?;
-        if settings.method == ProbeMethod::Icmp {
-            return Err(ClientError::ProbeIcmpRequiresTun);
-        }
         if settings == self.catalog.settings.probe {
             return Ok(());
         }
@@ -42,7 +39,9 @@ impl ClientApplication {
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         self.check_probe_allowed(cancel)?;
-        let result = self.measure_profile(profile_uuid, cancel)?;
+        let mut jobs = self.prepare_profile_probes(Some(profile_uuid), None)?;
+        let task = jobs.pop().ok_or(ClientError::ProfileNotFound)?.task?;
+        let result = proxy_latency(task(cancel))?;
         cancel.check()?;
         self.profile_latencies
             .insert(profile_uuid.to_owned(), result);
@@ -56,9 +55,10 @@ impl ClientApplication {
     ) -> Result<(), ClientError> {
         self.check_probe_allowed(cancel)?;
         let mut results = Vec::new();
-        for uuid in self.probe_ids(subscription_uuid)? {
+        for job in self.prepare_profile_probes(None, subscription_uuid)? {
             cancel.check()?;
-            let result = match self.measure_profile(&uuid, cancel) {
+            let uuid = job.profile_uuid;
+            let result = match job.task.and_then(|task| proxy_latency(task(cancel))) {
                 Ok(latency) => latency,
                 Err(ClientError::Cancelled) => return Err(ClientError::Cancelled),
                 Err(error) => ProfileLatency::Failed(error),
@@ -72,6 +72,7 @@ impl ClientApplication {
 
     fn probe_ids(&self, subscription_uuid: Option<&str>) -> Result<Vec<String>, ClientError> {
         if let Some(uuid) = subscription_uuid
+            && uuid != crate::session::MANUAL_GROUP
             && !self
                 .catalog
                 .subscriptions
@@ -84,8 +85,10 @@ impl ClientApplication {
             .catalog
             .profiles
             .iter()
-            .filter(|item| {
-                subscription_uuid.is_none_or(|uuid| item.subscription_uuid.as_deref() == Some(uuid))
+            .filter(|item| match subscription_uuid {
+                Some(crate::session::MANUAL_GROUP) => item.subscription_uuid.is_none(),
+                Some(uuid) => item.subscription_uuid.as_deref() == Some(uuid),
+                None => true,
             })
             .map(|item| item.profile.profile_uuid.clone())
             .collect::<Vec<_>>();
@@ -104,9 +107,6 @@ impl ClientApplication {
     }
 
     fn checked_probe_profile(&self, uuid: &str) -> Result<&ProxyProfile, ClientError> {
-        if self.use_active_tunnel_probe() && self.active_profile_uuid() != Some(uuid) {
-            return Err(ClientError::DisconnectFirst);
-        }
         if let Some(profile) = self.saved_probe_profile(uuid) {
             return Ok(profile);
         }
@@ -124,28 +124,11 @@ impl ClientApplication {
     }
 
     fn active_probe_profile(&self) -> Option<&ProxyProfile> {
-        self.active_profile_uuid()
-            .and_then(|uuid| self.saved_probe_profile(uuid))
+        self.active.as_ref().map(|active| &active.applied)
     }
 
     fn reuse_active_proxy(&self) -> bool {
         !self.use_active_tunnel_probe() && self.active.is_some()
-    }
-
-    fn measure_profile(
-        &self,
-        uuid: &str,
-        cancel: &Cancellation,
-    ) -> Result<ProfileLatency, ClientError> {
-        let profile = self.checked_probe_profile(uuid)?;
-        let settings = self.resolved_probe_settings(profile)?;
-        proxy_latency(self.services.engine.probe_tunnel(
-            profile,
-            self.active_probe_profile(),
-            self.reuse_active_proxy(),
-            &settings,
-            cancel,
-        ))
     }
 
     fn resolved_probe_settings(
@@ -156,13 +139,20 @@ impl ClientApplication {
         settings.method = self
             .configured_probe_method()
             .for_protocol(&profile.protocol);
-        if settings.method == ProbeMethod::Icmp && !self.use_active_tunnel_probe() {
-            return Err(ClientError::ProbeIcmpRequiresTun);
-        }
-        if settings.method == ProbeMethod::Icmp && !self.services.engine.supports_icmp_probe() {
-            return Err(ClientError::ProbeIcmpUnsupported);
+        if settings.method == ProbeMethod::Icmp
+            && (!profile.protocol.is_wireguard() || !self.icmp_available(profile))
+        {
+            settings.method = ProbeMethod::Automatic.for_protocol(&profile.protocol);
         }
         Ok(settings)
+    }
+
+    fn icmp_available(&self, profile: &ProxyProfile) -> bool {
+        if self.active_probe_profile() == Some(profile) {
+            self.services.engine.supports_active_icmp_probe()
+        } else {
+            self.services.engine.supports_icmp_probe()
+        }
     }
 
     fn check_probe_allowed(&self, cancel: &Cancellation) -> Result<(), ClientError> {

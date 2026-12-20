@@ -1,5 +1,4 @@
-//! Runtime integration for the Xray observatory contract. Its fixed-outbound
-//! listeners share the running engine and require an unguessable session secret.
+//! Xray observatory over named exits in the live core or authenticated embedded listeners.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex, mpsc};
@@ -15,12 +14,17 @@ use vpn_domain::client::{
 use super::graph;
 
 mod control;
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+mod runtime;
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+pub(crate) use runtime::RuntimeControl;
 mod worker;
 pub use control::{SelectorControl, SelectorControlFuture};
 
 struct Endpoint {
     tag: String,
     address: Option<SocketAddr>,
+    member: Option<String>,
 }
 
 pub struct Prepared {
@@ -30,19 +34,24 @@ pub struct Prepared {
     secret: Secret,
     endpoints: Vec<Endpoint>,
     reservations: Vec<TcpListener>,
+    activation: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Prepared {
     #[cfg(not(target_os = "android"))]
     pub(super) fn for_profile(profile: &ProxyProfile) -> Result<Option<Self>, ClientError> {
-        Self::prepare(profile, false)
+        Self::prepare(profile, false, false)
     }
 
     pub fn for_embedded_profile(profile: &ProxyProfile) -> Result<Option<Self>, ClientError> {
-        Self::prepare(profile, true)
+        Self::prepare(profile, true, false)
     }
 
-    fn prepare(profile: &ProxyProfile, embedded: bool) -> Result<Option<Self>, ClientError> {
+    fn prepare(
+        profile: &ProxyProfile,
+        embedded: bool,
+        named: bool,
+    ) -> Result<Option<Self>, ClientError> {
         if !graph::needs_observer(profile) {
             return Ok(None);
         }
@@ -72,12 +81,18 @@ impl Prepared {
                 .iter()
                 .find(|outbound| outbound.tag == tag)
                 .ok_or(ClientError::InvalidInput)?;
-            let address = if matches!(outbound.kind, GraphOutboundKind::Proxy(_)) {
-                Some(reserve(&mut reservations)?)
-            } else {
-                None
-            };
-            endpoints.push(Endpoint { tag, address });
+            let proxy = matches!(outbound.kind, GraphOutboundKind::Proxy(_));
+            let address = (proxy && !named)
+                .then(|| reserve(&mut reservations))
+                .transpose()?;
+            let member = (proxy && named)
+                .then(|| graph::member_name(provider, &tag))
+                .transpose()?;
+            endpoints.push(Endpoint {
+                tag,
+                address,
+                member,
+            });
         }
         Ok(Some(Self {
             graph: Arc::new((**provider).clone()),
@@ -90,6 +105,7 @@ impl Prepared {
             )),
             endpoints,
             reservations,
+            activation: None,
         }))
     }
 
@@ -161,6 +177,7 @@ impl Prepared {
             signal,
             thread: Some(thread),
             completion,
+            active: None,
             status,
         };
         if let Err(error) = await_ready(readiness, cancel) {
@@ -172,6 +189,7 @@ impl Prepared {
 }
 
 pub struct Monitor {
+    active: Option<Arc<Mutex<bool>>>,
     signal: Arc<CancellationSignal>,
     thread: Option<JoinHandle<()>>,
     completion: mpsc::Receiver<()>,
@@ -198,6 +216,11 @@ impl Monitor {
 
     pub fn stop(&mut self) -> Result<(), ClientError> {
         self.signal.cancel(1);
+        if let Some(active) = self.active.take()
+            && let Ok(mut enabled) = active.lock()
+        {
+            *enabled = false;
+        }
         if self.thread.is_none() {
             return Ok(());
         }

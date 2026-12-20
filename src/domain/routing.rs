@@ -5,11 +5,15 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::client::{ClientError, Subscription};
 
+mod network;
+pub use network::{FlowPolicy, LOCAL_ANTI_DPI, NetworkOptions, Overlay, standalone_profile};
+
 const MAX_ROUTING_PROFILES: usize = 64;
 const MAX_ROUTE_RULES: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutingCatalog {
+    pub options: NetworkOptions,
     pub profiles: Vec<RoutingProfile>,
     pub providers: BTreeMap<String, RoutingProfile>,
     pub default_profile_uuid: Option<String>,
@@ -18,6 +22,7 @@ pub struct RoutingCatalog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingProfile {
+    pub overlay: Option<Box<Overlay>>,
     pub uuid: String,
     pub revision: u64,
     pub input: RoutingInput,
@@ -126,7 +131,19 @@ impl RoutingCatalog {
     }
 
     pub fn resolved(&self, source: Option<&str>) -> Option<RoutingProfile> {
-        let routes = self.effective(source)?;
+        let overlay = self.overlay(source);
+        let fallback = RoutingProfile {
+            uuid: "effective".into(),
+            revision: 1,
+            input: RoutingInput {
+                title: "Anti-DPI".into(),
+                ..Default::default()
+            },
+            overlay: None,
+        };
+        let routes = self
+            .effective(source)
+            .or_else(|| overlay.as_ref().map(|_| &fallback))?;
         let policy = self.anti_dpi_for(source, routes);
         let mut result = routes.clone();
         match policy {
@@ -136,6 +153,7 @@ impl RoutingCatalog {
             None => result.input.anti_dpi.clear(),
             _ => {}
         }
+        result.overlay = overlay;
         Some(result)
     }
 
@@ -150,6 +168,7 @@ impl RoutingCatalog {
         self.providers.insert(
             source.into(),
             RoutingProfile {
+                overlay: None,
                 uuid: format!("provider:{source}"),
                 revision,
                 input,
@@ -158,7 +177,8 @@ impl RoutingCatalog {
     }
 
     pub fn is_assigned(&self, uuid: &str) -> bool {
-        self.default_profile_uuid.as_deref() == Some(uuid)
+        self.options.local_profile.as_deref() == Some(uuid)
+            || self.default_profile_uuid.as_deref() == Some(uuid)
             || self.assignments.values().any(|assignment| {
                 assignment.profile_uuid.as_deref() == Some(uuid)
                     || assignment.anti_dpi_source.as_deref() == Some(uuid)
@@ -166,6 +186,7 @@ impl RoutingCatalog {
     }
 
     pub(crate) fn validate(&self, subscriptions: &[Subscription]) -> Result<(), ClientError> {
+        self.check_options()?;
         if self.profiles.len() > MAX_ROUTING_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
@@ -360,6 +381,7 @@ mod tests {
         };
         let mut catalog = RoutingCatalog::default();
         catalog.profiles.push(RoutingProfile {
+            overlay: None,
             uuid: "mine".into(),
             revision: 1,
             input: input("local"),
@@ -397,6 +419,7 @@ mod tests {
             ..Default::default()
         };
         catalog.profiles.push(RoutingProfile {
+            overlay: None,
             uuid: "home".into(),
             revision: 1,
             input: input("local"),
@@ -432,6 +455,7 @@ mod tests {
     #[test]
     fn effective_policy_prefers_enabled_subscription_assignment() {
         let profile = |uuid: &str| RoutingProfile {
+            overlay: None,
             uuid: uuid.into(),
             revision: 1,
             input: RoutingInput {
@@ -440,6 +464,7 @@ mod tests {
             },
         };
         let mut routing = RoutingCatalog {
+            options: Default::default(),
             providers: BTreeMap::new(),
             profiles: vec![profile("global"), profile("assigned")],
             default_profile_uuid: Some("global".into()),

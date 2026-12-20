@@ -46,10 +46,32 @@ impl ViewFrame<'_> {
         profile: &ProfileSummary,
         draft: &mut ProfileEditor,
     ) -> FormAction {
-        ui.set_width(modal_content_width(ui, DIALOG_WIDTH, 56.0));
-        ui.heading(self.tr(Key::EditConfiguration));
-        ui.add_space(8.0);
-        let height = (ui.ctx().content_rect().height() - 160.0).clamp(120.0, 560.0);
+        let available = ui.ctx().content_rect().size();
+        let width = if draft.expanded {
+            available.x
+        } else {
+            DIALOG_WIDTH.max(480.0)
+        };
+        ui.set_width(modal_content_width(ui, width, 44.0));
+        ui.horizontal(|ui| {
+            let key = if draft.expanded {
+                Key::EditorRestore
+            } else {
+                Key::EditorExpand
+            };
+            if ui.button(self.tr(key)).clicked() {
+                draft.expanded = !draft.expanded;
+            }
+            ui.add(
+                egui::Label::new(egui::RichText::new(self.tr(Key::EditConfiguration)).strong())
+                    .truncate(),
+            );
+        });
+        ui.add_space(6.0);
+        let height =
+            (available.y - 148.0)
+                .max(1.0)
+                .min(if draft.expanded { available.y } else { 560.0 });
         egui::ScrollArea::vertical()
             .max_height(height)
             .min_scrolled_height(height)
@@ -101,16 +123,24 @@ impl ViewFrame<'_> {
                 Key::ProfileSource
             };
             ui.weak(self.tr(label));
-            self.profile_source_field(
-                ui,
-                profile,
-                draft,
-                writable,
-                (height - 180.0).clamp(80.0, 340.0),
-            );
+            self.profile_source_field(ui, profile, draft, writable, (height - 155.0).max(72.0));
         }
         ui.add_space(8.0);
         self.profile_editor_ping(ui, profile, draft, writable);
+        ui.horizontal_wrapped(|ui| {
+            let idle = !self.snapshot.busy && draft.pending.is_none();
+            let active = self.snapshot.active_profile_uuid.as_ref() == Some(&draft.uuid);
+            if ui
+                .add_enabled(idle && !active, secondary_action(ui, self.tr(Key::Remove)))
+                .clicked()
+            {
+                self.view.removal = Some(Removal::Profile(draft.uuid.clone()));
+                ui.close();
+            }
+            if idle && self.wireguard_actions(ui, profile, draft) {
+                ui.close();
+            }
+        });
         if let Some((_, error)) = draft.feedback {
             ui.add(egui::Label::new(error.text_with_code(self.view.locale, error.key())).wrap());
         }
@@ -307,7 +337,6 @@ impl ViewFrame<'_> {
         profile: &ProfileSummary,
         draft: &ProfileEditor,
     ) -> FormAction {
-        let active = self.snapshot.active_profile_uuid.as_ref() == Some(&draft.uuid);
         let writable =
             profile.subscription_uuid.is_none() && !profile_details_hidden(self.snapshot, profile);
         let idle = !self.snapshot.busy && draft.pending.is_none();
@@ -315,8 +344,12 @@ impl ViewFrame<'_> {
             && idle
             && !draft.title.trim().is_empty()
             && (editor_source_changed(profile, draft) || draft.title.trim() != profile.name);
-        ui.with_layout(
-            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        ui.allocate_ui_with_layout(
+            egui::vec2(
+                ui.available_width(),
+                crate::view::widgets::controls::SELECTOR_HEIGHT,
+            ),
+            egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui
                     .add_enabled(save, primary_action(ui, self.tr(Key::Save)))
@@ -331,16 +364,6 @@ impl ViewFrame<'_> {
                     )
                     .clicked()
                 {
-                    return FormAction::Close;
-                }
-                if ui
-                    .add_enabled(idle && !active, secondary_action(ui, self.tr(Key::Remove)))
-                    .clicked()
-                {
-                    self.view.removal = Some(Removal::Profile(draft.uuid.clone()));
-                    return FormAction::Close;
-                }
-                if idle && self.wireguard_actions(ui, profile, draft) {
                     return FormAction::Close;
                 }
                 FormAction::None
@@ -399,5 +422,87 @@ fn editor_save_intent(profile: &ProfileSummary, draft: &ProfileEditor) -> Option
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::view_model::ViewState;
+    use vpn_presentation::session::ClientSnapshot;
+
+    #[test]
+    fn resized_editor_keeps_actions_in_view_and_edits_intact() {
+        let profile = ProfileSummary {
+            profile_uuid: "editor".into(),
+            name: "Server".into(),
+            protocol: "SOCKS5".into(),
+            server: "127.0.0.1:1080".into(),
+            subscription_uuid: None,
+            source: Some(Secret::new("x".repeat(4096))),
+        };
+        let snapshot = ClientSnapshot {
+            busy: false,
+            profiles: vec![profile],
+            ..Default::default()
+        };
+        let mut state = ViewState::default();
+        state.open_profile_editor(&snapshot.profiles[0]);
+        let edited = "unsaved".repeat(700);
+        state
+            .profile_editor
+            .as_mut()
+            .unwrap()
+            .text
+            .clone_from(&edited);
+        let context = egui::Context::default();
+        for (width, height, expanded) in [
+            (640., 530., false),
+            (970., 640., true),
+            (320., 260., true),
+            (360., 510., false),
+        ] {
+            state.profile_editor.as_mut().unwrap().expanded = expanded;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
+            let mut render = || {
+                context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| view.profile_editor_dialog(ui),
+                )
+            };
+            render().textures_delta.clear();
+            let mut output = render();
+            output.textures_delta.clear();
+            for key in [
+                Key::Save,
+                Key::Close,
+                if expanded {
+                    Key::EditorRestore
+                } else {
+                    Key::EditorExpand
+                },
+            ] {
+                let label = view.tr(key);
+                let bounds = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == label => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {screen:?}"));
+                assert!(
+                    screen.contains_rect(bounds),
+                    "{label} {bounds:?} outside {screen:?}"
+                );
+            }
+            assert_eq!(state.profile_editor.as_ref().unwrap().text, edited);
+        }
     }
 }

@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vpn_application::session::RuntimeUpdateError as Failure;
+use vpn_domain::routing::FlowPolicy;
 use zeroize::Zeroizing;
 
 pub(super) const MAX_MESSAGE_BYTES: usize = 65_536;
@@ -68,11 +69,12 @@ impl Revision {
 
     pub(super) fn apply(
         &mut self,
+        policy: FlowPolicy,
         changes: Vec<Value>,
         submit: impl FnOnce(&str) -> Option<String>,
     ) -> Result<(), Failure> {
         let current = self.0.clone()?;
-        let body = patch(current, changes)?;
+        let body = patch(current, policy, changes)?;
         // Core validates and prepares the candidate before applying this patch.
         let result = submit(&body)
             .as_deref()
@@ -87,12 +89,18 @@ impl Revision {
     }
 }
 
-fn patch(generation: u64, changes: Vec<Value>) -> Result<Zeroizing<String>, Failure> {
+fn patch(
+    generation: u64,
+    policy: FlowPolicy,
+    changes: Vec<Value>,
+) -> Result<Zeroizing<String>, Failure> {
     if !(1..=MAX_EDITS).contains(&changes.len()) {
         return Err(Failure::Rejected);
     }
-    let body =
-        Zeroizing::new(json!({"op":"patch","generation":generation,"changes":changes}).to_string());
+    let body = Zeroizing::new(
+        json!({"op":"patch","flow_policy":policy.name(),"generation":generation,"changes":changes})
+            .to_string(),
+    );
     (body.len() <= MAX_MESSAGE_BYTES)
         .then_some(body)
         .ok_or(Failure::Rejected)

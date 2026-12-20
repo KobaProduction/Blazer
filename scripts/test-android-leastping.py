@@ -84,9 +84,18 @@ def instrument(options, a, b, c):
             args += ["-e", "legacyFallback", "true"]
             expected = "PASS v0.31 fallback A->pending->A, same process/service/interface/FD/core session"
         else:
+            probe = {"config": {
+                "version": 1,
+                "inbounds": {"test": {"listen": "127.0.0.1:1080", "protocol": {"type": "mixed"}, "routing": "main"}},
+                "outbounds": {"peer": {"server": f"127.0.0.1:{b.server_address[1]}", "protocol": {"type": "socks"}}},
+                "routing": {"main": {"rules": [], "default": {"type": "route", "target": "peer"}}},
+            }, "method": "head", "url": "http://health.fixture.invalid/check",
+                "attempts": 1, "warmup": False, "reuse": False, "timeout_ms": 5000}
+            args += encoded_argument("probe", json.dumps(probe))
             expected = "PASS runtimeConfig A->B->rollback A, same process/service/interface/FD/core session"
     else:
         args = encoded_argument("config", json.dumps(document(a, b, c)))
+        args += encoded_argument("ordinary", f"socks5://127.0.0.1:{b.server_address[1]}#B")
         expected = "PASS leastPing A->B->fallback C->A"
     process = subprocess.Popen(
         [str(options.adb), "-s", options.serial, "shell", "am", "instrument", "-w", "-r",
@@ -139,11 +148,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", type=Path, default=Path(os.environ.get("ANDROID_HOME", "")) / "platform-tools/adb.exe")
     parser.add_argument("--serial", required=True, help="explicit emulator serial, e.g. emulator-5556")
+    parser.add_argument("--acceptance-suffix", default="", type=str)
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--runtime-config", action="store_true", help="test hot replacement and rollback")
     scenario.add_argument("--legacy-fallback", action="store_true", help="verify a v0.31 core keeps the old route")
     parser.add_argument("--apk", type=Path, default=Path("target/android/acceptance/blazer-acceptance.apk"))
     options = parser.parse_args()
+    global PACKAGE, RUNNER
+    if options.acceptance_suffix:
+        if not re.fullmatch(r"[a-z][a-z0-9]{0,20}", options.acceptance_suffix):
+            parser.error("invalid acceptance suffix")
+        PACKAGE += "." + options.acceptance_suffix
+        RUNNER = PACKAGE + "/com.kobaproduction.blazer.AcceptanceInstrumentation"
     if not __debug__:
         parser.error("run without -O: fixture assertions are required")
     options.adb = options.adb.resolve(strict=True)
@@ -170,6 +186,7 @@ def main():
             if options.legacy_fallback:
                 assert target in a.payloads and not b.payloads, "legacy core unexpectedly changed the route"
             elif options.runtime_config:
+                assert a.probe_methods == ["HEAD"] and b.probe_methods == ["HEAD", "GET"], "probe used wrong exit or method"
                 assert target in a.payloads and target in b.payloads, "missing TUN fixture traffic"
             else:
                 assert a.probes and b.probes, "native shared observer never reached both subjects"

@@ -60,7 +60,6 @@ mod interface_tests {
 
 #[derive(Default)]
 pub(super) struct TunnelSettings {
-    pub fragmentation: bool,
     pub multiplex: bool,
     pub preferred_ip: PreferredIp,
     pub allow_lan: bool,
@@ -316,7 +315,7 @@ pub(super) struct RoutingSettings {
     pub dialog: Option<RoutingDialog>,
     pub pending: Option<(RequestId, RoutingMutation)>,
     pub invalid_dns_endpoint: bool,
-    from_subscription: bool,
+    parent: Option<SettingsPage>,
 }
 
 impl RoutingProfileDraft {
@@ -395,18 +394,14 @@ impl RoutingProfileDraft {
 }
 
 impl RoutingSettings {
-    pub fn open_profile(&mut self, draft: Option<RoutingProfileDraft>, from_subscription: bool) {
+    pub fn open_profile(&mut self, draft: Option<RoutingProfileDraft>, parent: SettingsPage) {
         self.draft = draft;
-        self.from_subscription = from_subscription;
+        self.parent = Some(parent);
         self.invalid_dns_endpoint = false;
     }
 
     pub fn profile_parent(&self) -> SettingsPage {
-        if self.from_subscription {
-            SettingsPage::SubscriptionRouting
-        } else {
-            SettingsPage::Routing
-        }
+        self.parent.unwrap_or(SettingsPage::Routing)
     }
 
     pub fn profile_title(&self, locale: Locale) -> &str {

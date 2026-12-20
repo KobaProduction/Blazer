@@ -14,6 +14,9 @@ pub type SelectorControlFuture<'a> =
 /// Implementations must not block while polling their future. The monitor owns
 /// cancellation and bounds each control operation independently of HTTP probes.
 pub trait SelectorControl: Send + Sync {
+    fn observe(&self, _member: &str, _url: &str) -> Option<std::time::Duration> {
+        None
+    }
     fn ready(&self) -> SelectorControlFuture<'_>;
     fn select<'a>(&'a self, group: &'a str, member: &'a str) -> SelectorControlFuture<'a>;
 }

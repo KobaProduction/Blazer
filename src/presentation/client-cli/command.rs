@@ -52,16 +52,19 @@ impl Action {
             [] | ["-h" | "--help"] => return Ok(None),
             ["status"] => Self::Status,
             ["profiles"] => Self::Profiles,
+            ["profiles", "test", "manual"] => Self::Execute(Operation::ProbeProfiles(Some(
+                client_core::MANUAL_GROUP.into(),
+            ))),
             ["profiles", "test"] => Self::Execute(Operation::ProbeProfiles(None)),
             ["subscriptions"] => Self::Subscriptions,
             ["settings"] => Self::Settings,
             ["ping-settings"] => Self::PingSettings,
             ["ping-settings", "tun", rest @ ..] => Self::Execute(Operation::SetProbeSettings {
-                settings: parse_probe_settings(rest, true)?,
+                settings: parse_probe_settings(rest)?,
                 tun: true,
             }),
             ["ping-settings", rest @ ..] => Self::Execute(Operation::SetProbeSettings {
-                settings: parse_probe_settings(rest, false)?,
+                settings: parse_probe_settings(rest)?,
                 tun: false,
             }),
             ["local-proxy-port", port] => {
@@ -116,7 +119,7 @@ fn profile_command(action: &str, uuid: &str) -> Result<Operation, ()> {
     }
 }
 
-fn parse_probe_settings(args: &[&str], tun: bool) -> Result<ProbeSettings, ()> {
+fn parse_probe_settings(args: &[&str]) -> Result<ProbeSettings, ()> {
     let [method, http_method, timeout_ms, warmup, attempts, strategy] = args else {
         return Err(());
     };
@@ -124,7 +127,7 @@ fn parse_probe_settings(args: &[&str], tun: bool) -> Result<ProbeSettings, ()> {
         method: match *method {
             "auto" => ProbeMethod::Automatic,
             "tcp" => ProbeMethod::Tcp,
-            "icmp" if tun => ProbeMethod::Icmp,
+            "icmp" => ProbeMethod::Icmp,
             "proxy" => ProbeMethod::Proxy,
             _ => return Err(()),
         },
@@ -496,6 +499,7 @@ mod tests {
         let policy =
             r#"{"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}},"anti_dpi":"web"}"#;
         catalog.profiles.push(client_core::RoutingProfile {
+            overlay: None,
             uuid: "home".into(),
             revision: 1,
             input: RoutingInput {
@@ -658,13 +662,16 @@ mod tests {
     }
 
     #[test]
-    fn ping_settings_allows_icmp_only_in_tun() {
+    fn ping_settings_supports_icmp_without_tun() {
         let options = ["icmp", "head", "5000", "warmup", "2", "last"];
         let args = ["ping-settings"]
             .into_iter()
             .chain(options)
             .collect::<Vec<_>>();
-        assert!(Action::parse(&args).is_err());
+        assert_eq!(
+            probe_command(&args, b"192.0.2.1").unwrap().method,
+            ProbeMethod::Icmp
+        );
         let args = ["ping-settings", "tun"]
             .into_iter()
             .chain(options)

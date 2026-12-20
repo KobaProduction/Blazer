@@ -34,6 +34,16 @@ fn configure_routes(
     profile: &ProxyProfile,
     profile_routing: Option<&RoutingProfile>,
 ) -> Result<Value, ClientError> {
+    if profile.profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI {
+        if profile_routing.is_none_or(|policy| policy.input.anti_dpi.is_empty()) {
+            return Err(ClientError::RoutingProfileMissing);
+        }
+        return configure_ingress(
+            listener,
+            json!({"protocol":{"type":"direct"}}),
+            profile_routing,
+        );
+    }
     if let ProxyProtocol::Graph(provider) = &profile.protocol {
         validate(profile)?;
         return graph::configure(listener, provider, profile_routing);
@@ -128,6 +138,9 @@ fn network_candidate(
 }
 
 pub(super) fn entry_chain(profile: &ProxyProfile) -> Result<Value, ClientError> {
+    if profile.profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI {
+        return Ok(json!(routing::PROXY_OUTBOUND));
+    }
     match &profile.protocol {
         ProxyProtocol::Graph(provider) => graph::entry_chain(provider),
         _ => Ok(json!(routing::PROXY_OUTBOUND)),
@@ -781,6 +794,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let policy = RoutingProfile {
+            overlay: None,
             uuid: "fixture".into(),
             revision: 1,
             input: RoutingInput {

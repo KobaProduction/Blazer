@@ -11,7 +11,7 @@ pub fn help() {
     println!("  status | profiles | subscriptions | settings | diagnostics");
     println!("  import");
     println!("  profile select|remove|test <uuid>");
-    println!("  profiles test | subscription test <uuid>");
+    println!("  profiles test [manual] | subscription test <uuid>");
     println!("  subscription add <title> | edit|rename <uuid> <title>");
     println!("  subscription refresh|remove|fallback|clear-fallback <uuid>");
     println!("  subscription approve|reject <uuid> <nonce>");
@@ -23,7 +23,7 @@ pub fn help() {
         "  ping-settings tun <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
     );
     println!(
-        "  ping-settings <auto|tcp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
+        "  ping-settings <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
     );
     println!("Ping settings updates read the HTTP(S) check URL from stdin until EOF.");
     println!(

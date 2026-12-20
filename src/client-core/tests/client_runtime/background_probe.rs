@@ -59,6 +59,7 @@ impl ClientEnginePort for Engine {
         _: Option<&ProxyProfile>,
         _: bool,
         settings: &ProbeSettings,
+        _: Option<client_core::RoutingProfile>,
     ) -> Result<OwnedProbeTask, ClientError> {
         let control = self.control.clone();
         let port = profile.port;

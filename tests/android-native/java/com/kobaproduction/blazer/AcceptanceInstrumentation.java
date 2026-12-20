@@ -64,6 +64,21 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             require((Boolean) open.invoke(null, directory.getAbsolutePath(), true), "isolated client session failed");
             JSONObject imported = awaitCommand("import", decoded("config"));
             require(imported.isNull("error") && imported.getInt("profiles") == 1, "profile import failed: " + imported);
+            if (arguments.containsKey("probe")) {
+                require(!NativeSession.tunnelRunning(), "unexpected VPN before offline probe");
+                verifyProbe(NativeSession.offlineProbe(decoded("probe")));
+                require(!NativeSession.tunnelRunning(), "offline probe started VPN");
+                stage("offline_probe_b");
+                require(awaitCommand("probe_settings", "").isNull("error"), "cannot configure client checks");
+                state("probe_all", "");
+                long deadline = System.nanoTime() + 10_000_000_000L;
+                while (state("status", "").optInt("reachable") != 1) {
+                    require(System.nanoTime() < deadline, "client offline check failed");
+                    Thread.sleep(40);
+                }
+                require(!NativeSession.tunnelRunning(), "client started a tunnel for ping");
+                stage("offline_client_a");
+            }
             startVpn(context);
             long first = ClientVpnService.tunnelHandle();
             require(first > 0, "core returned an invalid generation handle");
@@ -72,6 +87,7 @@ public final class AcceptanceInstrumentation extends Instrumentation {
                 exerciseLegacyFallback(context, first, decoded("replacement"));
                 report = "PASS v0.31 fallback A->pending->A, same process/service/interface/FD/core session";
             } else if (arguments.containsKey("replacement")) {
+                if (arguments.containsKey("probe")) exerciseActiveProbe(first, decoded("probe"));
                 exerciseRuntimeConfig(context, first, decoded("replacement"));
                 report = "PASS runtimeConfig A->B->rollback A, same process/service/interface/FD/core session, held flow survived rejected edit";
             } else {
@@ -109,6 +125,20 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             stage("recover_a");
             awaitRoute("A");
             require(exchange(held).equals("A"), "recovery changed an established stream");
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            Network vpn = awaitVpn(manager);
+            long initial = generation(first);
+            require(awaitCommand("import", decoded("ordinary")).optInt("profiles") == 2, "ordinary import failed");
+            JSONObject ordinary = awaitCommand("select_last", "");
+            require(ordinary.isNull("error") && ordinary.isNull("update_error"), "leaving leastPing failed " + ordinary);
+            verifyTraffic(manager, vpn, "B");
+            require(generation(first) > initial, "ordinary exit not applied in original core");
+            JSONObject graph = awaitCommand("select_first", "");
+            require(graph.isNull("error") && graph.isNull("update_error"), "restoring leastPing failed " + graph);
+            awaitRoute("A");
+            verifyVpn(manager, vpn);
+            require(generation(first) > initial + 1, "graph not restored in original core");
+            require(exchange(held).equals("A"), "observer replacement closed held stream");
         }
         stopVpn();
         require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-1") == -2,
@@ -200,6 +230,29 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         }
     }
 
+    private static void verifyProbe(String reply) throws Exception {
+        require(reply != null, "probe returned no response");
+        JSONObject report = new JSONObject(reply);
+        require("ok".equals(report.optString("status")), "probe failed " + report.optString("status"));
+        require(report.getJSONArray("micros").getLong(0) > 0, "missing probe time");
+    }
+
+    private void exerciseActiveProbe(long handle, String profile) throws Exception {
+        long initial = generation(handle);
+        require(NativeSession.offlineProbe(profile) == null, "offline probe accepted during VPN");
+        String command = new JSONObject().put("probe", new JSONObject(profile).put("method", "get")).toString();
+        require(NativeSession.runtimeConfig(0, command) == null, "zero handle accepted");
+        awaitRoute("A");
+        try (Socket held = stream()) {
+            require(exchange(held).equals("A"), "original route changed");
+            verifyProbe(NativeSession.runtimeConfig(handle, command));
+            require(generation(handle) == initial, "probe changed active config");
+            require(exchange(held).equals("A"), "probe interrupted active stream");
+            awaitRoute("A");
+        }
+        stage("active_probe_b");
+    }
+
     private static void exerciseLegacyFallback(Context context, long handle, String replacement)
             throws Exception {
         try (TunnelEvidence tunnel = new TunnelEvidence(context, handle)) {
@@ -256,6 +309,15 @@ public final class AcceptanceInstrumentation extends Instrumentation {
             verifyDraft(restored, false);
             require(generation(handle) == applied + 1, "rollback did not commit exactly one generation");
             verifyTraffic(tunnel.manager, tunnel.network, "A");
+            require(awaitCommand("import", replacement).optInt("profiles") == 2, "second import failed");
+            try (Socket held = stream()) {
+                require(exchange(held).equals("A"), "original server unavailable");
+                JSONObject switched = awaitCommand("select_last", "");
+                require(switched.isNull("error") && switched.isNull("update_error"), "switch failed " + switched);
+                verifyTraffic(tunnel.manager, tunnel.network, "B");
+                require(exchange(held).equals("A"), "graceful switch dropped old stream");
+                generation(handle);
+            }
             tunnel.verify();
         }
     }

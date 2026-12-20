@@ -1,3 +1,4 @@
+use egui::class::HasClasses;
 use vpn_presentation::session::{
     ProfileLatency, ProfileSummary, ProfileUnavailableReason, UnavailableProfile,
 };
@@ -27,16 +28,19 @@ impl ViewFrame<'_> {
             let action_width = if compact { 28.0 } else { 38.0 };
             let split = rect.right() - action_width;
             let choice = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
-            let response = self.profile_choice(ui, choice, profile, selected);
+            let mut select_rect = choice;
+            select_rect.max.x =
+                (choice.right() - if compact { 52.0 } else { 72.0 }).max(choice.left());
+            let response = self.profile_choice(ui, select_rect, profile, selected);
             paint_row(ui, rect, selected, &response);
             server_identity(
                 ui,
-                choice,
+                select_rect,
                 &profile.name,
                 &profile.protocol,
                 &profile.protocol,
                 compact,
-                if compact { 51.0 } else { 65.0 },
+                0.0,
             );
             self.profile_ping(ui, choice, profile, compact, ping);
             self.profile_editor_button(
@@ -107,23 +111,91 @@ impl ViewFrame<'_> {
     }
 
     fn profile_ping(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
         profile: &ProfileSummary,
         compact: bool,
         display: PingDisplay,
     ) {
-        let (width, top) = if compact {
-            (49.0, rect.center().y)
-        } else {
-            (63.0, rect.top())
-        };
-        let ping_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.right() - width, top),
-            egui::pos2(rect.right() - 6.0, rect.bottom()),
+        let width = if compact { 52.0 } else { 72.0 };
+        let area = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - width, rect.top() + 3.0),
+            rect.max - egui::vec2(2.0, 3.0),
         );
-        self.profile_ping_at(ui, ping_rect, profile, display);
+        if self.profile_probe_pending(profile) {
+            self.profile_ping_at(ui, area, profile, display);
+            return;
+        }
+        let latency = self.profile_latency(profile);
+        let (method, fallback) = self.probe_method(profile);
+        let mut detail = latency.map_or_else(
+            || self.tr(Key::PingTest).to_owned(),
+            |v| self.ping_status(v),
+        );
+        if fallback {
+            detail.push('\n');
+            detail.push_str(self.tr(Key::PingFallback));
+        }
+        let (label, color) = match latency {
+            Some(ProfileLatency::Reachable { milliseconds }) => (
+                format!("{milliseconds} ms\n{method}"),
+                theme::ping_color(ui.visuals(), milliseconds),
+            ),
+            Some(_) => (
+                format!("×\n{method}"),
+                theme::ping_failure_color(ui.visuals()),
+            ),
+            None => (self.tr(Key::Ping).to_owned(), ui.visuals().hyperlink_color),
+        };
+        let blocked = self.profile_ping_unavailable(Some(profile));
+        let text = egui::RichText::new(label).color(color);
+        let text = if latency.is_some() {
+            text.small()
+        } else {
+            text
+        };
+        let mut button = egui::Button::new(text)
+            .min_size(egui::vec2(area.width(), 40.0))
+            .stroke(ui.visuals().window_stroke)
+            .wrap();
+        button.set_class(theme::SECONDARY_BUTTON, true);
+        let response = ui
+            .add_enabled_ui(blocked.is_none(), |ui| ui.put(area, button))
+            .inner;
+        if let Some(reason) = blocked {
+            response.on_disabled_hover_text(self.tr(reason));
+        } else if response.on_hover_text(detail).clicked() {
+            self.emit(Intent::ProbeProfile(profile.profile_uuid.clone()));
+        }
+    }
+
+    fn probe_method(&self, profile: &ProfileSummary) -> (&'static str, bool) {
+        use vpn_presentation::session::{ConnectionMode, ProbeHttpMethod, ProbeMethod};
+        let settings = &self.snapshot.probe_settings;
+        let requested = if self
+            .snapshot
+            .active_mode
+            .unwrap_or(self.snapshot.selected_mode)
+            == ConnectionMode::Tun
+        {
+            settings.tun_method
+        } else {
+            settings.method
+        };
+        let actual = self
+            .snapshot
+            .profile_probes
+            .get(&profile.profile_uuid)
+            .map_or(requested, |status| status.method);
+        let name = match actual {
+            ProbeMethod::Tcp => "TCP",
+            ProbeMethod::Icmp => "ICMP",
+            ProbeMethod::Proxy if settings.http_method == ProbeHttpMethod::Head => "HEAD",
+            ProbeMethod::Proxy => "GET",
+            ProbeMethod::Automatic => "Auto",
+        };
+        (name, requested == ProbeMethod::Icmp && requested != actual)
     }
 
     fn profile_ping_at(
@@ -263,11 +335,7 @@ impl ViewFrame<'_> {
         } else if self.snapshot.cleanup_required {
             Some(Key::CleanupRequired)
         } else if !self.snapshot.profile_probe_available {
-            if cfg!(target_os = "android") && self.snapshot.active_mode.is_none() {
-                Some(Key::PingRequiresConnection)
-            } else {
-                Some(Key::PingProxyUnavailable)
-            }
+            Some(Key::PingProxyUnavailable)
         } else {
             None
         }

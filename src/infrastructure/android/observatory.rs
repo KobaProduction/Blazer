@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use vpn_application::client::ClientError;
 
-use crate::client_engine::{SelectorControl, SelectorControlFuture};
+use crate::client_engine::RuntimeControl;
 
 use super::AndroidPlatform;
 
@@ -23,32 +23,20 @@ impl AndroidSelectorControl {
     }
 }
 
-impl SelectorControl for AndroidSelectorControl {
-    fn ready(&self) -> SelectorControlFuture<'_> {
-        Box::pin(async move {
-            let hooks = Arc::clone(&self.hooks);
-            let handle = self.handle;
-            tokio::task::spawn_blocking(move || hooks.selector_ready(handle))
-                .await
-                .map_err(|_| ClientError::EngineReadiness)?
-                .map_err(|_| ClientError::EngineReadiness)?
-                .then_some(())
-                .ok_or(ClientError::UnsupportedFeature)
-        })
+impl RuntimeControl for AndroidSelectorControl {
+    fn ready(&self) -> bool {
+        self.hooks.selector_ready(self.handle).unwrap_or(false)
     }
 
-    fn select<'a>(&'a self, group: &'a str, member: &'a str) -> SelectorControlFuture<'a> {
-        Box::pin(async move {
-            let hooks = Arc::clone(&self.hooks);
-            let handle = self.handle;
-            let group = group.to_owned();
-            let member = member.to_owned();
-            tokio::task::spawn_blocking(move || hooks.select_outbound(handle, &group, &member))
-                .await
-                .map_err(|_| ClientError::EngineReadiness)?
-                .map_err(|_| ClientError::EngineReadiness)?
-                .then_some(())
-                .ok_or(ClientError::EngineReadiness)
-        })
+    fn select(&self, group: &str, member: &str) -> bool {
+        self.hooks
+            .select_outbound(self.handle, group, member)
+            .unwrap_or(false)
+    }
+
+    fn probe(&self, request: serde_json::Value) -> Option<serde_json::Value> {
+        let body = serde_json::json!({"probe":request}).to_string();
+        let reply = self.hooks.runtime_config(self.handle, &body).ok()??;
+        serde_json::from_str(&reply).ok()
     }
 }

@@ -20,6 +20,7 @@ pub enum Intent {
     Disconnect,
     ChangeMode(ConnectionMode),
     SetLocalProxyPort(u16),
+    SetNetworkOptions(crate::session::NetworkOptions),
     SetProbeSettings(ProbeSettings),
     SetSubscriptionHwid(bool),
     SetSubscriptionUserAgent(Option<Secret>),

@@ -1,3 +1,4 @@
+mod probe_switch;
 use std::net::UdpSocket;
 use std::sync::Arc;
 
@@ -382,6 +383,7 @@ fn approved_blazecore_validates_scoped_routing_and_dns_options() {
         .unwrap()
         .remove(0);
     let mut routing = RoutingProfile {
+        overlay: None,
         uuid: "e3005818-0152-4e86-ac8a-4ee982318128".into(),
         revision: 1,
         input: RoutingInput {
@@ -453,6 +455,7 @@ fn approved_blazecore_validates_anti_dpi_subscription() {
         .normalize_subscription(entry.to_string().as_bytes())
         .unwrap();
     let routing = RoutingProfile {
+        overlay: None,
         uuid: "test".into(),
         revision: 1,
         input: parsed.routing.unwrap(),
@@ -461,12 +464,11 @@ fn approved_blazecore_validates_anti_dpi_subscription() {
     let bytes = config::render(profile, 40_000, Some(&routing)).unwrap();
     let document: Value = serde_json::from_slice(&bytes).unwrap();
     let android = config::render_android_routed(profile, 42, 1080, Some(&routing)).unwrap();
+    let mut expected = entry["routing"]["egress"]["rules"].clone();
+    expected[0]["require_anti_dpi"] = json!(true);
     for doc in [&document, &android] {
         assert_eq!(doc["settings"], entry["settings"]);
-        assert_eq!(
-            doc["routing"][config::MAIN_INGRESS]["rules"],
-            entry["routing"]["egress"]["rules"]
-        );
+        assert_eq!(doc["routing"][config::MAIN_INGRESS]["rules"], expected);
     }
     let input = private.0.join("routing.json");
     fs::write(&input, bytes).unwrap();
@@ -505,15 +507,14 @@ fn live_managed_selector_closes_old_stream_and_keeps_generation() {
         panic!()
     };
     let api = engine.live.as_ref().unwrap();
-    let mut current = api.request_json("GET", "/v1/runtime", "").unwrap();
+    let current = api.request_json("GET", "/v1/runtime", "").unwrap();
     let mut doc: Value =
         serde_json::from_slice(&config::render(&peer, address.port(), None).unwrap()).unwrap();
     doc["outbounds"] =
         json!({"east":{"protocol":{"type":"direct"}},"west":{"protocol":{"type":"direct"}}});
     doc["groups"] = json!({"exit":{"type":"selector","default":"east","client_chains":[{"chain":["east"]},{"chain":["west"]}]}});
     doc["routing"][config::MAIN_INGRESS]["default"] = routing::route("exit");
-    current.as_object_mut().unwrap().remove("ready");
-    current["config"] = doc;
+    let current = json!({"epoch":current["epoch"],"generation":current["generation"],"config":doc});
     let applied = api
         .request_json("PUT", "/v1/runtime/config", &current.to_string())
         .unwrap();
@@ -658,6 +659,7 @@ fn live_anti_dpi_switch_uses_private_pipe() {
         ..Default::default()
     };
     let old = RoutingProfile {
+        overlay: None,
         uuid: "test".into(),
         revision: 1,
         input,
@@ -689,16 +691,34 @@ fn live_anti_dpi_switch_uses_private_pipe() {
     );
     assert!(
         engine
-            .try_update(&profile, &profile, Some(&old), Some(&invalid))
+            .try_update(
+                &profile,
+                &profile,
+                Some(&old),
+                Some(&invalid),
+                vpn_domain::routing::FlowPolicy::Recheck
+            )
             .is_err()
     );
     assert_eq!(engine.poll().unwrap(), running);
     engine
-        .try_update(&profile, &profile, Some(&old), Some(&next))
+        .try_update(
+            &profile,
+            &profile,
+            Some(&old),
+            Some(&next),
+            vpn_domain::routing::FlowPolicy::Recheck,
+        )
         .unwrap();
     assert_eq!(engine.poll().unwrap(), running);
     engine
-        .try_update(&profile, &profile, Some(&next), Some(&old))
+        .try_update(
+            &profile,
+            &profile,
+            Some(&next),
+            Some(&old),
+            vpn_domain::routing::FlowPolicy::Recheck,
+        )
         .unwrap();
     engine.stop().unwrap();
 }
@@ -729,9 +749,25 @@ fn live_amnezia_switch_uses_private_pipe() {
         .validate_network(&[plain.clone(), awg.clone()], None, &cancellation())
         .unwrap();
     let running = engine.poll().unwrap();
-    engine.try_update(&plain, &awg, None, None).unwrap();
+    engine
+        .try_update(
+            &plain,
+            &awg,
+            None,
+            None,
+            vpn_domain::routing::FlowPolicy::Recheck,
+        )
+        .unwrap();
     assert_eq!(engine.poll().unwrap(), running);
-    engine.try_update(&awg, &plain, None, None).unwrap();
+    engine
+        .try_update(
+            &awg,
+            &plain,
+            None,
+            None,
+            vpn_domain::routing::FlowPolicy::Recheck,
+        )
+        .unwrap();
     engine.stop().unwrap();
 }
 
@@ -1282,6 +1318,10 @@ fn proxy_echo(local: SocketAddr) {
 }
 
 fn local_socks_stream(local: SocketAddr, port: [u8; 2]) -> TcpStream {
+    local_socks_response(local, port, 0)
+}
+
+fn local_socks_response(local: SocketAddr, port: [u8; 2], expected: u8) -> TcpStream {
     let mut proxy = TcpStream::connect_timeout(&local, Duration::from_secs(3)).unwrap();
     tune_stream(&proxy);
     proxy.write_all(&[5, 1, 0]).unwrap();
@@ -1293,7 +1333,7 @@ fn local_socks_stream(local: SocketAddr, port: [u8; 2]) -> TcpStream {
         .unwrap();
     let mut reply = [0; 10];
     proxy.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    assert_eq!(&reply[..4], &[5, expected, 0, 1]);
     proxy
 }
 

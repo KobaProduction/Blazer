@@ -251,6 +251,7 @@ fn apply(
     match command {
         ClientCommand::SetLanguage { language } => snapshot.language = language,
         ClientCommand::SetLocalProxyPort { port } => snapshot.local_proxy_port = port,
+        ClientCommand::SetNetworkOptions(options) => snapshot.routing.catalog.options = options,
         ClientCommand::SetProbeSettings { settings } => {
             settings.validate()?;
             snapshot.probe_settings = settings;

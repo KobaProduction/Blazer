@@ -8,7 +8,9 @@ use vpn_domain::client::{GraphStrategy, ProbeReport, record_graph_probe, select_
 
 use super::{Cancellation, ClientError, Prepared, SelectorControl, graph};
 
+#[derive(Clone)]
 struct Probe {
+    member: Option<String>,
     tag: String,
     client: Option<reqwest::Client>,
 }
@@ -53,6 +55,11 @@ async fn run(
         .unwrap_or(Err(ClientError::EngineReadiness));
     let _ = ready.send(readiness);
     readiness?;
+    if let Some(activation) = observer.prepared.activation.take() {
+        activation.await.map_err(|_| ClientError::EngineStopped)?;
+        // A live selector may have retained a choice from a previous graph.
+        observer.selected.clear();
+    }
     let observatory = observer
         .prepared
         .graph
@@ -100,6 +107,7 @@ impl Observer {
                 };
                 Ok(Probe {
                     tag: endpoint.tag.clone(),
+                    member: endpoint.member.clone(),
                     client,
                 })
             })
@@ -133,7 +141,10 @@ impl Observer {
         }
         for index in 0..self.probes.len() {
             let tag = self.probes[index].tag.clone();
-            let delay = measure(self.probes[index].client.as_ref(), self.url()?).await;
+            let delay = self.probes[index]
+                .clone()
+                .measure(self.control.clone(), self.url()?.to_owned())
+                .await;
             self.record(&tag, delay).await?;
             tokio::time::sleep(interval).await;
         }
@@ -144,9 +155,10 @@ impl Observer {
         let mut pending = JoinSet::new();
         for probe in &self.probes {
             let tag = probe.tag.clone();
-            let client = probe.client.clone();
+            let probe = probe.clone();
+            let control = self.control.clone();
             let url = self.url()?.to_owned();
-            pending.spawn(async move { (tag, measure(client.as_ref(), &url).await) });
+            pending.spawn(async move { (tag, probe.measure(control, url).await) });
         }
         while let Some(result) = pending.join_next().await {
             let (tag, delay) = result.map_err(|_| ClientError::EngineStopped)?;
@@ -190,9 +202,18 @@ impl Observer {
     }
 
     async fn apply(&self, group: &str, selected: &str) -> Result<(), ClientError> {
-        tokio::time::timeout(Duration::from_secs(2), self.control.select(group, selected))
-            .await
-            .unwrap_or(Err(ClientError::EngineReadiness))
+        // A runtime selection can wait behind a 32-second transactional update.
+        let seconds = if self.probes.iter().any(|probe| probe.member.is_some()) {
+            36
+        } else {
+            2
+        };
+        tokio::time::timeout(
+            Duration::from_secs(seconds),
+            self.control.select(group, selected),
+        )
+        .await
+        .unwrap_or(Err(ClientError::EngineReadiness))
     }
 }
 
@@ -211,6 +232,17 @@ fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+}
+
+impl Probe {
+    async fn measure(self, control: Arc<dyn SelectorControl>, url: String) -> Option<Duration> {
+        if let Some(member) = self.member {
+            return tokio::task::spawn_blocking(move || control.observe(&member, &url))
+                .await
+                .ok()?;
+        }
+        measure(self.client.as_ref(), &url).await
+    }
 }
 
 async fn measure(client: Option<&reqwest::Client>, url: &str) -> Option<Duration> {

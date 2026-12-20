@@ -169,6 +169,7 @@ fn assert_provider_rules(rules: &[Value]) {
 #[test]
 fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
     let routing = RoutingProfile {
+        overlay: None,
         uuid: "local-policy".into(),
         revision: 1,
         input: RoutingInput {

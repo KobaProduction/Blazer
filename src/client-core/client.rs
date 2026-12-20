@@ -1057,6 +1057,8 @@ fn next_refresh<'a>(
 }
 
 struct WorkerState {
+    last_anti_dpi_check: Option<Instant>,
+    anti_dpi_failures: u64,
     probes: ProbeQueue,
     connection: ConnectionStatus,
     local_proxy: Option<String>,
@@ -1070,6 +1072,8 @@ struct WorkerState {
 impl WorkerState {
     fn new(telemetry_settings: &TelemetrySettings, subscription_hwid: Option<Secret>) -> Self {
         Self {
+            last_anti_dpi_check: None,
+            anti_dpi_failures: 0,
             probes: ProbeQueue::default(),
             connection: ConnectionStatus::Disconnected,
             local_proxy: None,
@@ -1104,8 +1108,12 @@ impl WorkerState {
                 ProfileSummary {
                     profile_uuid: item.profile.profile_uuid.clone(),
                     name: item.profile.name.clone(),
-                    protocol: item.profile.protocol.name().to_owned(),
-                    server: if hidden {
+                    protocol: if item.profile.profile_uuid == LOCAL_ANTI_DPI {
+                        "Direct".into()
+                    } else {
+                        item.profile.protocol.name().to_owned()
+                    },
+                    server: if hidden || item.profile.profile_uuid == LOCAL_ANTI_DPI {
                         String::new()
                     } else {
                         format!("{}:{}", item.profile.host, item.profile.port)
@@ -1176,6 +1184,11 @@ impl WorkerState {
             snapshot.active_profile_uuid = application.active_profile_uuid().map(str::to_owned);
             snapshot.language = catalog.settings.language;
             snapshot.selected_mode = catalog.settings.connection_mode;
+            snapshot.anti_dpi_failures = if application.active_mode().is_some() {
+                self.anti_dpi_failures
+            } else {
+                0
+            };
             snapshot.active_mode = application.active_mode();
             snapshot.mode_capabilities = application.capabilities();
             snapshot.connection = self.connection;
@@ -1397,6 +1410,8 @@ impl WorkerState {
     ) -> Result<(), ClientError> {
         match (result, application.poll_engine()) {
             (Ok(()), Ok(EngineRuntime::Running(connection))) => {
+                self.anti_dpi_failures = 0;
+                self.last_anti_dpi_check = None;
                 self.connection = ConnectionStatus::Connected;
                 self.local_proxy = connection
                     .proxy_address()
@@ -1434,7 +1449,21 @@ impl WorkerState {
 
     fn check_engine(&mut self, application: &mut ClientApplication, context: &WorkerContext) {
         let error = match application.poll_engine() {
-            Ok(EngineRuntime::Running(_)) => return,
+            Ok(EngineRuntime::Running(_)) => {
+                if self
+                    .last_anti_dpi_check
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
+                {
+                    self.last_anti_dpi_check = Some(Instant::now());
+                    if let Some(count) = application.anti_dpi_failures()
+                        && self.anti_dpi_failures != count
+                    {
+                        self.anti_dpi_failures = count;
+                        context.publish(|snapshot| snapshot.anti_dpi_failures = count);
+                    }
+                }
+                return;
+            }
             Ok(EngineRuntime::Stopped) => ClientError::EngineStopped,
             Err(error) => {
                 self.cleanup_required = true;
@@ -1543,6 +1572,7 @@ fn execute(
         ClientCommand::SetLanguage { language } => application.set_language(language),
         ClientCommand::SetConnectionMode { mode } => application.set_connection_mode(mode),
         ClientCommand::SetLocalProxyPort { port } => application.set_local_proxy_port(port),
+        ClientCommand::SetNetworkOptions(options) => application.set_network_options(options),
         ClientCommand::SetProbeSettings { settings } => application.set_probe_settings(settings),
         ClientCommand::SetSubscriptionHwid { enabled } => {
             application.set_subscription_hwid(enabled)
@@ -1683,6 +1713,7 @@ fn command_event(command: &ClientCommand) -> Option<ClientEventKind> {
         ClientCommand::SetLanguage { .. }
         | ClientCommand::SetConnectionMode { .. }
         | ClientCommand::SetLocalProxyPort { .. }
+        | ClientCommand::SetNetworkOptions(_)
         | ClientCommand::SetProbeSettings { .. }
         | ClientCommand::SetSubscriptionHwid { .. }
         | ClientCommand::SetSubscriptionUserAgent { .. }

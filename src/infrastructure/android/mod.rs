@@ -78,6 +78,25 @@ impl AndroidPlatform {
         })
     }
 
+    fn offline_probe(&self, profile: &str) -> jni::errors::Result<Option<String>> {
+        self.vm.attach_current_thread(|env| {
+            let input = env.new_string(profile)?;
+            let result = env
+                .call_static_method(
+                    &*self.hooks,
+                    jni_str!("offlineProbe"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&input)],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let reply = JString::cast_local(env, result)?;
+            Ok(Some(reply.mutf8_chars(env)?.to_string()))
+        })
+    }
+
     fn runtime_config(&self, handle: i64, request: &str) -> jni::errors::Result<Option<String>> {
         self.vm.attach_current_thread(|env| {
             let input = env.new_string(request)?;

@@ -123,10 +123,10 @@ impl BlazerView {
         if screen == Screen::Settings(SettingsPage::RoutingProfile)
             && let Some(first) = snapshot.routing.catalog.profiles.first()
         {
-            self.state
-                .settings
-                .routing
-                .open_profile(Some(RoutingProfileDraft::from_profile(first)), false);
+            self.state.settings.routing.open_profile(
+                Some(RoutingProfileDraft::from_profile(first)),
+                SettingsPage::Routing,
+            );
         }
     }
 
@@ -263,6 +263,7 @@ impl BlazerView {
                     ..
                 }
                 | Intent::SaveRoutingProfile { .. }
+                | Intent::SetNetworkOptions(_)
                 | Intent::SetRoutingAssignment { .. }
                 | Intent::SetDnsPolicy { .. }
         );

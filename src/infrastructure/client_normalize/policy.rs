@@ -52,6 +52,49 @@ pub(crate) fn policy(text: &str) -> Result<Value, ClientError> {
     Ok(value)
 }
 
+fn transport_names<'a>(
+    binding: &'a Value,
+    names: &mut std::collections::BTreeSet<&'a str>,
+) -> Result<(), ClientError> {
+    fields(binding, &["tcp", "udp"])?;
+    let mut count = 0;
+    for (transport, value) in binding.as_object().ok_or(INVALID)? {
+        if let Some(name) = value.as_str() {
+            names.insert(name);
+            count += 1;
+            continue;
+        }
+        let protocols: &[&str] = if transport == "tcp" {
+            &["tls", "http", "unmatched"]
+        } else {
+            &["quic", "stun", "discord", "dtls", "wireguard", "unmatched"]
+        };
+        fields(value, protocols)?;
+        count += protocol_names(value, names)?;
+    }
+    (count > 0).then_some(()).ok_or(INVALID)
+}
+
+fn protocol_names<'a>(
+    value: &'a Value,
+    names: &mut std::collections::BTreeSet<&'a str>,
+) -> Result<usize, ClientError> {
+    let mut count = 0;
+    for (protocol, branch) in value.as_object().ok_or(INVALID)? {
+        if protocol == "unmatched" {
+            if !matches!(branch.as_str(), Some("pass" | "reject")) {
+                return Err(INVALID);
+            }
+        } else if let Some(name) = branch.as_str() {
+            names.insert(name);
+            count += 1;
+        } else if *branch != json!({"action":"reject"}) {
+            return Err(INVALID);
+        }
+    }
+    Ok(count)
+}
+
 fn binding<'a>(
     value: &'a Value,
     names: &mut std::collections::BTreeSet<&'a str>,
@@ -60,6 +103,7 @@ fn binding<'a>(
         (Some(Value::String(name)), None) => {
             names.insert(name);
         }
+        (Some(map @ Value::Object(_)), None) => transport_names(map, names)?,
         (None, Some(auto)) => {
             fields(
                 auto,
@@ -145,10 +189,7 @@ fn resolve_direct_exits(document: &mut Value, policy_name: &str) -> Result<(), C
         if exit["protocol"]["type"] == "direct" {
             fields(exit, &["protocol", "anti_dpi"])?;
             fields(&exit["protocol"], &["type"])?;
-            let binding = exit
-                .get("anti_dpi")
-                .map(|_| string(exit, "anti_dpi").map(str::to_owned))
-                .transpose()?;
+            let binding = exit.get("anti_dpi").cloned();
             direct.insert(name.clone(), binding);
         } else if name == "direct" {
             return Err(INVALID);
@@ -289,6 +330,20 @@ mod tests {
                 .normalize_subscription(doc.to_string().as_bytes())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn anti_dpi_subscription_validates_tcp_and_quic_references() {
+        let mut doc = document();
+        doc["settings"]["anti_dpi_profiles"]["h3"] = json!({"strategy":"quic_initial_repeat"});
+        let rule = &mut doc["routing"]["route"]["rules"][0];
+        rule.as_object_mut().unwrap().remove("anti_dpi_auto");
+        rule["anti_dpi"] = json!({"tcp":"web","udp":{"quic":"h3","unmatched":"reject"}});
+        let policy_text = take_provider(&mut doc).unwrap().unwrap().anti_dpi;
+        let mut saved = policy(&policy_text).unwrap();
+        assert_eq!(saved["rules"][0]["anti_dpi"]["udp"]["quic"], "h3");
+        saved["rules"][0]["anti_dpi"]["udp"]["quic"] = json!("missing");
+        assert!(policy(&saved.to_string()).is_err());
     }
 
     #[test]

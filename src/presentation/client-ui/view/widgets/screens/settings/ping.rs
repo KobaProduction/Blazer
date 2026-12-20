@@ -99,7 +99,7 @@ fn method_row(
     let (label, method, choices) = if tun {
         (Key::PingTunMethod, &mut settings.tun_method, &choices[..])
     } else {
-        (Key::PingMethod, &mut settings.method, &choices[..3])
+        (Key::PingMethod, &mut settings.method, &choices[..])
     };
     group(ui, None, |ui| {
         choice_row(ui, locale, label, method, choices)

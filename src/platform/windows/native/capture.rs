@@ -383,6 +383,7 @@ pub(super) fn sample_log_events() -> Vec<ClientEvent> {
 fn sample_routing() -> ClientSnapshot {
     let mut snapshot = sample_catalog();
     let profile = RoutingProfile {
+        overlay: None,
         uuid: "preview-routing-profile".to_owned(),
         revision: 1,
         input: RoutingInput {

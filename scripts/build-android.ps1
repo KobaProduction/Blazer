@@ -11,6 +11,8 @@ param(
     [switch]$WithBlazeCore,
     [switch]$WorkspaceCore,
     [switch]$Acceptance,
+    [ValidatePattern('^[a-z][a-z0-9]{0,20}$')]
+    [string]$AcceptanceSuffix,
     [switch]$TaggedVersion,
     [switch]$DebugBuild,
     [switch]$Release,
@@ -335,7 +337,9 @@ $repo = Split-Path -Parent $PSScriptRoot
 $channel = if ($Stable) { 'stable' } elseif ($Release) { 'nightly' }
 $delivery = if ($channel) { $UpdateDelivery.ToLowerInvariant() }
 $nightly = $localNightly -or $Release
-$applicationId = if ($Acceptance) { 'com.kobaproduction.blazer.acceptance' }
+if ($AcceptanceSuffix -and -not $Acceptance) { throw 'AcceptanceSuffix requires Acceptance.' }
+$applicationId = if ($AcceptanceSuffix) { "com.kobaproduction.blazer.acceptance.$AcceptanceSuffix" }
+    elseif ($Acceptance) { 'com.kobaproduction.blazer.acceptance' }
     elseif ($development) { 'com.kobaproduction.blazer.debug' }
     elseif ($nightly) { 'com.kobaproduction.blazer.nightly' }
     else { 'com.kobaproduction.blazer' }

@@ -338,10 +338,42 @@ enum TelemetryModeDto {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoutingCatalogDto {
+    #[serde(default)]
+    options: NetworkOptionsDto,
     providers: BTreeMap<String, RoutingProfileDto>,
     profiles: Vec<RoutingProfileDto>,
     default_profile_uuid: Option<String>,
     assignments: BTreeMap<String, RoutingAssignmentDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkOptionsDto {
+    local_profile: Option<String>,
+    enabled: bool,
+    priority: bool,
+    override_blocks: bool,
+    replace_provider: bool,
+    close_on_switch: bool,
+    drain_direct: bool,
+}
+impl Default for NetworkOptionsDto {
+    fn default() -> Self {
+        Self::from(&vpn_domain::routing::NetworkOptions::default())
+    }
+}
+impl From<&vpn_domain::routing::NetworkOptions> for NetworkOptionsDto {
+    fn from(o: &vpn_domain::routing::NetworkOptions) -> Self {
+        Self {
+            local_profile: o.local_profile.clone(),
+            enabled: o.enabled,
+            priority: o.priority,
+            override_blocks: o.override_blocks,
+            replace_provider: o.replace_provider,
+            close_on_switch: o.close_on_switch,
+            drain_direct: o.drain_direct,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -786,7 +818,8 @@ impl TelemetrySettingsDto {
 
 impl RoutingCatalogDto {
     fn from_catalog(catalog: &RoutingCatalog) -> Option<Self> {
-        if catalog.profiles.is_empty()
+        if catalog.options == Default::default()
+            && catalog.profiles.is_empty()
             && catalog.providers.is_empty()
             && catalog.default_profile_uuid.is_none()
             && catalog.assignments.is_empty()
@@ -794,6 +827,7 @@ impl RoutingCatalogDto {
             return None;
         }
         Some(Self {
+            options: (&catalog.options).into(),
             providers: catalog
                 .providers
                 .iter()
@@ -824,7 +858,17 @@ impl RoutingCatalogDto {
     }
 
     fn into_catalog(self) -> RoutingCatalog {
+        let o = self.options;
         RoutingCatalog {
+            options: vpn_domain::routing::NetworkOptions {
+                local_profile: o.local_profile,
+                enabled: o.enabled,
+                priority: o.priority,
+                override_blocks: o.override_blocks,
+                replace_provider: o.replace_provider,
+                close_on_switch: o.close_on_switch,
+                drain_direct: o.drain_direct,
+            },
             providers: self
                 .providers
                 .into_iter()
@@ -871,6 +915,7 @@ impl From<&RoutingProfile> for RoutingProfileDto {
 impl From<RoutingProfileDto> for RoutingProfile {
     fn from(profile: RoutingProfileDto) -> Self {
         Self {
+            overlay: None,
             uuid: profile.uuid,
             revision: profile.revision,
             input: RoutingInput {

@@ -84,8 +84,8 @@ impl AndroidEngine {
         if descriptor < 0 {
             return Err(ClientError::EngineStart);
         }
-        let mut observer = PreparedObservatory::for_embedded_profile(profile)?;
         let mut document = render_android_routed(profile, descriptor, readiness.port(), routing)?;
+        let mut observer = self.prepare_observer(profile, &mut document)?;
         let mut probe_listener = ProbeListener::reserve(profile)?;
         if let Some(listener) = &mut probe_listener {
             if self
@@ -96,9 +96,6 @@ impl AndroidEngine {
                 listener.enable_icmp(profile)?;
             }
             listener.decorate(&mut document);
-        }
-        if let Some(prepared) = &observer {
-            prepared.decorate_embedded(&mut document)?;
         }
         let config = zeroize::Zeroizing::new(
             serde_json::to_string(&document).map_err(|_| ClientError::EngineInvalid)?,
@@ -119,12 +116,17 @@ impl AndroidEngine {
         self.started = true;
         self.await_readiness(readiness, cancel)?;
         self.probe_endpoint = probe;
-        self.runtime = super::runtime::Session::attach(&self.hooks, descriptor, readiness.port());
+        self.runtime = super::runtime::Session::attach(
+            &self.hooks,
+            descriptor,
+            readiness.port(),
+            self.probe_endpoint.is_some(),
+        );
         if let Some(prepared) = observer {
             let control = Arc::new(super::observatory::AndroidSelectorControl::new(
                 Arc::clone(&self.hooks),
             )?);
-            self.observer = Some(prepared.start_with_control(cancel, control)?);
+            self.observer = Some(prepared.start_runtime(cancel, control)?);
         }
         Ok(())
     }
@@ -154,6 +156,25 @@ impl AndroidEngine {
             .map_err(|_| ClientError::EngineStopped)
     }
 
+    fn prepare_observer(
+        &self,
+        profile: &ProxyProfile,
+        document: &mut serde_json::Value,
+    ) -> Result<Option<PreparedObservatory>, ClientError> {
+        if self
+            .hooks
+            .boolean_hook(jni_str!("runtimeConfigAvailable"))
+            .unwrap_or(false)
+        {
+            return PreparedObservatory::for_runtime(profile);
+        }
+        let observer = PreparedObservatory::for_embedded_profile(profile)?;
+        if let Some(prepared) = &observer {
+            prepared.decorate_embedded(document)?;
+        }
+        Ok(observer)
+    }
+
     fn route_health(&self) -> Result<RouteHealth, ClientError> {
         self.hooks
             .tunnel_route_loss_millis()
@@ -177,16 +198,21 @@ fn probe(address: SocketAddr) -> std::io::Result<()> {
 }
 
 impl ClientEnginePort for AndroidEngine {
-    fn supports_icmp_probe(&self) -> bool {
-        self.started
-            && self
-                .probe_endpoint
-                .as_ref()
-                .is_some_and(ProbeEndpoint::supports_icmp)
+    fn supports_tunnel_probe(&self) -> bool {
+        self.available
     }
 
+    fn supports_icmp_probe(&self) -> bool {
+        self.available
+    }
+
+    fn supports_active_icmp_probe(&self) -> bool {
+        self.probe_endpoint
+            .as_ref()
+            .is_some_and(ProbeEndpoint::supports_icmp)
+    }
     fn supports_active_tunnel_probe(&self) -> bool {
-        self.started && self.probe_endpoint.is_some()
+        self.available
     }
 
     fn prepare_profile_probe(
@@ -195,26 +221,52 @@ impl ClientEnginePort for AndroidEngine {
         active: Option<&ProxyProfile>,
         _reuse_active_proxy: bool,
         settings: &ProbeSettings,
+        routing: Option<vpn_domain::routing::RoutingProfile>,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
-        if !self.started || active.is_none_or(|active| active.profile_uuid != profile.profile_uuid)
-        {
-            return Err(ClientError::UnsupportedMode);
-        }
-        let endpoint = self
-            .probe_endpoint
-            .clone()
-            .ok_or(ClientError::UnsupportedFeature)?;
+        use crate::client_engine::{probe_session, profile_probe::same_wireguard_identity};
+        let hooks = Arc::clone(&self.hooks);
+        let settings = settings.clone();
         let handle = self
             .hooks
             .tunnel_handle()
             .map_err(|_| ClientError::EngineStopped)?;
-        let hooks = Arc::clone(&self.hooks);
-        let settings = settings.clone();
+        let endpoint = if let Some(active) = active
+            && same_wireguard_identity(profile, active)
+        {
+            if active != profile {
+                return Err(ClientError::DisconnectFirst);
+            }
+            Some(
+                self.probe_endpoint
+                    .clone()
+                    .ok_or(ClientError::UnsupportedFeature)?,
+            )
+        } else {
+            None
+        };
+        let request = probe_session::request(profile, &settings, routing.as_ref())?;
         Ok(Box::new(move |cancel| {
-            if handle <= 0 || hooks.tunnel_handle().ok() != Some(handle) {
+            cancel.check()?;
+            if hooks.tunnel_handle().ok() != Some(handle) {
                 return Err(ClientError::EngineStopped);
             }
-            endpoint.measure(&settings, cancel)
+            if let Some(endpoint) = endpoint {
+                return endpoint.measure(&settings, cancel);
+            }
+            let response = if handle > 0 {
+                let body =
+                    zeroize::Zeroizing::new(serde_json::json!({"probe":request}).to_string());
+                hooks.runtime_config(handle, &body)
+            } else {
+                let body = zeroize::Zeroizing::new(request.to_string());
+                hooks.offline_probe(&body)
+            }
+            .ok()
+            .flatten()
+            .ok_or(ClientError::EngineStopped)?;
+            let response =
+                serde_json::from_str(&response).map_err(|_| ClientError::EngineInvalid)?;
+            probe_session::result(&response, &settings, cancel)
         }))
     }
 
@@ -226,7 +278,7 @@ impl ClientEnginePort for AndroidEngine {
         settings: &ProbeSettings,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
-        self.prepare_profile_probe(profile, active, reuse_active_proxy, settings)?(cancel)
+        self.prepare_profile_probe(profile, active, reuse_active_proxy, settings, None)?(cancel)
     }
 
     fn capabilities(&self) -> ModeCapabilities {
@@ -279,11 +331,27 @@ impl ClientEnginePort for AndroidEngine {
         new: &ProxyProfile,
         current: Option<&vpn_domain::routing::RoutingProfile>,
         next: Option<&vpn_domain::routing::RoutingProfile>,
+        policy: vpn_domain::routing::FlowPolicy,
     ) -> Result<(), vpn_application::session::RuntimeUpdateError> {
-        self.runtime
+        let session = self
+            .runtime
             .as_mut()
-            .ok_or(vpn_application::session::RuntimeUpdateError::Unsupported)?
-            .apply(&self.hooks, old, new, current, next)
+            .ok_or(vpn_application::session::RuntimeUpdateError::Unsupported)?;
+        ObservatoryMonitor::update(
+            &mut self.observer,
+            old,
+            new,
+            || {
+                Ok(Arc::new(super::observatory::AndroidSelectorControl::new(
+                    self.hooks.clone(),
+                )?))
+            },
+            || session.apply(&self.hooks, old, new, current, next, policy),
+        )
+    }
+
+    fn anti_dpi_failures(&self) -> Option<u64> {
+        self.runtime.as_ref()?.anti_dpi_failures(&self.hooks)
     }
 
     fn supports_routing(&self, mode: ConnectionMode) -> bool {

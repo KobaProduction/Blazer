@@ -95,6 +95,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let rules = RoutingProfile {
+            overlay: None,
             uuid: "fixture".into(),
             revision: 1,
             input: RoutingInput {

@@ -21,6 +21,12 @@ fn execute<'local>(
             text: payload.into(),
         }),
         "profile" => replace_active(payload),
+        "select_last" => select_profile(false),
+        "select_first" => select_profile(true),
+        "probe_settings" => probe_settings(),
+        "probe_all" => submit(ClientCommand::ProbeProfiles {
+            subscription_uuid: None,
+        }),
         "rollback" => submit(ClientCommand::RollbackRuntime),
         "revert" => submit(ClientCommand::RevertRuntime),
         "save" => submit(ClientCommand::SaveRuntime),
@@ -33,6 +39,37 @@ fn execute<'local>(
         _ => json!({"error": "unsupported acceptance operation"}),
     };
     env.new_string(result.to_string())
+}
+
+fn select_profile(first: bool) -> serde_json::Value {
+    let selected = with_session(|session| {
+        let mut profiles = session.client.snapshot().profiles.into_iter();
+        if first {
+            profiles.next()
+        } else {
+            profiles.next_back()
+        }
+    });
+    let Some(profile) = selected.flatten() else {
+        return json!({"error":"missing profile"});
+    };
+    submit(ClientCommand::SelectProfile {
+        profile_uuid: profile.profile_uuid,
+    })
+}
+
+fn probe_settings() -> serde_json::Value {
+    use vpn_presentation::session::{ProbeMethod, ProbeSettings};
+    submit(ClientCommand::SetProbeSettings {
+        settings: ProbeSettings {
+            url: "http://health.fixture.invalid/check".into(),
+            method: ProbeMethod::Proxy,
+            tun_method: ProbeMethod::Proxy,
+            warmup: false,
+            attempts: 1,
+            ..Default::default()
+        },
+    })
 }
 
 fn replace_active(payload: String) -> serde_json::Value {
@@ -65,6 +102,7 @@ fn status() -> serde_json::Value {
             "can_rollback": snapshot.routing.can_rollback,
             "pending_reconnect": snapshot.routing.pending_reconnect.is_some(),
             "update_error": snapshot.routing.update_error.map(|error| format!("{error:?}")),
+            "reachable": snapshot.profile_latencies.values().filter(|v| matches!(v, vpn_presentation::session::ProfileLatency::Reachable {..})).count(),
             "profiles": snapshot.profiles.len(), "cleanup": snapshot.cleanup_required})
     })
     .unwrap_or_else(|| json!({"error": "acceptance session missing"}))

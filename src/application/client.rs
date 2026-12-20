@@ -191,18 +191,22 @@ impl ClientApplication {
                 .catalog
                 .profiles
                 .iter()
-                .map(|item| (item.profile.profile_uuid.as_str(), &item.profile))
+                .map(|item| (item.profile.profile_uuid.as_str(), item))
                 .collect::<HashMap<_, _>>();
             let new_profiles = candidate
                 .profiles
                 .iter()
-                .map(|item| (item.profile.profile_uuid.as_str(), &item.profile))
+                .map(|item| (item.profile.profile_uuid.as_str(), item))
                 .collect::<HashMap<_, _>>();
             self.profile_latencies.retain(|uuid, _| {
                 if let Some(new) = new_profiles.get(uuid.as_str()) {
-                    return old_profiles
-                        .get(uuid.as_str())
-                        .is_some_and(|old| old.same_connection_settings(new));
+                    return old_profiles.get(uuid.as_str()).is_some_and(|old| {
+                        old.profile.host == new.profile.host
+                            && old.profile.port == new.profile.port
+                            && old.profile.same_connection_settings(&new.profile)
+                            && self.catalog.routing.for_profile(old)
+                                == candidate.routing.for_profile(new)
+                    });
                 }
                 candidate
                     .subscriptions

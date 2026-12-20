@@ -87,10 +87,7 @@ impl ClientApplication {
             .iter()
             .find(|item| item.profile.profile_uuid == profile_uuid)
             .ok_or(ClientError::ProfileNotFound)?;
-        let routing = self
-            .catalog
-            .routing
-            .resolved(profile.subscription_uuid.as_deref());
+        let routing = self.catalog.routing.for_profile(profile);
         cancel.check()?;
         self.services.engine.start_with_routing(
             mode,
@@ -115,6 +112,14 @@ impl ClientApplication {
         self.services.engine.stop()?;
         self.active = None;
         Ok(())
+    }
+
+    pub fn anti_dpi_failures(&self) -> Option<u64> {
+        let policy = self.active.as_ref()?.routing.as_ref()?;
+        if policy.input.anti_dpi.is_empty() && policy.overlay.is_none() {
+            return None;
+        }
+        self.services.engine.anti_dpi_failures()
     }
 
     pub fn poll_engine(&mut self) -> Result<EngineRuntime, ClientError> {

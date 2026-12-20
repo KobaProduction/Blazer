@@ -10,6 +10,7 @@ use super::{ActiveConnection, Cancellation, ClientApplication, ClientError, Conn
 pub(super) struct NetworkChange<'a> {
     profile: &'a super::ProxyProfile,
     policy: Option<RoutingProfile>,
+    options: &'a vpn_domain::routing::NetworkOptions,
 }
 
 impl ClientApplication {
@@ -20,11 +21,8 @@ impl ClientApplication {
         self.active.as_ref()?;
         let old = selected(&self.catalog)?;
         let new = selected(candidate)?;
-        let previous = self
-            .catalog
-            .routing
-            .resolved(old.subscription_uuid.as_deref());
-        let policy = candidate.routing.resolved(new.subscription_uuid.as_deref());
+        let previous = self.catalog.routing.for_profile(old);
+        let policy = candidate.routing.for_profile(new);
         if old.profile.profile_uuid == new.profile.profile_uuid
             && same_peer(&old.profile, &new.profile)
             && same_policy(previous.as_ref(), policy.as_ref())
@@ -33,6 +31,7 @@ impl ClientApplication {
         }
         Some(NetworkChange {
             profile: &new.profile,
+            options: &candidate.routing.options,
             policy,
         })
     }
@@ -64,6 +63,9 @@ impl ClientApplication {
             change.profile,
             active.routing.as_ref(),
             change.policy.as_ref(),
+            change
+                .options
+                .switch(&active.profile_uuid, &change.profile.profile_uuid),
         ) {
             Ok(()) => {
                 active.profile_uuid.clone_from(&change.profile.profile_uuid);
@@ -76,17 +78,6 @@ impl ClientApplication {
     }
 
     pub fn routing_snapshot(&self) -> RoutingSnapshot {
-        let source = self
-            .catalog
-            .selected_profile_uuid
-            .as_deref()
-            .and_then(|uuid| {
-                self.catalog
-                    .profiles
-                    .iter()
-                    .find(|item| item.profile.profile_uuid == uuid)
-                    .and_then(|item| item.subscription_uuid.as_deref())
-            });
         let active_routing = self.routing_for_active();
         RoutingSnapshot {
             dirty: self.saved_network.is_some(),
@@ -95,10 +86,8 @@ impl ClientApplication {
                 .as_ref()
                 .and_then(|active| active.update_error.clone()),
             can_rollback: self.previous_network.is_some(),
-            saved: self
-                .catalog
-                .routing
-                .resolved(source)
+            saved: selected(&self.catalog)
+                .and_then(|item| self.catalog.routing.for_profile(item))
                 .as_ref()
                 .map(RoutingSelection::from),
             saved_for_active: active_routing
@@ -137,10 +126,7 @@ impl ClientApplication {
     fn routing_for_active(&self) -> Option<(&ActiveConnection, Option<RoutingProfile>)> {
         let active = self.active.as_ref()?;
         let profile = selected(&self.catalog)?;
-        let target = self
-            .catalog
-            .routing
-            .resolved(profile.subscription_uuid.as_deref());
+        let target = self.catalog.routing.for_profile(profile);
         Some((active, target))
     }
 
@@ -164,6 +150,27 @@ impl ClientApplication {
             connection_id: active.connection_id.clone(),
             target: target.map(RoutingSelection::from),
         })
+    }
+
+    pub fn set_network_options(
+        &mut self,
+        options: vpn_domain::routing::NetworkOptions,
+    ) -> Result<(), ClientError> {
+        use vpn_domain::routing::{LOCAL_ANTI_DPI, standalone_profile};
+        if !options.enabled && self.active_profile_uuid() == Some(LOCAL_ANTI_DPI) {
+            return Err(ClientError::DisconnectFirst);
+        }
+        let mut candidate = self.catalog.clone();
+        candidate.routing.options = options;
+        candidate.routing.check_options()?;
+        candidate
+            .profiles
+            .retain(|p| p.profile.profile_uuid != LOCAL_ANTI_DPI);
+        if candidate.routing.options.enabled {
+            candidate.profiles.push(standalone_profile());
+        }
+        candidate.repair_selection();
+        self.commit(candidate)
     }
 
     pub fn save_routing_profile(
@@ -208,6 +215,7 @@ impl ClientApplication {
                 return Err(ClientError::StorageWrite);
             }
             return Ok(RoutingProfile {
+                overlay: None,
                 uuid,
                 revision: 1,
                 input,
@@ -224,6 +232,7 @@ impl ClientApplication {
             .checked_add(u64::from(policy_changed))
             .ok_or(ClientError::StorageWrite)?;
         Ok(RoutingProfile {
+            overlay: None,
             uuid,
             revision,
             input,
@@ -324,7 +333,9 @@ fn same_peer(left: &super::ProxyProfile, right: &super::ProxyProfile) -> bool {
 
 fn same_policy(left: Option<&RoutingProfile>, right: Option<&RoutingProfile>) -> bool {
     match (left, right) {
-        (Some(a), Some(b)) => a.uuid == b.uuid && same_runtime_policy(&a.input, &b.input),
+        (Some(a), Some(b)) => {
+            a.uuid == b.uuid && a.overlay == b.overlay && same_runtime_policy(&a.input, &b.input)
+        }
         (None, None) => true,
         _ => false,
     }

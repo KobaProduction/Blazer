@@ -12,11 +12,12 @@ const LISTENER: &str = "blazer-runtime";
 const PATCH_LIMIT_BYTES: usize = 65536;
 const LEGACY_RELEASE: &str = "0.31";
 
+#[derive(Clone)]
 pub(super) struct Session {
     path: std::path::PathBuf,
     secret: Secret,
     #[cfg(target_os = "linux")]
-    _owner: tempfile::TempDir,
+    _owner: std::sync::Arc<tempfile::TempDir>,
     revision: Option<(String, u64)>,
     pub(super) preserves_tun: bool,
 }
@@ -56,7 +57,56 @@ impl Session {
             revision: None,
             preserves_tun: false,
             #[cfg(target_os = "linux")]
-            _owner: owner,
+            _owner: std::sync::Arc::new(owner),
+        })
+    }
+
+    pub(super) fn probe(
+        &self,
+        body: &str,
+        cancel: &vpn_application::client::Cancellation,
+    ) -> Result<Value, vpn_domain::client::ClientError> {
+        use vpn_domain::client::ClientError;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ClientError::EngineStart)?;
+        runtime.block_on(async {
+            let operation = async {
+                #[cfg(windows)]
+                let stream = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.path) {
+                        Ok(stream) => break stream,
+                        Err(err) if err.raw_os_error() == Some(231) => {
+                            tokio::time::sleep(Duration::from_millis(15)).await
+                        }
+                        Err(_) => return Err(ClientError::EngineStopped),
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let stream = tokio::net::UnixStream::connect(&self.path)
+                    .await
+                    .map_err(|_| ClientError::EngineStopped)?;
+                match self
+                    .exchange(stream, "POST", "/v1/runtime/probe", body)
+                    .await
+                {
+                    Some((200, value)) => Ok(value),
+                    Some((404 | 405, _)) => Err(ClientError::UnsupportedFeature),
+                    _ => Err(ClientError::Network),
+                }
+            };
+            tokio::pin!(operation);
+            let deadline = tokio::time::sleep(Duration::from_secs(75));
+            tokio::pin!(deadline);
+            loop {
+                cancel.check()?;
+                tokio::select! {
+                    response = &mut operation => return response,
+                    _ = &mut deadline => return Err(ClientError::Timeout),
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
         })
     }
 
@@ -74,10 +124,17 @@ impl Session {
         }
     }
 
-    pub(super) fn update(&mut self, changes: Vec<Value>) -> Result<(), Failure> {
+    pub(super) fn update(
+        &mut self,
+        changes: Vec<Value>,
+        policy: vpn_domain::routing::FlowPolicy,
+    ) -> Result<(), Failure> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         let (epoch, generation) = self.revision.clone().ok_or(Failure::Unsupported)?;
         let body = zeroize::Zeroizing::new(
-            json!({"epoch":epoch, "generation":generation, "changes":changes}).to_string(),
+            json!({"epoch":epoch, "generation":generation, "changes":changes, "flow_policy":policy.name()}).to_string(),
         );
         if body.len() > PATCH_LIMIT_BYTES {
             return Err(Failure::Rejected);
@@ -104,17 +161,33 @@ impl Session {
         if tokio::runtime::Handle::try_current().is_ok() {
             return None;
         }
+        self.blocking_response(method, path, body)
+    }
+
+    // Also called from the observer's spawn_blocking threads, which carry a Tokio
+    // handle even though they are not polling the observer's async event loop.
+    fn blocking_response(&self, method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .ok()?;
         rt.block_on(async {
-            let duration = if method == "GET" { 2 } else { 32 };
+            let duration = match method {
+                "PATCH" => 32,
+                "POST" => 6,
+                _ => 2,
+            };
             tokio::time::timeout(Duration::from_secs(duration), async {
                 #[cfg(windows)]
-                let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-                    .open(&self.path)
-                    .ok()?;
+                let stream = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.path) {
+                        Ok(stream) => break stream,
+                        Err(err) if err.raw_os_error() == Some(231) => {
+                            tokio::time::sleep(Duration::from_millis(15)).await
+                        }
+                        Err(_) => return None,
+                    }
+                };
                 #[cfg(target_os = "linux")]
                 let stream = tokio::net::UnixStream::connect(&self.path).await.ok()?;
                 self.exchange(stream, method, path, body).await
@@ -146,7 +219,32 @@ impl Session {
             .ok()?;
         let (head, data) = response.split_once("\r\n\r\n")?;
         let code = head.split_whitespace().nth(1)?.parse().ok()?;
-        Some((code, serde_json::from_str(data).ok()?))
+        Some((
+            code,
+            if code == 204 {
+                Value::Null
+            } else {
+                serde_json::from_str(data).ok()?
+            },
+        ))
+    }
+}
+
+impl super::least_ping::RuntimeControl for Session {
+    fn ready(&self) -> bool {
+        self.revision.is_some()
+    }
+
+    fn probe(&self, request: Value) -> Option<Value> {
+        let (status, reply) =
+            self.blocking_response("POST", "/v1/runtime/probe", &request.to_string())?;
+        (status == 200).then_some(reply)
+    }
+
+    fn select(&self, group: &str, member: &str) -> bool {
+        let path = format!("/proxies/{group}?preserve=true");
+        let body = json!({"name":member}).to_string();
+        matches!(self.blocking_response("PUT", &path, &body), Some((204, _)))
     }
 }
 
@@ -218,6 +316,7 @@ pub(super) fn edits(
     current: Option<&RoutingProfile>,
     next: Option<&RoutingProfile>,
     tunnel: bool,
+    probe_listener: bool,
 ) -> Option<Vec<Value>> {
     let render = |profile, policy| -> Option<Value> {
         if tunnel {
@@ -226,7 +325,13 @@ pub(super) fn edits(
         let bytes = zeroize::Zeroizing::new(config::render(profile, 1080, policy).ok()?);
         serde_json::from_slice(&bytes).ok()
     };
-    super::runtime_edit::document_edits(render(old, current)?, render(new, next)?)
+    super::runtime_edit::profile_edits(
+        old,
+        new,
+        render(old, current)?,
+        render(new, next)?,
+        probe_listener,
+    )
 }
 
 #[cfg(test)]

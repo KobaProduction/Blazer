@@ -95,6 +95,7 @@ pub trait ClientEnginePort: Send {
         _active: Option<&ProxyProfile>,
         _reuse_active_proxy: bool,
         _settings: &ProbeSettings,
+        _routing: Option<RoutingProfile>,
     ) -> Result<OwnedProbeTask, ClientError> {
         Err(ClientError::UnsupportedFeature)
     }
@@ -109,9 +110,16 @@ pub trait ClientEnginePort: Send {
     ) -> Result<(), ClientError> {
         Ok(())
     }
+    fn anti_dpi_failures(&self) -> Option<u64> {
+        None
+    }
+
     /// Can generate and observe a remote ICMP echo through the selected profile.
     fn supports_icmp_probe(&self) -> bool {
         false
+    }
+    fn supports_active_icmp_probe(&self) -> bool {
+        self.supports_icmp_probe()
     }
     fn supports_tunnel_probe(&self) -> bool {
         false
@@ -144,6 +152,7 @@ pub trait ClientEnginePort: Send {
         _new: &ProxyProfile,
         _current: Option<&RoutingProfile>,
         _next: Option<&RoutingProfile>,
+        _policy: vpn_domain::routing::FlowPolicy,
     ) -> Result<(), crate::session::RuntimeUpdateError> {
         Err(crate::session::RuntimeUpdateError::Unsupported)
     }

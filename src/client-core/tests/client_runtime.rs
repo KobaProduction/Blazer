@@ -1202,7 +1202,7 @@ fn probe_settings_persist_across_restart_and_reject_invalid_updates_atomically()
 }
 
 #[test]
-fn icmp_probe_requires_an_active_tun_without_contacting_the_server() {
+fn unsupported_icmp_uses_tcp_without_contacting_server_directly() {
     let directory = TestDirectory::new();
     let target = loopback_listener();
     let backend = TestBackend::start(directory.options());
@@ -1220,12 +1220,16 @@ fn icmp_probe_requires_an_active_tun_without_contacting_the_server() {
         mode: ConnectionMode::Tun,
     });
     let request = backend.send(ClientCommand::ProbeProfile {
-        profile_uuid: imported.selected_profile_uuid.unwrap(),
+        profile_uuid: imported.selected_profile_uuid.clone().unwrap(),
     });
-    let snapshot = backend.wait(Some(request), "ICMP requires an active TUN");
+    let snapshot = backend.wait(Some(request), "ICMP fallback");
     assert_eq!(
-        probe_error(&snapshot, request),
-        Some(ClientError::ProbeIcmpRequiresTun)
+        snapshot.profile_probes[&imported.selected_profile_uuid.unwrap()].method,
+        client_core::ProbeMethod::Tcp
+    );
+    assert_eq!(
+        snapshot.probe_settings.tun_method,
+        client_core::ProbeMethod::Icmp
     );
     assert_listener_unused(&target);
 }
@@ -1345,7 +1349,7 @@ fn active_tunnel_probe_uses_the_current_engine_even_for_a_tcp_profile() {
 }
 
 #[test]
-fn active_tunnel_probe_batch_rejects_other_profiles_without_tcp_connections() {
+fn active_tunnel_probe_batch_routes_each_profile_without_direct_connections() {
     let directory = TestDirectory::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let backend =
@@ -1364,14 +1368,13 @@ fn active_tunnel_probe_batch_rejects_other_profiles_without_tcp_connections() {
     let request = backend.send(ClientCommand::ProbeProfile {
         profile_uuid: other.clone(),
     });
-    let rejected = backend.wait(Some(request), "refuse another profile while TUN is active");
+    let result = backend.wait(Some(request), "probe second profile inside active engine");
+    assert_eq!(probe_error(&result, request), None);
+    assert_eq!(result.active_profile_uuid.as_ref(), Some(&active));
     assert_eq!(
-        probe_error(&rejected, request),
-        Some(ClientError::DisconnectFirst)
+        calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&other)
     );
-    assert_eq!(rejected.last_error, None);
-    assert!(calls.lock().unwrap().is_empty());
-    assert!(rejected.profile_latencies.is_empty());
     let measured = backend.run(ClientCommand::ProbeProfiles {
         subscription_uuid: None,
     });
@@ -1381,9 +1384,10 @@ fn active_tunnel_probe_batch_rejects_other_profiles_without_tcp_connections() {
     );
     assert_eq!(
         measured.profile_latencies.get(&other),
-        Some(&ProfileLatency::Failed(ClientError::DisconnectFirst))
+        Some(&ProfileLatency::Reachable { milliseconds: 17 })
     );
-    assert_eq!(*calls.lock().unwrap(), [active]);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(measured.active_profile_uuid.as_ref(), Some(&active));
     assert_eq!(measured.connection, ConnectionStatus::Connected);
     assert_listener_unused(&target);
     assert_disconnected(&backend.run(ClientCommand::Disconnect));
@@ -1909,6 +1913,7 @@ impl ClientEnginePort for RoutingEngineFixture {
         _: &ProxyProfile,
         _: Option<&RoutingProfile>,
         _: Option<&RoutingProfile>,
+        _: client_core::FlowPolicy,
     ) -> Result<(), RuntimeUpdateError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(fault) = &self.live_fault {
@@ -2034,6 +2039,7 @@ impl ClientEnginePort for TunnelFixture {
         active: Option<&ProxyProfile>,
         reuse: bool,
         settings: &client_core::ProbeSettings,
+        _: Option<client_core::RoutingProfile>,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
         let context = Self {
             reported: self.reported,
@@ -2074,10 +2080,7 @@ impl ClientEnginePort for TunnelFixture {
         cancel.check()?;
         assert!(self.running && self.active_probe);
         assert_eq!(self.reported, RunningConnection::Tun);
-        assert_eq!(
-            active.map(|item| &item.profile_uuid),
-            Some(&profile.profile_uuid)
-        );
+        assert!(active.is_some());
         assert!(!reuse_active_proxy);
         self.probe_calls
             .lock()

@@ -1,20 +1,16 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_os = "android"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper_util::client::legacy::connect::HttpInfo;
 use vpn_application::client::Cancellation;
-#[cfg(not(target_os = "android"))]
-use vpn_application::client::ClientEnginePort;
+
 use vpn_domain::client::{ClientError, ProbeHttpMethod, ProbeSettings};
-#[cfg(not(target_os = "android"))]
-use vpn_domain::client::{ConnectionMode, NativeProxyKind, ProxyProfile, ProxyProtocol};
-#[cfg(not(target_os = "android"))]
+use vpn_domain::client::{NativeProxyKind, ProxyProfile, ProxyProtocol};
 use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "android"))]
-use super::{BlazeCoreProcess, RunningConnection};
+use super::BlazeCoreProcess;
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -40,6 +36,7 @@ impl BlazeCoreProcess {
                 warmup: false,
                 ..ProbeSettings::default()
             },
+            None,
             cancel,
         )
     }
@@ -50,36 +47,27 @@ impl BlazeCoreProcess {
         active: Option<&ProxyProfile>,
         reuse_active_proxy: bool,
         settings: &ProbeSettings,
+        routing: Option<&vpn_domain::routing::RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
         settings.validate()?;
         cancel.check()?;
-        if self.connection == Some(RunningConnection::Tun) {
-            if active.is_some_and(|active| active.profile_uuid == profile.profile_uuid) {
-                return self.measure_probe_endpoint(settings, cancel);
-            }
-            // A different server cannot be measured through the active TUN:
-            // starting another engine would test a nested route and can replace
-            // an established WireGuard peer's endpoint.
+        let _ = reuse_active_proxy;
+        if self.connection.is_some() && active.is_none() {
             return Err(ClientError::DisconnectFirst);
         }
-        if let Some(active) = active {
-            if reuse_active_proxy
-                && active.profile_uuid == profile.profile_uuid
-                && self.connection.is_some()
-            {
+        if let Some(active) = active
+            && same_wireguard_identity(profile, active)
+        {
+            if active == profile && self.connection.is_some() {
                 return self.measure_probe_endpoint(settings, cancel);
             }
-            // A second WireGuard handshake for the same identity can replace the active peer's endpoint.
-            if same_wireguard_identity(profile, active) {
-                return Err(ClientError::DisconnectFirst);
-            }
+            return Err(ClientError::DisconnectFirst);
         }
-        let mut probe = Self::new(self.proxy_spec(), self.data_directory.clone(), 0);
-        probe.start(ConnectionMode::LocalProxy, profile, 0, cancel)?;
-        let result = probe.measure_probe_endpoint(settings, cancel);
-        let stopped = probe.stop();
-        result.and_then(|elapsed| stopped.map(|()| elapsed))
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.measure_route(profile, settings, routing, cancel);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Err(ClientError::UnsupportedMode)
     }
 
     fn measure_probe_endpoint(
@@ -94,15 +82,13 @@ impl BlazeCoreProcess {
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn same_wireguard_identity(first: &ProxyProfile, second: &ProxyProfile) -> bool {
+pub(crate) fn same_wireguard_identity(first: &ProxyProfile, second: &ProxyProfile) -> bool {
     let second_keys: Vec<_> = profile_members(second).filter_map(wireguard_key).collect();
     profile_members(first)
         .filter_map(wireguard_key)
         .any(|key| second_keys.contains(&key))
 }
 
-#[cfg(not(target_os = "android"))]
 fn profile_members(profile: &ProxyProfile) -> impl Iterator<Item = &ProxyProfile> {
     let graph = match &profile.protocol {
         ProxyProtocol::Graph(graph) => Some(graph.as_ref()),
@@ -119,7 +105,6 @@ fn profile_members(profile: &ProxyProfile) -> impl Iterator<Item = &ProxyProfile
     }))
 }
 
-#[cfg(not(target_os = "android"))]
 fn wireguard_key(profile: &ProxyProfile) -> Option<Zeroizing<[u8; 33]>> {
     let ProxyProtocol::Native(native) = &profile.protocol else {
         return None;

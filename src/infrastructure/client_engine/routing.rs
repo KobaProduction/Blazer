@@ -26,7 +26,20 @@ pub(super) fn render_rule(rule: &RouteRule) -> Result<Value, vpn_domain::client:
     Ok(json!({"match": target, "action": action}))
 }
 
+mod overlay;
+
 pub(super) fn apply_anti_dpi(
+    document: &mut Value,
+    profile: Option<&vpn_domain::routing::RoutingProfile>,
+) -> Result<(), vpn_domain::client::ClientError> {
+    apply_base(document, profile)?;
+    if let Some(overlay) = profile.and_then(|p| p.overlay.as_deref()) {
+        overlay::apply(document, overlay)?;
+    }
+    Ok(())
+}
+
+fn apply_base(
     document: &mut Value,
     profile: Option<&vpn_domain::routing::RoutingProfile>,
 ) -> Result<(), vpn_domain::client::ClientError> {
@@ -46,6 +59,9 @@ pub(super) fn apply_anti_dpi(
         for key in ["anti_dpi", "anti_dpi_auto"] {
             if let Some(value) = selection.get(key) {
                 rule[key] = value.clone();
+                if key == "anti_dpi" {
+                    rule["require_anti_dpi"] = json!(true);
+                }
                 applied = true;
             }
         }

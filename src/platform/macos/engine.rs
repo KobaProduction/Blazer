@@ -36,9 +36,10 @@ impl ClientEnginePort for MacEngine {
         active: Option<&ProxyProfile>,
         reuse: bool,
         settings: &vpn_presentation::session::ProbeSettings,
+        routing: Option<vpn_presentation::session::RoutingProfile>,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
         self.proxy
-            .prepare_profile_probe(profile, active, reuse, settings)
+            .prepare_profile_probe(profile, active, reuse, settings, routing)
     }
     fn capabilities(&self) -> ModeCapabilities {
         ModeCapabilities {

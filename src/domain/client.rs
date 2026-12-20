@@ -750,6 +750,18 @@ impl Catalog {
         }
         self.settings.telemetry.validate()?;
         self.settings.probe.validate()?;
+        let mut local = self
+            .profiles
+            .iter()
+            .filter(|item| item.profile.profile_uuid == crate::routing::LOCAL_ANTI_DPI);
+        if self.routing.options.enabled
+            && local.next() != Some(&crate::routing::standalone_profile())
+        {
+            return Err(ClientError::InvalidInput);
+        }
+        if local.next().is_some() {
+            return Err(ClientError::InvalidInput);
+        }
         self.routing.validate(&self.subscriptions)
     }
 

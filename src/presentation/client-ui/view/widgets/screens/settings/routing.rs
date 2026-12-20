@@ -121,7 +121,6 @@ impl<'a> ViewFrame<'a> {
         self.routing_status(ui);
         self.default_routing_profile(ui);
         self.routing_profiles(ui);
-        self.anti_dpi_library(ui);
         self.routing_subscriptions(ui);
     }
 
@@ -159,6 +158,56 @@ impl<'a> ViewFrame<'a> {
         });
     }
 
+    pub(super) fn anti_dpi_settings(&mut self, ui: &mut egui::Ui) {
+        let catalog = &self.snapshot.routing.catalog;
+        let mut options = catalog.options.clone();
+        let writable = self.routing_writable();
+        self.runtime_actions(ui);
+        ui.add_enabled_ui(writable, |ui| {
+            group(ui, Some(self.tr(Key::AntiDpiSelection)), |ui| {
+                for p in catalog
+                    .profiles
+                    .iter()
+                    .filter(|p| !p.input.anti_dpi.is_empty())
+                {
+                    ui.radio_value(
+                        &mut options.local_profile,
+                        Some(p.uuid.clone()),
+                        &p.input.title,
+                    );
+                }
+                ui.add_enabled(
+                    options.local_profile.is_some(),
+                    egui::Checkbox::new(&mut options.enabled, self.tr(Key::AntiDpiEnabled)),
+                );
+                ui.weak(self.tr(Key::AntiDpiScope));
+            });
+            group(ui, Some("VPN"), |ui| {
+                ui.add_enabled_ui(options.enabled, |ui| {
+                    ui.checkbox(&mut options.priority, self.tr(Key::AntiDpiPriority));
+                    ui.add_enabled(
+                        options.priority,
+                        egui::Checkbox::new(
+                            &mut options.override_blocks,
+                            self.tr(Key::AntiDpiBlocks),
+                        ),
+                    );
+                    ui.checkbox(&mut options.replace_provider, self.tr(Key::AntiDpiReplace));
+                });
+                ui.weak(self.tr(Key::AntiDpiRequired));
+                ui.checkbox(&mut options.drain_direct, self.tr(Key::DrainDirect));
+                if options.drain_direct {
+                    ui.weak(self.tr(Key::DrainWarning));
+                }
+            });
+        });
+        if options != catalog.options {
+            self.emit(Intent::SetNetworkOptions(options));
+        }
+        self.anti_dpi_library(ui);
+        self.routing_subscriptions(ui);
+    }
+
     fn anti_dpi_library(&mut self, ui: &mut egui::Ui) {
         let mut open = None;
         group(ui, Some("Anti-DPI"), |ui| {
@@ -181,13 +230,14 @@ impl<'a> ViewFrame<'a> {
                 .clicked()
             {
                 open = Some(RoutingProfileDraft {
+                    title: "Anti-DPI".into(),
                     anti_dpi: crate::view::widgets::network_forms::default_policy(),
                     ..Default::default()
                 });
             }
         });
         if let Some(draft) = open {
-            self.open_routing_editor(Some(draft), false);
+            self.open_routing_editor(Some(draft), SettingsPage::AntiDpi);
         }
     }
 
@@ -335,7 +385,7 @@ impl<'a> ViewFrame<'a> {
         let locale = self.view.locale;
         group(ui, Some(self.tr(Key::RoutingBundled)), |ui| {
             if link_row(ui, self.tr(Key::RoutingDefaultProfile)) {
-                self.open_routing_editor(None, false);
+                self.open_routing_editor(None, SettingsPage::Routing);
             }
             divider(ui);
             ui.add_enabled_ui(self.routing_writable(), |ui| {
@@ -389,7 +439,10 @@ impl<'a> ViewFrame<'a> {
             }
         });
         if let Some(profile) = open {
-            self.open_routing_editor(Some(RoutingProfileDraft::from_profile(profile)), false);
+            self.open_routing_editor(
+                Some(RoutingProfileDraft::from_profile(profile)),
+                SettingsPage::Routing,
+            );
         }
     }
 
@@ -417,7 +470,7 @@ impl<'a> ViewFrame<'a> {
                 if open_profile && let Some(profile) = profile {
                     self.open_routing_editor(
                         Some(RoutingProfileDraft::from_profile(profile)),
-                        true,
+                        SettingsPage::SubscriptionRouting,
                     );
                 }
             });
@@ -460,6 +513,23 @@ impl<'a> ViewFrame<'a> {
                 None,
                 self.tr(Key::Automatic),
             );
+            if catalog
+                .providers
+                .get(uuid)
+                .is_some_and(|p| !p.input.anti_dpi.is_empty())
+            {
+                let origin = if catalog.options.enabled && catalog.options.replace_provider {
+                    catalog
+                        .local()
+                        .map(|p| p.input.title.as_str())
+                        .unwrap_or_default()
+                } else {
+                    self.tr(Key::RoutingFromProvider)
+                };
+                ui.label(format!("Anti-DPI · {origin}"));
+                ui.weak(self.tr(Key::AntiDpiRequired));
+                return;
+            }
             ui.selectable_value(
                 &mut assignment.anti_dpi_source,
                 Some("off".into()),
@@ -524,7 +594,10 @@ impl<'a> ViewFrame<'a> {
             });
         }
         if let Some(profile) = open {
-            self.open_routing_editor(profile.map(RoutingProfileDraft::from_profile), true);
+            self.open_routing_editor(
+                profile.map(RoutingProfileDraft::from_profile),
+                SettingsPage::SubscriptionRouting,
+            );
         }
     }
 
@@ -544,12 +617,12 @@ impl<'a> ViewFrame<'a> {
         self.routing_profile_by_uuid(uuid)
     }
 
-    fn open_routing_editor(&mut self, draft: Option<RoutingProfileDraft>, from_subscription: bool) {
+    fn open_routing_editor(&mut self, draft: Option<RoutingProfileDraft>, parent: SettingsPage) {
         let settings = &mut self.view.settings.routing;
         if settings.pending.is_some() {
             return;
         }
-        settings.open_profile(draft, from_subscription);
+        settings.open_profile(draft, parent);
         self.view
             .open(Screen::Settings(SettingsPage::RoutingProfile));
     }
@@ -561,7 +634,7 @@ impl<'a> ViewFrame<'a> {
             .chars()
             .take(PROFILE_TITLE_LIMIT)
             .collect();
-        self.open_routing_editor(Some(draft), parent == SettingsPage::SubscriptionRouting);
+        self.open_routing_editor(Some(draft), parent);
     }
 
     pub(super) fn routing_profile(&mut self, ui: &mut egui::Ui) {
@@ -697,7 +770,11 @@ impl<'a> ViewFrame<'a> {
                     title,
                     ..Default::default()
                 }),
-                from_subscription,
+                if from_subscription {
+                    SettingsPage::SubscriptionRouting
+                } else {
+                    SettingsPage::Routing
+                },
             );
             return None;
         }
@@ -950,22 +1027,24 @@ fn profile_editor(
             );
         });
         rule_editor(ui, locale, &mut draft.rules);
-        ui.collapsing("Anti-DPI", |ui| {
-            crate::view::widgets::network_forms::anti_dpi(
-                ui,
-                locale,
-                &mut draft.anti_dpi,
-                &draft.rules,
-            );
-            ui.label("JSON");
-            ui.add(
-                egui::TextEdit::multiline(&mut draft.anti_dpi)
-                    .code_editor()
-                    .desired_rows(7)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(65536),
-            );
-        });
+        egui::CollapsingHeader::new("Anti-DPI")
+            .default_open(!draft.anti_dpi.is_empty())
+            .show(ui, |ui| {
+                crate::view::widgets::network_forms::anti_dpi(
+                    ui,
+                    locale,
+                    &mut draft.anti_dpi,
+                    &draft.rules,
+                );
+                ui.label("JSON");
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.anti_dpi)
+                        .code_editor()
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(65536),
+                );
+            });
         ui.add_enabled(
             !draft.title.trim().is_empty(),
             egui::Button::new(localization::text(locale, Key::Save)),

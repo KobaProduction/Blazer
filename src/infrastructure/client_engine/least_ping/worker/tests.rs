@@ -207,3 +207,55 @@ fn embedded_monitor_stops_without_waiting_for_the_next_observation_interval() {
     assert!(monitor.is_finished());
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[test]
+fn least_ping_rejected_update_never_activates_staged_observer() {
+    use crate::client_engine::least_ping::RuntimeControl;
+    use vpn_application::session::RuntimeUpdateError;
+    struct Control(std::sync::mpsc::Sender<String>);
+    impl RuntimeControl for Control {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn select(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn probe(&self, request: serde_json::Value) -> Option<serde_json::Value> {
+            self.0.send(request["url"].as_str()?.to_owned()).ok()?;
+            Some(serde_json::json!({"status":"ok","micros":[1500]}))
+        }
+    }
+    let old = profile();
+    let mut new = profile();
+    let ProxyProtocol::Graph(graph) = &mut new.protocol else {
+        unreachable!()
+    };
+    graph.observatory.as_mut().unwrap().probe_url = Secret::new("https://other.invalid/");
+    let (send, receive) = std::sync::mpsc::channel();
+    let runtime = Arc::new(Control(send));
+    let prepared = Prepared::for_runtime(&old).unwrap().unwrap();
+    assert!(prepared.reservations.is_empty());
+    let cancel = Cancellation::new(Arc::default(), 1);
+    let mut monitor = Some(prepared.start_runtime(&cancel, runtime.clone()).unwrap());
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "http://probe.invalid/"
+    );
+    let result = Monitor::update(
+        &mut monitor,
+        &old,
+        &new,
+        || Ok(runtime.clone()),
+        || Err(RuntimeUpdateError::Rejected),
+    );
+    assert_eq!(result, Err(RuntimeUpdateError::Rejected));
+    assert!(!monitor.as_ref().unwrap().is_finished());
+    assert!(receive.try_recv().is_err());
+    Monitor::update(&mut monitor, &old, &new, || Ok(runtime.clone()), || Ok(())).unwrap();
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "https://other.invalid/"
+    );
+    monitor.unwrap().stop().unwrap();
+}

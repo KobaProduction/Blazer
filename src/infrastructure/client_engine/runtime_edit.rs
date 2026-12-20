@@ -125,6 +125,31 @@ fn outbound_edits(before: &mut Value, after: &mut Value, edits: &mut Vec<Value>)
     );
 }
 
+pub(crate) fn profile_edits(
+    old: &vpn_domain::client::ProxyProfile,
+    new: &vpn_domain::client::ProxyProfile,
+    before: Value,
+    after: Value,
+    probe_listener: bool,
+) -> Option<Vec<Value>> {
+    if before == after && (super::graph::needs_observer(old) || super::graph::needs_observer(new)) {
+        // The URL, interval and sampling order live entirely in the observer.
+        return Some(Vec::new());
+    }
+    let mut edits = document_edits(before, after)?;
+    if probe_listener {
+        let previous = config::entry_chain(old).ok()?;
+        let target = config::entry_chain(new).ok()?;
+        if previous != target {
+            let rule = super::routing::route(target.as_str()?);
+            edits.push(
+                json!({"op":"set","path":"/routing/blazer-profile-probe/default","value":rule}),
+            );
+        }
+    }
+    (edits.len() <= 256).then_some(edits)
+}
+
 pub(crate) fn document_edits(mut before: Value, mut after: Value) -> Option<Vec<Value>> {
     let mut edits = Vec::new();
     outbound_edits(&mut before, &mut after, &mut edits);
@@ -139,6 +164,18 @@ pub(crate) fn document_edits(mut before: Value, mut after: Value) -> Option<Vec<
         &before["inbounds"][name]["dns"].take(),
         &after["inbounds"][name]["dns"].take(),
         &format!("/inbounds/{name}/dns"),
+        &mut edits,
+    );
+    difference(
+        &before["groups"].take(),
+        &after["groups"].take(),
+        "/groups",
+        &mut edits,
+    );
+    difference(
+        &before["routing"][name]["default"].take(),
+        &after["routing"][name]["default"].take(),
+        &format!("/routing/{name}/default"),
         &mut edits,
     );
     let left = before["routing"][name]["rules"].take();

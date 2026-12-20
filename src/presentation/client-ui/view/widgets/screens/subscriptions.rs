@@ -35,6 +35,8 @@ impl ServerRow<'_> {
 type ServerGroups<'a> = HashMap<Option<&'a str>, Vec<ServerRow<'a>>>;
 const TOOL_GAP: f32 = 8.0;
 const TOOL_SIZE: f32 = 34.0;
+const PING_WIDTH: f32 = 60.0;
+const PING_ALL_WIDTH: f32 = 96.0;
 const TOOL_SPINNER_SIZE: f32 = 15.0;
 
 impl<'a> ViewFrame<'a> {
@@ -52,16 +54,11 @@ impl<'a> ViewFrame<'a> {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = TOOL_GAP;
-                let show_ping = ui.available_width() >= 245.0;
                 self.catalog_add(ui);
-                let groups_closed = self.catalog_groups_closed();
-                if groups_closed.is_some() || !show_ping {
+                if let Some(closed) = self.catalog_groups_closed() {
                     catalog_menu_button(ui, self.tr(Key::ConfigurationCatalogActions), |ui| {
-                        self.catalog_menu(ui, !show_ping, groups_closed)
+                        self.catalog_menu(ui, closed)
                     });
-                }
-                if show_ping {
-                    self.ping_icon(ui, Key::PingAll, None);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let size = if ui.available_width() < 200.0 {
@@ -81,7 +78,16 @@ impl<'a> ViewFrame<'a> {
             },
         );
         ui.add_space(8.0);
-        self.catalog_search(ui);
+        if self.snapshot.profiles.is_empty() {
+            self.catalog_search(ui);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TOOL_GAP;
+                let width = (ui.available_width() - PING_ALL_WIDTH - TOOL_GAP).max(0.0);
+                ui.allocate_ui(egui::vec2(width, TOOL_SIZE), |ui| self.catalog_search(ui));
+                self.ping_button(ui, Key::PingAll, None);
+            });
+        }
         ui.add_space(8.0);
         self.error_banner(ui);
     }
@@ -101,6 +107,25 @@ impl<'a> ViewFrame<'a> {
     }
 
     pub(super) fn catalog_contents(&mut self, ui: &mut egui::Ui) {
+        let failures = self.snapshot.anti_dpi_failures;
+        if failures == 0 {
+            self.view.dismissed_anti_dpi = 0;
+        }
+        if failures > self.view.dismissed_anti_dpi {
+            ui.group(|ui| {
+                ui.label(self.tr(Key::AntiDpiFailure));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(self.tr(Key::AntiDpi)).clicked() {
+                        self.view.open(Screen::Settings(
+                            crate::view::view_model::SettingsPage::AntiDpi,
+                        ));
+                    }
+                    if ui.button(self.tr(Key::Close)).clicked() {
+                        self.view.dismissed_anti_dpi = failures;
+                    }
+                });
+            });
+        }
         let query = self.view.search.trim().to_lowercase();
         let groups = self.server_groups(&query);
         self.catalog_groups(ui, &groups, !query.is_empty());
@@ -129,16 +154,7 @@ impl<'a> ViewFrame<'a> {
         );
     }
 
-    fn catalog_menu(&mut self, ui: &mut egui::Ui, include_ping: bool, groups_closed: Option<bool>) {
-        if include_ping {
-            self.ping_menu_item(ui, Key::PingAll, None);
-        }
-        let Some(all_closed) = groups_closed else {
-            return;
-        };
-        if include_ping {
-            ui.separator();
-        }
+    fn catalog_menu(&mut self, ui: &mut egui::Ui, all_closed: bool) {
         let key = if all_closed {
             Key::ShowGroups
         } else {
@@ -334,10 +350,21 @@ impl<'a> ViewFrame<'a> {
                     if self.group_toggle(ui, closed) {
                         self.view.manual_group_collapsed = !closed;
                     }
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(self.tr(Key::ServerList)).strong())
-                            .truncate(),
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.ping_button(
+                            ui,
+                            Key::PingManual,
+                            Some(vpn_presentation::session::MANUAL_GROUP),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(self.tr(Key::ServerList)).strong(),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
                 });
                 if !closed {
                     self.catalog_rows(ui, profiles, self.group_ping_display(None));
@@ -393,6 +420,7 @@ impl<'a> ViewFrame<'a> {
         closed: bool,
         keep_expanded: bool,
     ) {
+        let inline_ping = ui.available_width() >= 224.0 + 26.0 + TOOL_GAP;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = TOOL_GAP;
             let uuid = &subscription.subscription_uuid;
@@ -406,9 +434,10 @@ impl<'a> ViewFrame<'a> {
                     self.view.collapsed_subscriptions.insert(uuid.clone());
                 }
             }
-            let show_ping = ui.available_width() >= 190.0;
-            let count = if show_ping { 3.0 } else { 2.0 };
-            let actions = count * TOOL_SIZE + (count - 1.0) * TOOL_GAP;
+            let mut actions = 2.0 * TOOL_SIZE + TOOL_GAP;
+            if inline_ping {
+                actions += PING_WIDTH + TOOL_GAP;
+            }
             let width = (ui.available_width() - actions - TOOL_GAP).max(0.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, SELECTOR_HEIGHT),
@@ -431,9 +460,16 @@ impl<'a> ViewFrame<'a> {
             ui.allocate_ui_with_layout(
                 egui::vec2(actions, TOOL_SIZE),
                 egui::Layout::right_to_left(egui::Align::Center),
-                |ui| self.subscription_actions(ui, subscription, show_ping),
+                |ui| self.subscription_actions(ui, subscription, inline_ping),
             );
         });
+        if !inline_ping {
+            self.ping_button(
+                ui,
+                Key::PingSubscription,
+                Some(&subscription.subscription_uuid),
+            );
+        }
     }
 
     fn catalog_subscription_title(&self, ui: &mut egui::Ui, subscription: &SubscriptionSummary) {
@@ -492,10 +528,10 @@ impl<'a> ViewFrame<'a> {
         show_ping: bool,
     ) {
         catalog_menu_button(ui, self.tr(Key::SubscriptionActions), |ui| {
-            self.subscription_menu(ui, subscription, !show_ping)
+            self.subscription_menu(ui, subscription)
         });
         if show_ping {
-            self.ping_icon(
+            self.ping_button(
                 ui,
                 Key::PingSubscription,
                 Some(&subscription.subscription_uuid),
@@ -508,12 +544,7 @@ impl<'a> ViewFrame<'a> {
         }
     }
 
-    fn subscription_menu(
-        &mut self,
-        ui: &mut egui::Ui,
-        subscription: &SubscriptionSummary,
-        include_ping: bool,
-    ) {
+    fn subscription_menu(&mut self, ui: &mut egui::Ui, subscription: &SubscriptionSummary) {
         let uuid = &subscription.subscription_uuid;
         let change_blocked = self.subscription_change_blocked(uuid);
         if ui.button(self.tr(Key::Routing)).clicked() {
@@ -526,9 +557,6 @@ impl<'a> ViewFrame<'a> {
         {
             self.emit(Intent::RefreshSubscription(uuid.clone()));
             ui.close();
-        }
-        if include_ping {
-            self.ping_menu_item(ui, Key::PingSubscription, Some(uuid));
         }
         self.subscription_pin_action(ui, uuid);
         if ui.button(self.tr(Key::CopySubscriptionUrl)).clicked() {
@@ -827,43 +855,48 @@ impl<'a> ViewFrame<'a> {
         if let Some(reason) = self.probe_blocked() {
             return Some(reason);
         }
-        let has_profiles = self.snapshot.profiles.iter().any(|profile| {
-            subscription_uuid.is_none_or(|uuid| profile.subscription_uuid.as_deref() == Some(uuid))
-        });
+        let has_profiles = self
+            .snapshot
+            .profiles
+            .iter()
+            .any(|profile| match subscription_uuid {
+                Some(vpn_presentation::session::MANUAL_GROUP) => {
+                    profile.subscription_uuid.is_none()
+                }
+                Some(uuid) => profile.subscription_uuid.as_deref() == Some(uuid),
+                None => true,
+            });
         (!has_profiles).then_some(Key::NoAvailableServers)
     }
 
-    fn ping_menu_item(&mut self, ui: &mut egui::Ui, key: Key, subscription_uuid: Option<&str>) {
-        if self
-            .subscription_operation(ui, key, self.ping_blocked(subscription_uuid))
-            .clicked()
-        {
-            self.emit(Intent::ProbeProfiles(subscription_uuid.map(str::to_owned)));
-            ui.close();
-        }
-    }
-
-    fn ping_icon(&mut self, ui: &mut egui::Ui, key: Key, subscription_uuid: Option<&str>) {
+    fn ping_button(&mut self, ui: &mut egui::Ui, key: Key, subscription_uuid: Option<&str>) {
         let blocked = self.ping_blocked(subscription_uuid);
-        let button = catalog_icon_button(ui, self.tr(key), blocked.is_none());
-        let center = button.rect.center();
         let batch = self.snapshot.probe_batches.iter().find(|batch| {
             batch.completed < batch.total && batch.subscription_uuid.as_deref() == subscription_uuid
         });
-        if batch.is_some() {
-            paint_spinner(ui, center, TOOL_SPINNER_SIZE);
+        let (label, width) = if subscription_uuid.is_none() {
+            (self.tr(Key::PingAll), PING_ALL_WIDTH)
         } else {
-            let stroke = ui.style().interact(&button).fg_stroke;
-            for (x, height) in [(-5.0, 3.0), (0.0, 6.0), (5.0, 10.0)] {
-                ui.painter().line_segment(
-                    [
-                        center + egui::vec2(x, 4.0),
-                        center + egui::vec2(x, 4.0 - height),
-                    ],
-                    stroke,
-                );
-            }
-        }
+            (self.tr(Key::Ping), PING_WIDTH)
+        };
+        let text = match batch {
+            Some(batch) => format!("{}/{}", batch.completed, batch.total),
+            None => label.to_owned(),
+        };
+        let action = if subscription_uuid.is_none() {
+            egui::Button::new(text.as_str())
+        } else {
+            crate::view::widgets::controls::secondary_action(ui, &text)
+                .stroke(ui.visuals().window_stroke)
+        };
+        let button = ui.add_enabled(
+            blocked.is_none(),
+            action.min_size(egui::vec2(width, TOOL_SIZE)).truncate(),
+        );
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, blocked.is_none(), self.tr(key))
+        });
+        let button = button.on_hover_text(self.tr(key));
         if let Some(batch) = batch {
             button.on_disabled_hover_text(format!(
                 "{}: {}/{}",
@@ -1034,6 +1067,157 @@ mod tests {
     use super::*;
     use crate::view::view_model::ViewState;
     use vpn_presentation::session::{ClientSnapshot, ProfileUnavailableReason, RequestId};
+
+    fn manual_profile() -> ProfileSummary {
+        ProfileSummary {
+            profile_uuid: "manual".into(),
+            name: "Test server".into(),
+            protocol: "SOCKS5".into(),
+            server: "127.0.0.1:1081".into(),
+            subscription_uuid: None,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn local_strategy_edit_opens_anti_dpi_settings() {
+        let mut profile = manual_profile();
+        profile.profile_uuid = vpn_presentation::session::LOCAL_ANTI_DPI.into();
+        let mut state = ViewState::default();
+        state.open_profile_editor(&profile);
+        assert!(state.profile_editor.is_none());
+        assert_eq!(
+            state.screen,
+            Screen::Settings(crate::view::view_model::SettingsPage::AntiDpi)
+        );
+    }
+
+    #[test]
+    fn ping_actions_remain_visible_on_narrow_screens() {
+        for width in [220.0, 320.0, 480.0] {
+            for subscription in [false, true] {
+                let snapshot = ping_snapshot(subscription);
+                let group = if subscription {
+                    "subscription"
+                } else {
+                    vpn_presentation::session::MANUAL_GROUP
+                };
+                assert!(matches!(
+                    click_ping(&snapshot, width, Key::PingAll, 0),
+                    Intent::ProbeProfiles(None)
+                ));
+                assert!(matches!(
+                    click_ping(&snapshot, width, Key::Ping, 0),
+                    Intent::ProbeProfiles(Some(id)) if id == group
+                ));
+                assert!(matches!(
+                    click_ping(&snapshot, width, Key::Ping, 1),
+                    Intent::ProbeProfile(id) if id == "manual"
+                ));
+            }
+        }
+    }
+
+    fn ping_snapshot(subscription: bool) -> ClientSnapshot {
+        let mut profile = manual_profile();
+        let mut subscriptions = Vec::new();
+        if subscription {
+            profile.subscription_uuid = Some("subscription".into());
+            subscriptions.push(SubscriptionSummary {
+                subscription_uuid: "subscription".into(),
+                title: "Test subscription".into(),
+                auto_title: false,
+                url: vpn_presentation::session::Secret::new("https://provider.example/sub"),
+                profile_count: 1,
+                last_error: None,
+            });
+        }
+        ClientSnapshot {
+            profiles: vec![profile],
+            subscriptions,
+            busy: false,
+            profile_probe_available: true,
+            ..Default::default()
+        }
+    }
+
+    fn click_ping(snapshot: &ClientSnapshot, width: f32, key: Key, index: usize) -> Intent {
+        let mut state = ViewState::default();
+        let mut view = ViewFrame::new(&mut state, snapshot, false, None);
+        let context = egui::Context::default();
+        theme::apply(&context);
+        let label = view.tr(key);
+        let mut render = |events| {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    view.catalog_header(ui);
+                    view.catalog_contents(ui);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let pos = render(Vec::new())
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    let rect = t.visual_bounding_rect();
+                    assert!(rect.left() >= 0.0 && rect.right() <= width);
+                    assert!(s.clip_rect.contains(rect.center()));
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .nth(index)
+            .expect("visible ping action");
+        render(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        view.intent
+            .expect("clicking ping should emit a probe request")
+    }
+
+    #[test]
+    fn ping_result_shows_milliseconds_and_method_together() {
+        let mut snapshot = ping_snapshot(false);
+        snapshot.profile_latencies.insert(
+            "manual".into(),
+            ProfileLatency::Reachable { milliseconds: 201 },
+        );
+        let mut state = ViewState::default();
+        let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
+        let context = egui::Context::default();
+        theme::apply(&context);
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            view.catalog_contents(ui);
+        });
+        output.textures_delta.clear();
+        let result = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("201 ms") => Some(&t.galley),
+                _ => None,
+            })
+            .expect("visible latency");
+        assert_eq!(result.rows.len(), 2);
+        assert!(!result.elided);
+    }
 
     #[test]
     fn subscription_hides_empty_manual_catalog() {
@@ -1227,7 +1411,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| view.subscription_menu(ui, &subscription, false),
+                |ui| view.subscription_menu(ui, &subscription),
             );
             output.textures_delta.clear();
             output
