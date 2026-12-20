@@ -227,6 +227,7 @@ impl Surface {
             view,
             input: input::InputState::default(),
             textures: textures::Textures::default(),
+            ime_owner: None,
         }
     }
 
@@ -243,6 +244,7 @@ struct Renderer {
     view: BlazerView,
     input: input::InputState,
     textures: textures::Textures,
+    ime_owner: Option<egui::Id>,
 }
 
 #[derive(Clone, Copy)]
@@ -275,10 +277,19 @@ impl Renderer {
             self.textures.request_replay();
             return None;
         }
+        // Resizing for the IME can clip a focused text edit for a frame.
+        // Only the same editor may keep the keyboard open across that gap.
+        let focused = self.context.memory(|memory| memory.focused());
+        if output.platform_output.ime.is_some() {
+            self.ime_owner = focused;
+        } else if focused != self.ime_owner {
+            self.ime_owner = None;
+        }
         let packet = packet::encode(
             &self.context,
             output,
             frame,
+            self.ime_owner.is_some(),
             self.input.take_paste_request(),
         );
         if packet.is_none() {

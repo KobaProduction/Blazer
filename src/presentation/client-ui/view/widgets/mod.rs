@@ -125,7 +125,11 @@ impl BlazerView {
         {
             self.state.settings.routing.open_profile(
                 Some(RoutingProfileDraft::from_profile(first)),
-                SettingsPage::Routing,
+                if snapshot.routing.catalog.options.local_profile.as_ref() == Some(&first.uuid) {
+                    SettingsPage::AntiDpi
+                } else {
+                    SettingsPage::Routing
+                },
             );
         }
     }
@@ -498,12 +502,31 @@ impl<'a> ViewFrame<'a> {
             return;
         }
         layout.scroll_frame().show(ui, |ui| {
-            layout.scroll_header(ui, |ui| self.workspace_header(ui, screen));
-            layout.vertical_scroll(ui, screen, |ui| self.screen(ui, screen));
+            if screen == Screen::Settings(SettingsPage::RoutingProfile) {
+                let session = self.view.settings.routing.editor_session;
+                let compact_edit = self.layout == ViewportLayout::Mobile
+                    && ui.available_height() < 340.0
+                    && ui.memory(|memory| memory.focused().is_some());
+                if !compact_edit {
+                    layout.scroll_header(ui, |ui| self.workspace_header(ui, screen));
+                }
+                layout.vertical_scroll(ui, (screen, session), |ui| self.screen(ui, screen));
+            } else {
+                layout.scroll_header(ui, |ui| self.workspace_header(ui, screen));
+                layout.vertical_scroll(ui, screen, |ui| self.screen(ui, screen));
+            }
         });
     }
 
     fn workspace_header(&mut self, ui: &mut egui::Ui, screen: Screen) {
+        if screen == Screen::Settings(SettingsPage::RoutingProfile)
+            && self.view.settings.routing.profile_parent() == SettingsPage::AntiDpi
+            && self.view.settings.routing.draft.is_some()
+        {
+            self.anti_dpi_editor_header(ui);
+            self.error_banner(ui);
+            return;
+        }
         self.header(ui);
         self.error_banner(ui);
         if let Screen::Settings(

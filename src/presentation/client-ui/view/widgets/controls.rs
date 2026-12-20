@@ -44,6 +44,27 @@ pub(super) fn selector(
     selected: &str,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
+    styled_selector(ui, id, width, selected, false, contents);
+}
+
+pub(super) fn field_selector(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    selected: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    styled_selector(ui, id, width, selected, true, contents);
+}
+
+fn styled_selector(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    selected: &str,
+    secondary: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
     ui.scope(|ui| {
         let width = width.min(ui.available_width());
         let height = (ui.ctx().content_rect().height() - 48.0).clamp(52.0, 260.0);
@@ -62,7 +83,7 @@ pub(super) fn selector(
             state.weak_bg_fill = state.bg_fill;
             state.expansion = 0.0;
             state.corner_radius = egui::CornerRadius::same(5);
-            if enabled {
+            if enabled && !secondary {
                 state.fg_stroke.color = BUTTON_TEXT;
             }
         }
@@ -83,6 +104,7 @@ pub(super) fn selector(
                     egui::Stroke::new(1.0, style.visuals.hyperlink_color);
                 style.visuals.widgets.hovered.expansion = 0.0;
             }));
+        selector.add_class_if(crate::view::theme::SECONDARY_BUTTON, secondary);
         selector.add_class_if(DISABLED_BUTTON, !enabled);
         let _response = selector.show_ui(ui, contents).response;
         #[cfg(all(debug_assertions, feature = "demo"))]

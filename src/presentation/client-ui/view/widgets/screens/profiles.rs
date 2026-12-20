@@ -1,4 +1,3 @@
-use egui::class::HasClasses;
 use vpn_presentation::session::{
     ProfileLatency, ProfileSummary, ProfileUnavailableReason, UnavailableProfile,
 };
@@ -13,6 +12,8 @@ use crate::view::widgets::icons::paint_failure_badge;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{self, Intent};
 
+const SERVER_HEIGHT: f32 = 44.0;
+
 impl ViewFrame<'_> {
     pub(super) fn profile_row(
         &mut self,
@@ -22,15 +23,17 @@ impl ViewFrame<'_> {
     ) {
         let selected = self.snapshot.selected_profile_uuid.as_ref() == Some(&profile.profile_uuid);
         ui.push_id(("server", &profile.profile_uuid), |ui| {
-            let (rect, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), SERVER_HEIGHT),
+                egui::Sense::hover(),
+            );
             let compact = rect.width() < 225.0;
-            let action_width = if compact { 28.0 } else { 38.0 };
+            let action_width = if compact { 28.0 } else { 34.0 };
             let split = rect.right() - action_width;
             let choice = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
             let mut select_rect = choice;
             select_rect.max.x =
-                (choice.right() - if compact { 52.0 } else { 72.0 }).max(choice.left());
+                (choice.right() - if compact { 48.0 } else { 58.0 }).max(choice.left());
             let response = self.profile_choice(ui, select_rect, profile, selected);
             paint_row(ui, rect, selected, &response);
             server_identity(
@@ -42,7 +45,9 @@ impl ViewFrame<'_> {
                 compact,
                 0.0,
             );
-            self.profile_ping(ui, choice, profile, compact, ping);
+            let test =
+                egui::Rect::from_min_max(egui::pos2(select_rect.right(), rect.top()), choice.max);
+            self.profile_ping(ui, test, profile, ping);
             self.profile_editor_button(
                 ui,
                 egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max),
@@ -56,8 +61,10 @@ impl ViewFrame<'_> {
         ui: &mut egui::Ui,
         profile: &UnavailableProfile,
     ) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), SERVER_HEIGHT),
+            egui::Sense::hover(),
+        );
         let locale = self.view.locale;
         let name = model::unavailable_profile_name(locale, profile);
         let reason = model::unavailable_profile_reason(locale, profile.reason);
@@ -115,87 +122,77 @@ impl ViewFrame<'_> {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         profile: &ProfileSummary,
-        compact: bool,
         display: PingDisplay,
     ) {
-        let width = if compact { 52.0 } else { 72.0 };
-        let area = egui::Rect::from_min_max(
-            egui::pos2(rect.right() - width, rect.top() + 3.0),
-            rect.max - egui::vec2(2.0, 3.0),
-        );
         if self.profile_probe_pending(profile) {
-            self.profile_ping_at(ui, area, profile, display);
+            self.profile_ping_at(ui, rect, profile, display);
             return;
         }
         let latency = self.profile_latency(profile);
-        let (method, fallback) = self.probe_method(profile);
-        let mut detail = latency.map_or_else(
-            || self.tr(Key::PingTest).to_owned(),
-            |v| self.ping_status(v),
-        );
-        if fallback {
-            detail.push('\n');
-            detail.push_str(self.tr(Key::PingFallback));
-        }
-        let (label, color) = match latency {
-            Some(ProfileLatency::Reachable { milliseconds }) => (
-                format!("{milliseconds} ms\n{method}"),
-                theme::ping_color(ui.visuals(), milliseconds),
-            ),
-            Some(_) => (
-                format!("×\n{method}"),
-                theme::ping_failure_color(ui.visuals()),
-            ),
-            None => (self.tr(Key::Ping).to_owned(), ui.visuals().hyperlink_color),
-        };
         let blocked = self.profile_ping_unavailable(Some(profile));
-        let text = egui::RichText::new(label).color(color);
-        let text = if latency.is_some() {
-            text.small()
-        } else {
-            text
-        };
-        let mut button = egui::Button::new(text)
-            .min_size(egui::vec2(area.width(), 40.0))
-            .stroke(ui.visuals().window_stroke)
-            .wrap();
-        button.set_class(theme::SECONDARY_BUTTON, true);
+        let button = self
+            .row_test_button(ui, latency, display)
+            .frame_when_inactive(false)
+            .truncate();
         let response = ui
-            .add_enabled_ui(blocked.is_none(), |ui| ui.put(area, button))
+            .add_enabled_ui(blocked.is_none(), |ui| {
+                ui.spacing_mut().button_padding.x = 1.0;
+                ui.put(rect, button)
+            })
             .inner;
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                blocked.is_none(),
+                self.tr(Key::PingTest),
+            )
+        });
         if let Some(reason) = blocked {
             response.on_disabled_hover_text(self.tr(reason));
-        } else if response.on_hover_text(detail).clicked() {
+            return;
+        }
+        if response.clicked() {
             self.emit(Intent::ProbeProfile(profile.profile_uuid.clone()));
+        }
+        if let Some(value) = latency
+            && (display == PingDisplay::Icon || !matches!(value, ProfileLatency::Reachable { .. }))
+        {
+            response.on_hover_text(self.ping_status(value));
         }
     }
 
-    fn probe_method(&self, profile: &ProfileSummary) -> (&'static str, bool) {
-        use vpn_presentation::session::{ConnectionMode, ProbeHttpMethod, ProbeMethod};
-        let settings = &self.snapshot.probe_settings;
-        let requested = if self
-            .snapshot
-            .active_mode
-            .unwrap_or(self.snapshot.selected_mode)
-            == ConnectionMode::Tun
-        {
-            settings.tun_method
-        } else {
-            settings.method
-        };
-        let actual = self
-            .snapshot
-            .profile_probes
-            .get(&profile.profile_uuid)
-            .map_or(requested, |status| status.method);
-        let name = match actual {
-            ProbeMethod::Tcp => "TCP",
-            ProbeMethod::Icmp => "ICMP",
-            ProbeMethod::Proxy if settings.http_method == ProbeHttpMethod::Head => "HEAD",
-            ProbeMethod::Proxy => "GET",
-            ProbeMethod::Automatic => "Auto",
-        };
-        (name, requested == ProbeMethod::Icmp && requested != actual)
+    fn row_test_button(
+        &self,
+        ui: &egui::Ui,
+        latency: Option<ProfileLatency>,
+        display: PingDisplay,
+    ) -> egui::Button<'static> {
+        match latency {
+            None => egui::Button::new(
+                egui::RichText::new(self.tr(Key::TestServer)).color(ui.visuals().hyperlink_color),
+            ),
+            Some(value @ ProfileLatency::Reachable { milliseconds }) => {
+                let color = theme::ping_color(ui.visuals(), milliseconds);
+                if display == PingDisplay::Icon {
+                    egui::Button::new(egui::Atom::paint(
+                        egui::Vec2::splat(8.0),
+                        move |ui, args| {
+                            ui.painter().circle_filled(args.rect.center(), 4.0, color);
+                        },
+                    ))
+                } else {
+                    egui::Button::new(egui::RichText::new(self.ping_status(value)).color(color))
+                }
+            }
+            Some(_) => egui::Button::new(egui::Atom::paint(egui::Vec2::splat(18.0), |ui, args| {
+                paint_failure_badge(
+                    ui.painter(),
+                    args.rect.center(),
+                    theme::ping_failure_color(ui.visuals()),
+                    ui.visuals().extreme_bg_color,
+                );
+            })),
+        }
     }
 
     fn profile_ping_at(
@@ -429,7 +426,7 @@ fn server_identity(
     let (badge_x, badge_size, left_padding) = if compact {
         (16.0, 18.0, 33.0)
     } else {
-        (25.0, 24.0, 47.0)
+        (20.0, 22.0, 38.0)
     };
     paint_server_flag(
         ui,
@@ -445,7 +442,7 @@ fn server_identity(
         return;
     }
     let identity = egui::Rect::from_min_max(
-        egui::pos2(left, rect.top() + 6.0),
+        egui::pos2(left, rect.top() + 5.0),
         egui::pos2(right, rect.bottom() - 4.0),
     );
     let mut ui = ui.new_child(
@@ -454,7 +451,7 @@ fn server_identity(
             .max_rect(identity)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().item_spacing.y = 1.0;
     ui.add(
         egui::Label::new(egui::RichText::new(name).strong())
             .selectable(false)
@@ -462,7 +459,7 @@ fn server_identity(
     )
     .on_hover_text(name);
     ui.add(
-        egui::Label::new(egui::RichText::new(subtitle).weak())
+        egui::Label::new(egui::RichText::new(subtitle).size(11.0).weak())
             .selectable(false)
             .truncate(),
     )

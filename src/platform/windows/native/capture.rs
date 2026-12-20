@@ -78,6 +78,7 @@ pub fn capture(path: PathBuf, screen: &OsStr) -> Result<(), Box<dyn std::error::
         Some("inbounds") => Some(sample_catalog()),
         Some("subscription-sample") => Some(sample_provider_settings()),
         Some("logs-sample") => Some(sample_logs()),
+        Some("anti-dpi" | "anti-dpi-editor") => Some(sample_anti_dpi()),
         Some("routing" | "routing-editor" | "subscription-routing") => Some(sample_routing()),
         _ => None,
     };
@@ -201,8 +202,9 @@ fn capture_screen(screen: &OsStr) -> Result<Screen, io::Error> {
             | "subscription-refresh-success"
             | "subscription-refresh-error",
         ) => Screen::Home,
+        Some("anti-dpi") => Screen::Settings(SettingsPage::AntiDpi),
         Some("routing") => Screen::Settings(SettingsPage::Routing),
-        Some("routing-profile" | "routing-editor") => {
+        Some("routing-profile" | "routing-editor" | "anti-dpi-editor") => {
             Screen::Settings(SettingsPage::RoutingProfile)
         }
         Some("subscription-routing") => Screen::Settings(SettingsPage::SubscriptionRouting),
@@ -378,6 +380,16 @@ pub(super) fn sample_log_events() -> Vec<ClientEvent> {
             kind,
         })
         .collect()
+}
+
+fn sample_anti_dpi() -> ClientSnapshot {
+    let mut snapshot = sample_routing();
+    let catalog = &mut snapshot.routing.catalog;
+    let profile = &mut catalog.profiles[0];
+    profile.input = client_ui::basic_anti_dpi_profile("Базовый".into());
+    catalog.options.local_profile = Some(profile.uuid.clone());
+    catalog.options.enabled = true;
+    snapshot
 }
 
 fn sample_routing() -> ClientSnapshot {

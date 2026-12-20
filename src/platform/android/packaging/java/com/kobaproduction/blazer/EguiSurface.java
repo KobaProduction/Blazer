@@ -25,10 +25,15 @@ final class EguiSurface extends GLSurfaceView {
     private volatile boolean drawing;
     private volatile boolean closed;
     private boolean recheckIme;
+    private final int touchSlop;
+    private float downX;
+    private float downY;
+    private boolean keyboardTap;
 
     EguiSurface(MainActivity activity, long handle) {
         super(activity);
         this.activity = activity;
+        touchSlop = android.view.ViewConfiguration.get(activity).getScaledTouchSlop();
         this.handle = handle;
         setFocusableInTouchMode(true);
         setEGLContextClientVersion(2);
@@ -158,6 +163,7 @@ final class EguiSurface extends GLSurfaceView {
         };
         if (action < 0) return super.onTouchEvent(event);
         if (action == 0) requestFocus();
+        boolean tap = keyboardTapEnded(event);
         boolean allPointers = action == 2 || action == 3;
         int count = allPointers ? event.getPointerCount() : 1;
         int[] pointers = new int[count];
@@ -172,10 +178,25 @@ final class EguiSurface extends GLSurfaceView {
             for (int i = 0; i < count; i++) {
                 EguiNative.touch(handle, action, pointers[i], positions[i * 2], positions[i * 2 + 1]);
             }
-            recheckIme |= action == 1;
+            recheckIme |= tap;
         });
         if (event.getActionMasked() == MotionEvent.ACTION_UP) performClick();
         return true;
+    }
+
+    // A scroll ending over the focused editor must not reopen a dismissed IME.
+    private boolean keyboardTapEnded(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = event.getX();
+            downY = event.getY();
+            keyboardTap = true;
+        } else if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() != 1
+                || Math.abs(event.getX() - downX) > touchSlop
+                || Math.abs(event.getY() - downY) > touchSlop) {
+            keyboardTap = false;
+        }
+        return keyboardTap && action == MotionEvent.ACTION_UP;
     }
 
     @Override public boolean performClick() {

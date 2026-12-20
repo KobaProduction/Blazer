@@ -77,17 +77,6 @@ impl ViewFrame<'_> {
         });
         group(ui, None, |ui| {
             self.page_link(ui, Key::AntiDpi, SettingsPage::AntiDpi);
-            divider(ui);
-            let mut options = self.snapshot.routing.catalog.options.clone();
-            if ui
-                .add_enabled(
-                    !self.snapshot.busy,
-                    egui::Checkbox::new(&mut options.close_on_switch, self.tr(Key::CloseOnSwitch)),
-                )
-                .changed()
-            {
-                self.emit(Intent::SetNetworkOptions(options));
-            }
         });
         self.tunnel_settings(ui);
         self.proxy_core_selection(ui);

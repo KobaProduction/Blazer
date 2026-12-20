@@ -18,6 +18,62 @@ const ROUTING_DIALOG_WIDTH: f32 = 360.0;
 const PROFILE_TITLE_LIMIT: usize = 127;
 const DETAIL_BUTTON_WIDTH: f32 = 28.0;
 
+fn next_profile_title(base: &str, profiles: &[&RoutingProfile]) -> String {
+    let mut name = base.to_owned();
+    for index in 2.. {
+        if profiles.iter().all(|p| p.input.title != name) {
+            break;
+        }
+        name = format!("{base} {index}");
+    }
+    name
+}
+
+fn select_local_profile(ui: &mut egui::Ui, profiles: &[&RoutingProfile], selected: &mut String) {
+    let titles: Vec<_> = profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| {
+            let name = &profile.input.title;
+            if profiles.iter().filter(|p| p.input.title == *name).count() > 1 {
+                format!("{name} · {}", index + 1)
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    let index = profiles
+        .iter()
+        .position(|p| p.uuid == *selected)
+        .unwrap_or_default();
+    ui.add_space(5.0);
+    crate::view::widgets::controls::field_selector(
+        ui,
+        "anti-dpi-local",
+        ui.available_width().min(360.0),
+        &titles[index],
+        |ui| {
+            for (profile, title) in profiles.iter().zip(&titles) {
+                select_value(ui, selected, profile.uuid.clone(), title);
+            }
+        },
+    );
+    ui.add_space(5.0);
+}
+
+fn switch_row(ui: &mut egui::Ui, locale: Locale, key: Key, value: &mut bool) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            super::toggle(ui, locale, key, value);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(localization::text(locale, key)).wrap());
+            });
+        },
+    );
+}
+
 fn reconnect_action(path: RoutingReconnectPath) -> Key {
     match path {
         RoutingReconnectPath::Direct => Key::RoutingApplyNow,
@@ -161,79 +217,100 @@ impl<'a> ViewFrame<'a> {
     pub(super) fn anti_dpi_settings(&mut self, ui: &mut egui::Ui) {
         let catalog = &self.snapshot.routing.catalog;
         let mut options = catalog.options.clone();
-        let writable = self.routing_writable();
+        let locale = self.view.locale;
         self.runtime_actions(ui);
-        ui.add_enabled_ui(writable, |ui| {
-            group(ui, Some(self.tr(Key::AntiDpiSelection)), |ui| {
-                for p in catalog
-                    .profiles
-                    .iter()
-                    .filter(|p| !p.input.anti_dpi.is_empty())
-                {
-                    ui.radio_value(
-                        &mut options.local_profile,
-                        Some(p.uuid.clone()),
-                        &p.input.title,
+        ui.add_enabled_ui(self.routing_writable(), |ui| {
+            self.anti_dpi_library(ui, &mut options);
+            if options.enabled {
+                group(ui, Some(self.tr(Key::AntiDpiWithVpn)), |ui| {
+                    switch_row(ui, locale, Key::AntiDpiPriority, &mut options.priority);
+                    if options.priority {
+                        divider(ui);
+                        switch_row(ui, locale, Key::AntiDpiBlocks, &mut options.override_blocks);
+                    }
+                    divider(ui);
+                    switch_row(
+                        ui,
+                        locale,
+                        Key::AntiDpiReplace,
+                        &mut options.replace_provider,
                     );
-                }
-                ui.add_enabled(
-                    options.local_profile.is_some(),
-                    egui::Checkbox::new(&mut options.enabled, self.tr(Key::AntiDpiEnabled)),
-                );
-                ui.weak(self.tr(Key::AntiDpiScope));
-            });
-            group(ui, Some("VPN"), |ui| {
-                ui.add_enabled_ui(options.enabled, |ui| {
-                    ui.checkbox(&mut options.priority, self.tr(Key::AntiDpiPriority));
-                    ui.add_enabled(
-                        options.priority,
-                        egui::Checkbox::new(
-                            &mut options.override_blocks,
-                            self.tr(Key::AntiDpiBlocks),
-                        ),
-                    );
-                    ui.checkbox(&mut options.replace_provider, self.tr(Key::AntiDpiReplace));
+                    row_note(ui, self.tr(Key::AntiDpiRequired));
                 });
-                ui.weak(self.tr(Key::AntiDpiRequired));
-                ui.checkbox(&mut options.drain_direct, self.tr(Key::DrainDirect));
+            }
+            group(ui, Some(self.tr(Key::AntiDpiSwitching)), |ui| {
+                switch_row(ui, locale, Key::CloseOnSwitch, &mut options.close_on_switch);
+                divider(ui);
+                switch_row(ui, locale, Key::DrainDirect, &mut options.drain_direct);
                 if options.drain_direct {
-                    ui.weak(self.tr(Key::DrainWarning));
+                    row_note(ui, self.tr(Key::DrainWarning));
                 }
             });
         });
         if options != catalog.options {
             self.emit(Intent::SetNetworkOptions(options));
         }
-        self.anti_dpi_library(ui);
         self.routing_subscriptions(ui);
     }
 
-    fn anti_dpi_library(&mut self, ui: &mut egui::Ui) {
+    fn anti_dpi_library(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &mut vpn_presentation::session::NetworkOptions,
+    ) {
+        let profiles: Vec<_> = self
+            .snapshot
+            .routing
+            .catalog
+            .profiles
+            .iter()
+            .filter(|profile| !profile.input.anti_dpi.is_empty())
+            .collect();
         let mut open = None;
-        group(ui, Some("Anti-DPI"), |ui| {
-            for profile in &self.snapshot.routing.catalog.profiles {
-                if !profile.input.anti_dpi.is_empty()
-                    && ui
-                        .push_id(("anti-dpi", &profile.uuid), |ui| {
-                            link_row(ui, &profile.input.title)
-                        })
-                        .inner
-                {
-                    open = Some(RoutingProfileDraft::from_profile(profile));
+        let wide = !profiles.is_empty() && ui.available_width() >= 500.0;
+        let label = self.tr(Key::AntiDpiSelection);
+        group(ui, (!wide).then_some(label), |ui| {
+            if let Some(first) = profiles.first() {
+                let current = options.local_profile.as_ref().unwrap_or(&first.uuid);
+                let mut selected = current.clone();
+                if wide {
+                    setting_row(ui, label, |ui| {
+                        select_local_profile(ui, &profiles, &mut selected)
+                    });
+                } else {
+                    select_local_profile(ui, &profiles, &mut selected);
                 }
+                let active = profiles
+                    .iter()
+                    .find(|p| p.uuid == selected)
+                    .unwrap_or(first);
+                divider(ui);
+                if link_row(ui, self.tr(Key::AntiDpiEdit)) {
+                    open = Some(RoutingProfileDraft::from_profile(active));
+                }
+                divider(ui);
+                switch_row(
+                    ui,
+                    self.view.locale,
+                    Key::AntiDpiEnabled,
+                    &mut options.enabled,
+                );
+                if selected != *current || options.enabled {
+                    options.local_profile = Some(selected);
+                }
+                divider(ui);
+            } else {
+                row_note(ui, self.tr(Key::AntiDpiPresetHint));
             }
-            if ui
-                .add_enabled(
-                    self.routing_writable(),
-                    egui::Button::new(self.tr(Key::AntiDpiNew)),
-                )
-                .clicked()
-            {
-                open = Some(RoutingProfileDraft {
-                    title: "Anti-DPI".into(),
-                    anti_dpi: crate::view::widgets::network_forms::default_policy(),
-                    ..Default::default()
-                });
+            let key = if profiles.is_empty() {
+                Key::AntiDpiPreset
+            } else {
+                Key::AntiDpiNew
+            };
+            if link_row(ui, self.tr(key)) {
+                let title = next_profile_title(self.tr(Key::AntiDpiBasic), &profiles);
+                let preset = crate::anti_dpi::basic_anti_dpi_profile(title);
+                open = Some(RoutingProfileDraft::from_input(&preset));
             }
         });
         if let Some(draft) = open {
@@ -637,28 +714,108 @@ impl<'a> ViewFrame<'a> {
         self.open_routing_editor(Some(draft), parent);
     }
 
+    pub(in crate::view::widgets) fn anti_dpi_editor_header(&mut self, ui: &mut egui::Ui) {
+        let can_save = self.routing_writable()
+            && self
+                .view
+                .settings
+                .routing
+                .draft
+                .as_ref()
+                .is_some_and(|draft| {
+                    !draft.title.trim().is_empty()
+                        && crate::view::widgets::network_forms::valid_local_policy(&draft.anti_dpi)
+                });
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ROW_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let save =
+                    crate::view::widgets::controls::action_button(ui, self.tr(Key::Save), 100.0);
+                if ui.add_enabled(can_save, save).clicked() {
+                    self.save_routing_draft();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let back =
+                        egui::RichText::new(format!("‹ {}", self.tr(Key::AntiDpi))).size(16.0);
+                    if ui
+                        .add(
+                            egui::Button::new(back)
+                                .frame(false)
+                                .min_size(egui::vec2(88.0, ROW_HEIGHT)),
+                        )
+                        .clicked()
+                    {
+                        self.view.open(Screen::Settings(SettingsPage::AntiDpi));
+                    }
+                });
+            },
+        );
+    }
+
+    fn save_routing_draft(&mut self) {
+        let settings = &mut self.view.settings.routing;
+        let Some(draft) = settings.draft.as_ref() else {
+            return;
+        };
+        let intent = draft.input().map(|profile| Intent::SaveRoutingProfile {
+            uuid: draft.profile_uuid.clone(),
+            profile,
+        });
+        settings.invalid_dns_endpoint = intent.is_none();
+        if let Some(intent) = intent {
+            self.emit(intent);
+        }
+    }
+
+    fn anti_dpi_profile_actions(&mut self, ui: &mut egui::Ui) {
+        use crate::view::widgets::controls::{destructive_action, secondary_action};
+        let Some(profile) = self.selected_routing_profile() else {
+            return;
+        };
+        ui.add_enabled_ui(self.routing_writable(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(secondary_action(ui, self.tr(Key::RoutingCopyProfile)))
+                    .clicked()
+                {
+                    self.open_routing_copy(profile, SettingsPage::AntiDpi);
+                }
+                if ui
+                    .add(destructive_action(ui, self.tr(Key::AntiDpiDelete)))
+                    .clicked()
+                {
+                    self.view.settings.routing.dialog = Some(RoutingDialog::Remove {
+                        profile_uuid: profile.uuid.clone(),
+                        title: profile.input.title.clone(),
+                    });
+                }
+            });
+        });
+    }
+
     pub(super) fn routing_profile(&mut self, ui: &mut egui::Ui) {
         let enabled = self.routing_writable();
         let locale = self.view.locale;
         let settings = &mut self.view.settings.routing;
+        let anti_dpi = settings.profile_parent() == SettingsPage::AntiDpi;
         let Some(draft) = settings.draft.as_mut() else {
             built_in_profile(ui, locale, self.view.preview);
             return;
         };
-        let save = profile_editor(ui, locale, draft, enabled);
+        let save = ui
+            .push_id(("routing-editor", settings.editor_session), |ui| {
+                profile_editor(ui, locale, draft, enabled, anti_dpi)
+            })
+            .inner;
         if save {
-            let intent = draft.input().map(|profile| Intent::SaveRoutingProfile {
-                uuid: draft.profile_uuid.clone(),
-                profile,
-            });
-            settings.invalid_dns_endpoint = intent.is_none();
-            if let Some(intent) = intent {
-                self.emit(intent);
-                return;
-            }
+            self.save_routing_draft();
         }
-        if settings.invalid_dns_endpoint {
+        if self.view.settings.routing.invalid_dns_endpoint {
             ui.weak(localization::text(locale, Key::RoutingDnsEndpointInvalid));
+        }
+        if anti_dpi {
+            self.anti_dpi_profile_actions(ui);
         }
     }
 
@@ -852,8 +1009,15 @@ impl<'a> ViewFrame<'a> {
         let modal =
             egui::Modal::new(ui.make_persistent_id("routing-remove")).show(ui.ctx(), |ui| {
                 ui.set_width(routing_dialog_width(ui));
-                ui.heading(self.tr(Key::RoutingRemoveTitle));
-                ui.label(&title);
+                let heading =
+                    if self.view.settings.routing.profile_parent() == SettingsPage::AntiDpi {
+                        Key::AntiDpiDeleteConfirm
+                    } else {
+                        Key::RoutingRemoveTitle
+                    };
+                ui.heading(self.tr(heading));
+                ui.add(egui::Label::new(&title).wrap());
+                ui.add_space(8.0);
                 dialog_buttons(
                     ui,
                     self.view.locale,
@@ -991,13 +1155,104 @@ fn geo_card(ui: &mut egui::Ui, locale: Locale, name: &str, source: Option<&str>)
     });
 }
 
+fn service_settings(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft) {
+    use crate::anti_dpi::DOMAINS;
+    let tr = |key| localization::text(locale, key);
+    group(ui, None, |ui| {
+        let mut enabled = draft.preset.enabled;
+        switch_row(ui, locale, Key::AntiDpiBundle, &mut enabled);
+        if enabled != draft.preset.enabled {
+            draft.preset.set_enabled(enabled, &mut draft.anti_dpi);
+        }
+        divider(ui);
+        ui.spacing_mut().interact_size.y = super::SELECTOR_HEIGHT;
+        ui.collapsing(
+            format!("{} · {}", tr(Key::AntiDpiDomains), DOMAINS.len()),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("preset-domains")
+                    .max_height(190.0)
+                    .show(ui, |ui| {
+                        for domain in DOMAINS {
+                            ui.add(egui::Label::new(*domain).wrap());
+                        }
+                    });
+            },
+        );
+        if !draft.preset.enabled
+            && !draft
+                .rules
+                .iter()
+                .any(|rule| rule.action == RouteAction::Direct)
+        {
+            row_note(ui, tr(Key::AntiDpiEmptyScope));
+        }
+    });
+}
+
+fn profile_name(ui: &mut egui::Ui, locale: Locale, name: &mut String) {
+    let id = ui.make_persistent_id("anti-dpi-name");
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let key = if focused {
+                Key::AntiDpiDone
+            } else {
+                Key::AntiDpiRename
+            };
+            let action = egui::RichText::new(localization::text(locale, key))
+                .color(ui.visuals().hyperlink_color);
+            let clicked = ui
+                .add(
+                    egui::Button::new(action)
+                        .frame(false)
+                        .min_size(egui::vec2(54.0, ROW_HEIGHT)),
+                )
+                .clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let width = ui.available_width().max(1.0);
+                let edit = egui::TextEdit::singleline(name)
+                    .id(id)
+                    .hint_text(localization::text(locale, Key::AntiDpiName))
+                    .char_limit(PROFILE_TITLE_LIMIT)
+                    .font(egui::FontId::proportional(21.0))
+                    .text_color(ui.visuals().strong_text_color())
+                    .desired_width(width)
+                    .min_size(egui::vec2(width, ROW_HEIGHT))
+                    .align(egui::Align2::LEFT_CENTER)
+                    .frame(egui::Frame::NONE);
+                let response = TextActions::Searchable.show(ui, locale, edit).response;
+                if clicked && !focused {
+                    response.request_focus();
+                } else if clicked {
+                    response.surrender_focus();
+                }
+            });
+        },
+    );
+    divider(ui);
+    ui.add_space(8.0);
+}
+
 fn profile_editor(
     ui: &mut egui::Ui,
     locale: Locale,
     draft: &mut RoutingProfileDraft,
     enabled: bool,
+    anti_dpi: bool,
 ) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
+        if anti_dpi {
+            profile_name(ui, locale, &mut draft.title);
+            service_settings(ui, locale, draft);
+            policy_editor(ui, locale, draft, true);
+            row_note(ui, localization::text(locale, Key::AntiDpiScope));
+            rule_editor(ui, locale, &mut draft.rules, RouteAction::Direct);
+            return false;
+        }
         group(ui, None, |ui| {
             setting_row(
                 ui,
@@ -1026,32 +1281,64 @@ fn profile_editor(
                 "—",
             );
         });
-        rule_editor(ui, locale, &mut draft.rules);
+        rule_editor(ui, locale, &mut draft.rules, RouteAction::Proxy);
         egui::CollapsingHeader::new("Anti-DPI")
             .default_open(!draft.anti_dpi.is_empty())
-            .show(ui, |ui| {
-                crate::view::widgets::network_forms::anti_dpi(
-                    ui,
-                    locale,
-                    &mut draft.anti_dpi,
-                    &draft.rules,
-                );
-                ui.label("JSON");
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.anti_dpi)
-                        .code_editor()
-                        .desired_rows(7)
-                        .desired_width(f32::INFINITY)
-                        .char_limit(65536),
-                );
-            });
+            .show(ui, |ui| policy_editor(ui, locale, draft, false));
         ui.add_enabled(
             !draft.title.trim().is_empty(),
-            egui::Button::new(localization::text(locale, Key::Save)),
+            egui::Button::new(localization::text(locale, Key::Save))
+                .min_size(egui::vec2(ui.available_width(), super::SELECTOR_HEIGHT)),
         )
         .clicked()
     })
     .inner
+}
+
+fn policy_editor(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft, local: bool) {
+    let tr = |key| localization::text(locale, key);
+    ui.push_id(("anti-dpi-editor", draft.profile_uuid.as_deref()), |ui| {
+        crate::view::widgets::network_forms::anti_dpi(
+            ui,
+            locale,
+            &mut draft.anti_dpi,
+            &mut draft.inactive_binding,
+            &draft.rules,
+        );
+        ui.add_space(6.0);
+        ui.collapsing(tr(Key::AntiDpiJson), |ui| {
+            let edit = egui::TextEdit::multiline(&mut draft.anti_dpi)
+                .id_salt("policy-json")
+                .code_editor()
+                .desired_rows(7)
+                .desired_width(f32::INFINITY)
+                .char_limit(65536)
+                .show(ui);
+            let viewport_height = ui.clip_rect().height();
+            let size_key = edit.response.id.with("viewport-height");
+            let resized = ui.data_mut(|data| {
+                let old = data.get_temp::<f32>(size_key);
+                data.insert_temp(size_key, viewport_height);
+                old != Some(viewport_height)
+            });
+            if edit.response.has_focus()
+                && (resized || edit.response.changed() || edit.response.gained_focus())
+                && let Some(range) = edit.cursor_range
+            {
+                let caret = edit
+                    .galley
+                    .pos_from_cursor(range.primary)
+                    .translate(edit.galley_pos.to_vec2());
+                if !ui.clip_rect().contains_rect(caret) {
+                    ui.scroll_to_rect(caret, Some(egui::Align::Center));
+                }
+            }
+            if !local && !draft.anti_dpi.is_empty() && ui.button(tr(Key::AntiDpiRemove)).clicked() {
+                draft.anti_dpi.clear();
+            }
+        });
+        ui.add_space(GROUP_GAP);
+    });
 }
 
 fn dns_editor(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft) {
@@ -1093,9 +1380,16 @@ fn dns_editor(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft
     );
 }
 
-fn rule_editor(ui: &mut egui::Ui, locale: Locale, rules: &mut Vec<RouteRule>) {
+fn rule_editor(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    rules: &mut Vec<RouteRule>,
+    default_action: RouteAction,
+) {
     let tr = |key| localization::text(locale, key);
     group(ui, Some(tr(Key::RoutingRules)), |ui| {
+        ui.spacing_mut().interact_size.y = super::SELECTOR_HEIGHT;
+        ui.spacing_mut().item_spacing.y = 4.0;
         ui.weak(tr(Key::RoutingFirstMatch));
         let mut edit = None;
         let count = rules.len();
@@ -1110,7 +1404,7 @@ fn rule_editor(ui: &mut egui::Ui, locale: Locale, rules: &mut Vec<RouteRule>) {
         if ui.button(tr(Key::RoutingAddRule)).clicked() {
             rules.push(RouteRule {
                 target: RouteTarget::Domain(String::new()),
-                action: RouteAction::Proxy,
+                action: default_action,
             });
         }
     });
@@ -1232,15 +1526,14 @@ fn dialog_buttons(ui: &mut egui::Ui, locale: Locale, confirm: Key, enabled: bool
     ui.with_layout(
         egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
         |ui| {
-            let confirm = ui
-                .add_enabled(
-                    enabled,
-                    crate::view::widgets::controls::primary_action(
-                        ui,
-                        localization::text(locale, confirm),
-                    ),
-                )
-                .clicked();
+            use crate::view::widgets::controls::{destructive_action, primary_action};
+            let caption = localization::text(locale, confirm);
+            let button = if matches!(confirm, Key::ConfirmRemove) {
+                destructive_action(ui, caption)
+            } else {
+                primary_action(ui, caption)
+            };
+            let confirm = ui.add_enabled(enabled, button).clicked();
             let cancel = ui
                 .add(crate::view::widgets::controls::secondary_action(
                     ui,
@@ -1251,4 +1544,193 @@ fn dialog_buttons(ui: &mut egui::Ui, locale: Locale, confirm: Key, enabled: bool
         },
     )
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::settings_state::RoutingMutation;
+    use crate::view::view_model::ViewState;
+    use vpn_presentation::session::{ClientSnapshot, RequestId, RoutingInput};
+
+    fn snapshot() -> ClientSnapshot {
+        let mut snapshot = ClientSnapshot {
+            busy: false,
+            ..Default::default()
+        };
+        snapshot.routing.tun_available = true;
+        for uuid in ["first", "second"] {
+            snapshot.routing.catalog.profiles.push(RoutingProfile {
+                uuid: uuid.to_owned(),
+                overlay: None,
+                revision: 1,
+                input: RoutingInput {
+                    title: "Test".into(),
+                    anti_dpi: crate::anti_dpi::default_policy(),
+                    ..Default::default()
+                },
+            });
+        }
+        snapshot
+    }
+
+    #[test]
+    fn anti_dpi_shared_domain_list_survives_reopening_and_editing() {
+        let mut state = ViewState::default();
+        let settings = &mut state.settings.routing;
+        let input = crate::anti_dpi::basic_anti_dpi_profile("Test".to_owned());
+        settings.open_profile(
+            Some(RoutingProfileDraft::from_input(&input)),
+            SettingsPage::AntiDpi,
+        );
+        let draft = settings.draft.as_mut().unwrap();
+        assert!(draft.preset.enabled);
+        assert!(draft.rules.is_empty());
+        assert_eq!(draft.input().unwrap(), input);
+        draft.preset.set_enabled(false, &mut draft.anti_dpi);
+        assert!(draft.input().unwrap().rules.is_empty());
+        draft.preset.set_enabled(true, &mut draft.anti_dpi);
+        assert_eq!(draft.input().unwrap(), input);
+    }
+
+    #[test]
+    fn anti_dpi_save_returns_to_profiles_only_after_acknowledgement() {
+        let mut snapshot = snapshot();
+        let mut state = ViewState::default();
+        let settings = &mut state.settings.routing;
+        settings.open_profile(Some(RoutingProfileDraft::default()), SettingsPage::AntiDpi);
+        let first = settings.editor_session;
+        settings.pending = Some((RequestId(7), RoutingMutation::Save));
+        snapshot.completed_request = Some(RequestId(6));
+        assert!(settings.acknowledge(&snapshot).is_none());
+        snapshot.completed_request = Some(RequestId(7));
+        snapshot.routing.last_saved_profile_uuid = Some("second".into());
+        assert_eq!(settings.acknowledge(&snapshot), Some(SettingsPage::AntiDpi));
+        assert_eq!(
+            settings.draft.as_ref().unwrap().profile_uuid.as_deref(),
+            Some("second")
+        );
+        settings.open_profile(Some(RoutingProfileDraft::default()), SettingsPage::AntiDpi);
+        assert_ne!(settings.editor_session, first);
+    }
+
+    #[test]
+    fn anti_dpi_header_has_one_editable_name_and_saves_the_current_profile() {
+        for width in [320.0, 980.0] {
+            let snapshot = snapshot();
+            let mut state = ViewState::default();
+            let mut draft =
+                RoutingProfileDraft::from_profile(&snapshot.routing.catalog.profiles[1]);
+            draft.title = "Renamed".to_owned();
+            state
+                .settings
+                .routing
+                .open_profile(Some(draft), SettingsPage::AntiDpi);
+            state.open(Screen::Settings(SettingsPage::RoutingProfile));
+            let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
+            let title = view.tr(Key::RoutingProfileTitle);
+            let save = view.tr(Key::Save);
+            let rename = view.tr(Key::AntiDpiRename);
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut render = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| view.render(ui),
+                );
+                output.textures_delta.clear();
+                output.shapes
+            };
+            render(Vec::new());
+            let shapes = render(Vec::new());
+            let texts: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.job.text.as_str(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts.iter().filter(|(s, _)| *s == "Renamed").count(), 1);
+            assert!(!texts.iter().any(|(s, _)| *s == title || *s == "…"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|(s, r)| *s == rename && r.right() <= width)
+            );
+            let pos = texts.iter().find(|(s, _)| *s == save).unwrap().1.center();
+            render(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert!(
+                matches!(view.intent, Some(Intent::SaveRoutingProfile { uuid: Some(id), profile })
+                if id == "second" && profile.title == "Renamed")
+            );
+        }
+    }
+
+    #[test]
+    fn anti_dpi_switches_between_same_named_profiles_on_phone_and_desktop() {
+        for width in [320.0, 980.0] {
+            let snapshot = snapshot();
+            let mut state = ViewState::default();
+            let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut render = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| view.anti_dpi_settings(ui),
+                );
+                output.textures_delta.clear();
+                output.shapes
+            };
+            for title in ["Test · 1", "Test · 2"] {
+                render(Vec::new());
+                let pos = render(Vec::new())
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == title => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("profile selector option");
+                render(vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    render(vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            }
+            assert!(
+                matches!(view.intent, Some(Intent::SetNetworkOptions(options))
+                if options.local_profile.as_deref() == Some("second") && !options.enabled)
+            );
+        }
+    }
 }

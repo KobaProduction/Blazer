@@ -12,11 +12,12 @@ pub(super) fn encode(
     context: &egui::Context,
     mut output: FullOutput,
     frame: Frame,
+    keep_keyboard: bool,
     keyboard_paste: bool,
 ) -> Option<Vec<u8>> {
     let texture_sets = std::mem::take(&mut output.textures_delta.set);
     let texture_frees = std::mem::take(&mut output.textures_delta.free);
-    let ui = UiOutput::new(&output, keyboard_paste);
+    let ui = UiOutput::new(&output, keep_keyboard, keyboard_paste);
     let search = client_ui::take_web_search(context);
     let mut packet = Packet(b"EGR2".to_vec());
     packet.length(texture_sets.values().map(|changes| changes.len()).sum())?;
@@ -62,14 +63,14 @@ struct UiOutput<'a> {
 }
 
 impl<'a> UiOutput<'a> {
-    fn new(output: &'a FullOutput, keyboard_paste: bool) -> Self {
+    fn new(output: &'a FullOutput, keep_keyboard: bool, keyboard_paste: bool) -> Self {
         let commands = output.viewport_output.get(&ViewportId::ROOT);
         let requested =
             |action| commands.is_some_and(|viewport| viewport.commands.contains(&action));
         let paste = keyboard_paste || requested(ViewportCommand::RequestPaste);
         let cut = requested(ViewportCommand::RequestCut);
         let mut result = Self {
-            flags: u32::from(output.platform_output.ime.is_some())
+            flags: u32::from(keep_keyboard || output.platform_output.ime.is_some())
                 | (u32::from(paste) << 1)
                 | (u32::from(cut) << 2),
             copy: "",

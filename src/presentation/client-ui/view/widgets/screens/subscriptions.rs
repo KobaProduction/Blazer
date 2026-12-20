@@ -33,10 +33,8 @@ impl ServerRow<'_> {
 }
 
 type ServerGroups<'a> = HashMap<Option<&'a str>, Vec<ServerRow<'a>>>;
-const TOOL_GAP: f32 = 8.0;
+const TOOL_GAP: f32 = 4.0;
 const TOOL_SIZE: f32 = 34.0;
-const PING_WIDTH: f32 = 60.0;
-const PING_ALL_WIDTH: f32 = 96.0;
 const TOOL_SPINNER_SIZE: f32 = 15.0;
 
 impl<'a> ViewFrame<'a> {
@@ -77,18 +75,26 @@ impl<'a> ViewFrame<'a> {
                 });
             },
         );
-        ui.add_space(8.0);
+        ui.add_space(3.0);
         if self.snapshot.profiles.is_empty() {
             self.catalog_search(ui);
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = TOOL_GAP;
-                let width = (ui.available_width() - PING_ALL_WIDTH - TOOL_GAP).max(0.0);
+                let label = ui.painter().layout_no_wrap(
+                    self.tr(Key::PingAll).to_owned(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    ui.visuals().text_color(),
+                );
+                let button_width = (label.size().x + 2.0 * ui.spacing().button_padding.x)
+                    .ceil()
+                    .max(76.0);
+                let width = (ui.available_width() - button_width - TOOL_GAP).max(0.0);
                 ui.allocate_ui(egui::vec2(width, TOOL_SIZE), |ui| self.catalog_search(ui));
                 self.ping_button(ui, Key::PingAll, None);
             });
         }
-        ui.add_space(8.0);
+        ui.add_space(3.0);
         self.error_banner(ui);
     }
 
@@ -420,7 +426,6 @@ impl<'a> ViewFrame<'a> {
         closed: bool,
         keep_expanded: bool,
     ) {
-        let inline_ping = ui.available_width() >= 224.0 + 26.0 + TOOL_GAP;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = TOOL_GAP;
             let uuid = &subscription.subscription_uuid;
@@ -434,10 +439,7 @@ impl<'a> ViewFrame<'a> {
                     self.view.collapsed_subscriptions.insert(uuid.clone());
                 }
             }
-            let mut actions = 2.0 * TOOL_SIZE + TOOL_GAP;
-            if inline_ping {
-                actions += PING_WIDTH + TOOL_GAP;
-            }
+            let actions = 3.0 * TOOL_SIZE + 2.0 * TOOL_GAP;
             let width = (ui.available_width() - actions - TOOL_GAP).max(0.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(width, SELECTOR_HEIGHT),
@@ -460,16 +462,9 @@ impl<'a> ViewFrame<'a> {
             ui.allocate_ui_with_layout(
                 egui::vec2(actions, TOOL_SIZE),
                 egui::Layout::right_to_left(egui::Align::Center),
-                |ui| self.subscription_actions(ui, subscription, inline_ping),
+                |ui| self.subscription_actions(ui, subscription),
             );
         });
-        if !inline_ping {
-            self.ping_button(
-                ui,
-                Key::PingSubscription,
-                Some(&subscription.subscription_uuid),
-            );
-        }
     }
 
     fn catalog_subscription_title(&self, ui: &mut egui::Ui, subscription: &SubscriptionSummary) {
@@ -521,22 +516,15 @@ impl<'a> ViewFrame<'a> {
         button.on_hover_text(label).clicked()
     }
 
-    fn subscription_actions(
-        &mut self,
-        ui: &mut egui::Ui,
-        subscription: &SubscriptionSummary,
-        show_ping: bool,
-    ) {
+    fn subscription_actions(&mut self, ui: &mut egui::Ui, subscription: &SubscriptionSummary) {
         catalog_menu_button(ui, self.tr(Key::SubscriptionActions), |ui| {
             self.subscription_menu(ui, subscription)
         });
-        if show_ping {
-            self.ping_button(
-                ui,
-                Key::PingSubscription,
-                Some(&subscription.subscription_uuid),
-            );
-        }
+        self.ping_button(
+            ui,
+            Key::PingSubscription,
+            Some(&subscription.subscription_uuid),
+        );
         if self.refresh_button(ui, subscription).clicked() {
             self.emit(Intent::RefreshSubscription(
                 subscription.subscription_uuid.clone(),
@@ -874,29 +862,28 @@ impl<'a> ViewFrame<'a> {
         let batch = self.snapshot.probe_batches.iter().find(|batch| {
             batch.completed < batch.total && batch.subscription_uuid.as_deref() == subscription_uuid
         });
-        let (label, width) = if subscription_uuid.is_none() {
-            (self.tr(Key::PingAll), PING_ALL_WIDTH)
+        let button = if subscription_uuid.is_some() {
+            let button = catalog_icon_button(ui, self.tr(key), blocked.is_none());
+            let center = button.rect.center();
+            if batch.is_some() {
+                paint_spinner(ui, center, TOOL_SPINNER_SIZE);
+            } else {
+                let stroke = ui.style().interact(&button).fg_stroke;
+                paint_signal(ui.painter(), center, stroke);
+            }
+            button
         } else {
-            (self.tr(Key::Ping), PING_WIDTH)
+            let text = batch.map_or_else(
+                || self.tr(key).to_owned(),
+                |batch| format!("{}/{}", batch.completed, batch.total),
+            );
+            ui.add_enabled(
+                blocked.is_none(),
+                egui::Button::new(text)
+                    .min_size(egui::vec2(ui.available_width(), TOOL_SIZE))
+                    .truncate(),
+            )
         };
-        let text = match batch {
-            Some(batch) => format!("{}/{}", batch.completed, batch.total),
-            None => label.to_owned(),
-        };
-        let action = if subscription_uuid.is_none() {
-            egui::Button::new(text.as_str())
-        } else {
-            crate::view::widgets::controls::secondary_action(ui, &text)
-                .stroke(ui.visuals().window_stroke)
-        };
-        let button = ui.add_enabled(
-            blocked.is_none(),
-            action.min_size(egui::vec2(width, TOOL_SIZE)).truncate(),
-        );
-        button.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, blocked.is_none(), self.tr(key))
-        });
-        let button = button.on_hover_text(self.tr(key));
         if let Some(batch) = batch {
             button.on_disabled_hover_text(format!(
                 "{}: {}/{}",
@@ -909,6 +896,18 @@ impl<'a> ViewFrame<'a> {
         } else if button.clicked() {
             self.emit(Intent::ProbeProfiles(subscription_uuid.map(str::to_owned)));
         }
+    }
+}
+
+fn paint_signal(painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke) {
+    for (x, height) in [(-5.0, 3.0), (0.0, 6.0), (5.0, 10.0)] {
+        painter.line_segment(
+            [
+                center + egui::vec2(x, 4.0),
+                center + egui::vec2(x, 4.0 - height),
+            ],
+            stroke,
+        );
     }
 }
 
@@ -1021,9 +1020,9 @@ fn catalog_group_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
         .corner_radius(6)
-        .inner_margin(6)
+        .inner_margin(4)
         .outer_margin(egui::Margin {
-            bottom: 6,
+            bottom: 4,
             ..egui::Margin::ZERO
         })
 }
@@ -1103,15 +1102,15 @@ mod tests {
                     vpn_presentation::session::MANUAL_GROUP
                 };
                 assert!(matches!(
-                    click_ping(&snapshot, width, Key::PingAll, 0),
+                    click_ping(&snapshot, width, Some(Key::PingAll)),
                     Intent::ProbeProfiles(None)
                 ));
                 assert!(matches!(
-                    click_ping(&snapshot, width, Key::Ping, 0),
+                    click_ping(&snapshot, width, None),
                     Intent::ProbeProfiles(Some(id)) if id == group
                 ));
                 assert!(matches!(
-                    click_ping(&snapshot, width, Key::Ping, 1),
+                    click_ping(&snapshot, width, Some(Key::TestServer)),
                     Intent::ProbeProfile(id) if id == "manual"
                 ));
             }
@@ -1141,12 +1140,12 @@ mod tests {
         }
     }
 
-    fn click_ping(snapshot: &ClientSnapshot, width: f32, key: Key, index: usize) -> Intent {
+    fn click_ping(snapshot: &ClientSnapshot, width: f32, key: Option<Key>) -> Intent {
         let mut state = ViewState::default();
         let mut view = ViewFrame::new(&mut state, snapshot, false, None);
         let context = egui::Context::default();
         theme::apply(&context);
-        let label = view.tr(key);
+        let label = key.map(|key| view.tr(key));
         let mut render = |events| {
             let mut output = context.run_ui(
                 egui::RawInput {
@@ -1167,16 +1166,23 @@ mod tests {
         };
         let pos = render(Vec::new())
             .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.job.text == label => {
+            .find_map(|s| match &s.shape {
+                // The middle bar identifies the group action, including on narrow screens.
+                egui::Shape::LineSegment { points: [a, b], .. }
+                    if label.is_none() && *a - *b == egui::vec2(0.0, 6.0) =>
+                {
+                    assert!(s.clip_rect.contains(*a));
+                    Some(*a)
+                }
+                egui::Shape::Text(t) if Some(t.galley.job.text.as_str()) == label => {
                     let rect = t.visual_bounding_rect();
+                    assert!(!t.galley.elided);
                     assert!(rect.left() >= 0.0 && rect.right() <= width);
                     assert!(s.clip_rect.contains(rect.center()));
                     Some(rect.center())
                 }
                 _ => None,
             })
-            .nth(index)
             .expect("visible ping action");
         render(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -1192,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn ping_result_shows_milliseconds_and_method_together() {
+    fn ping_result_is_a_single_localized_value_without_method() {
         let mut snapshot = ping_snapshot(false);
         snapshot.profile_latencies.insert(
             "manual".into(),
@@ -1202,6 +1208,7 @@ mod tests {
         let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
         let context = egui::Context::default();
         theme::apply(&context);
+        let expected = view.ping_status(ProfileLatency::Reachable { milliseconds: 201 });
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(320.0);
             view.catalog_contents(ui);
@@ -1211,11 +1218,11 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.job.text.starts_with("201 ms") => Some(&t.galley),
+                egui::Shape::Text(t) if t.galley.job.text == expected => Some(&t.galley),
                 _ => None,
             })
             .expect("visible latency");
-        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows.len(), 1);
         assert!(!result.elided);
     }
 

@@ -1,6 +1,10 @@
 //! Shared egui view for native Blazer hosts.
 
+mod anti_dpi;
 mod view;
+
+#[cfg(all(debug_assertions, feature = "demo"))]
+pub use anti_dpi::basic_anti_dpi_profile;
 
 pub const BLAZER_ICON_PNG: &[u8] = include_bytes!("assets/blazer.png");
 

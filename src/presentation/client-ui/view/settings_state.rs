@@ -271,6 +271,8 @@ pub(super) struct RoutingProfileDraft {
     pub title: String,
     pub rules: Vec<RouteRule>,
     pub anti_dpi: String,
+    pub inactive_binding: Option<serde_json::Value>,
+    pub preset: crate::anti_dpi::ServicePreset,
     pub dns_type: DnsType,
     pub dns_endpoint: String,
     pub dns_server_name: String,
@@ -315,6 +317,7 @@ pub(super) struct RoutingSettings {
     pub dialog: Option<RoutingDialog>,
     pub pending: Option<(RequestId, RoutingMutation)>,
     pub invalid_dns_endpoint: bool,
+    pub editor_session: u64,
     parent: Option<SettingsPage>,
 }
 
@@ -363,9 +366,11 @@ impl RoutingProfileDraft {
     }
 
     pub fn input(&self) -> Option<RoutingInput> {
+        let mut rules = self.rules.clone();
+        self.preset.append_to(&mut rules);
         Some(RoutingInput {
             title: self.title.trim().to_owned(),
-            rules: self.rules.clone(),
+            rules,
             anti_dpi: self.anti_dpi.trim().to_owned(),
             dns: self.dns_policy()?,
         })
@@ -395,7 +400,13 @@ impl RoutingProfileDraft {
 
 impl RoutingSettings {
     pub fn open_profile(&mut self, draft: Option<RoutingProfileDraft>, parent: SettingsPage) {
+        self.editor_session = self.editor_session.wrapping_add(1);
         self.draft = draft;
+        if parent == SettingsPage::AntiDpi
+            && let Some(draft) = &mut self.draft
+        {
+            draft.preset = crate::anti_dpi::ServicePreset::extract(&mut draft.rules);
+        }
         self.parent = Some(parent);
         self.invalid_dns_endpoint = false;
     }
@@ -432,7 +443,7 @@ impl RoutingSettings {
                     .iter()
                     .find(|item| item.uuid == uuid)?;
                 self.draft = Some(RoutingProfileDraft::from_profile(profile));
-                None
+                (self.profile_parent() == SettingsPage::AntiDpi).then_some(SettingsPage::AntiDpi)
             }
             RoutingMutation::Remove => {
                 self.draft = None;
