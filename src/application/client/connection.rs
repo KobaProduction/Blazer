@@ -81,21 +81,14 @@ impl ClientApplication {
         mode: ConnectionMode,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
-        let profile = self
-            .catalog
-            .profiles
-            .iter()
-            .find(|item| item.profile.profile_uuid == profile_uuid)
-            .ok_or(ClientError::ProfileNotFound)?;
+        let profile = Self::catalog_profile(&self.catalog, profile_uuid)?;
         let routing = self.catalog.routing.for_profile(profile);
         cancel.check()?;
-        self.services.engine.start_with_routing(
-            mode,
-            &profile.profile,
-            self.catalog.settings.local_proxy_port,
-            routing.as_ref(),
-            cancel,
-        )?;
+        let target = crate::client::RoutedProfile::new(&profile.profile, routing.as_ref());
+        let port = self.catalog.settings.local_proxy_port;
+        self.services
+            .engine
+            .start_with_routing(mode, target, port, cancel)?;
         self.active = Some(ActiveConnection {
             settings_revision: 0,
             update_error: None,

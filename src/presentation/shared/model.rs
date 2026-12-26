@@ -5,8 +5,7 @@ use std::borrow::Cow;
 use crate::localization::{self, Key, Locale, text};
 use crate::session::{
     ClientError, ClientSnapshot, ConnectionMode, ConnectionStatus, Language, ModeCapabilities,
-    ProbeSettings, ProfileSummary, ProfileUnavailableReason, Secret, TelemetryBearerChange,
-    TelemetryMode, UnavailableProfile,
+    ProfileSummary, ProfileUnavailableReason, UnavailableProfile,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,76 +14,8 @@ pub enum Removal {
     Profile(String),
 }
 
-pub enum Intent {
-    Connect(ConnectionMode),
-    Disconnect,
-    ChangeMode(ConnectionMode),
-    SetLocalProxyPort(u16),
-    SetNetworkOptions(crate::session::NetworkOptions),
-    SetProbeSettings(ProbeSettings),
-    SetSubscriptionHwid(bool),
-    SetSubscriptionUserAgent(Option<Secret>),
-    SetTelemetrySettings {
-        mode: TelemetryMode,
-        endpoint: String,
-        bearer: TelemetryBearerChange,
-    },
-    ChangeLanguage(Language),
-    SelectProfile(String),
-    ProbeProfile(String),
-    ProbeProfiles(Option<String>),
-    SaveRoutingProfile {
-        uuid: Option<String>,
-        profile: crate::session::RoutingInput,
-    },
-    RemoveRoutingProfile {
-        profile_uuid: String,
-    },
-    SetRoutingAssignment {
-        subscription_uuid: Option<String>,
-        assignment: crate::session::RoutingAssignment,
-    },
-    SetDnsPolicy {
-        profile_uuid: String,
-        policy: crate::session::DnsPolicy,
-    },
-    SaveRuntime,
-    RollbackRuntime,
-    RevertRuntime,
-    ReconnectRouting(crate::session::RoutingReconnect),
-    ImportProfiles {
-        title: String,
-        text: String,
-    },
-    RenameProfile {
-        profile_uuid: String,
-        title: String,
-    },
-    UpdateProfile {
-        profile_uuid: String,
-        text: Secret,
-        title: Option<String>,
-    },
-    SaveSubscription {
-        subscription_uuid: Option<String>,
-        title: String,
-        url: String,
-    },
-    RefreshSubscription(String),
-    SetFallback {
-        subscription_uuid: String,
-        url: Option<String>,
-    },
-    ApproveProviderChange {
-        subscription_uuid: String,
-        nonce: String,
-    },
-    RejectProviderChange {
-        subscription_uuid: String,
-        nonce: String,
-    },
-    ConfirmRemoval(Removal),
-}
+mod intent;
+pub use intent::Intent;
 
 pub fn unavailable_profile_name(locale: Locale, profile: &UnavailableProfile) -> &str {
     if profile.name.is_empty() {
@@ -203,20 +134,7 @@ impl ErrorNotice {
                 self.text_with_code(locale, self.key())
             }
             Self::Client(ClientError::TunConflict(conflict)) => {
-                let name = conflict.name();
-                let description = conflict.description();
-                let adapter = match (
-                    name.is_empty(),
-                    description.is_empty() || name == description,
-                ) {
-                    (true, _) => description.to_owned(),
-                    (false, true) => name.to_owned(),
-                    (false, false) => format!("{name} ({description})"),
-                };
-                Cow::Owned(
-                    localization::format(locale, Key::TunConflict, &[("adapter", &adapter)])
-                        .unwrap_or_else(|_| text(locale, Key::TunPreflightUnavailable).to_owned()),
-                )
+                conflict_text(locale, conflict.name(), conflict.description())
             }
             _ => Cow::Borrowed(text(locale, self.key())),
         }
@@ -240,50 +158,86 @@ impl ErrorNotice {
     }
 }
 
-pub fn error_key(error: ClientError) -> Key {
-    match error {
-        ClientError::InvalidInput | ClientError::InvalidUrl => Key::InvalidInput,
-        ClientError::UnsupportedFormat | ClientError::InvalidSubscription => Key::ParseFailed,
-        ClientError::UnsupportedFeature | ClientError::UnsupportedMode => Key::Unsupported,
-        ClientError::UnsupportedXhttpUploadMethod => Key::ProfileUnsupportedXhttpUploadMethod,
-        ClientError::ProbeConnectionNotReusable => Key::ProbeConnectionNotReusable,
-        ClientError::ProbeIcmpUnsupported => Key::ProbeIcmpUnsupported,
-        ClientError::ProbeIcmpRequiresTun => Key::ProbeIcmpRequiresTun,
-        ClientError::PayloadTooLarge => Key::InputTooLarge,
-        ClientError::Network => Key::DownloadFailed,
-        ClientError::SubscriptionHttp(_) => Key::SubscriptionHttpFailed,
-        ClientError::TelemetryEndpointUnavailable => Key::TelemetryEndpointUnavailable,
-        ClientError::Timeout => Key::NetworkTimeout,
-        ClientError::Tls => Key::TlsFailed,
-        ClientError::StorageUnavailable => Key::StorageUnavailable,
-        ClientError::StorageCorrupt => Key::StorageCorrupt,
-        ClientError::StorageWrite => Key::StoreFailed,
-        ClientError::NoProfileSelected => Key::ProfileRequired,
-        ClientError::ProfileNotFound => Key::ProfileMissing,
-        ClientError::RoutingProfileMissing => Key::RoutingProfileMissing,
-        ClientError::RoutingProfileAssigned => Key::RoutingProfileAssigned,
-        ClientError::SubscriptionNotFound => Key::SubscriptionMissing,
-        ClientError::EngineNotFound => Key::EngineUnavailable,
-        ClientError::EngineInvalid => Key::EngineInvalid,
-        ClientError::EngineUntrusted => Key::EngineUntrusted,
-        ClientError::EngineStart => Key::EngineFailed,
-        ClientError::SystemProxyUnavailable => Key::SystemProxyUnavailable,
-        ClientError::SystemProxyRestoreFailed => Key::SystemProxyRestoreFailed,
-        ClientError::TunConflict(_) => Key::TunConflict,
-        ClientError::TunPreflightUnavailable => Key::TunPreflightUnavailable,
-        ClientError::TunServiceUnavailable => Key::TunServiceUnavailable,
-        ClientError::LinuxTunUnavailable => Key::LinuxTunUnavailable,
-        ClientError::EngineReadiness => Key::EngineReadiness,
-        ClientError::EngineStopped => Key::EngineStopped,
-        ClientError::Cancelled => Key::Cancelled,
-        ClientError::DisconnectFirst => Key::DisconnectFirst,
-        ClientError::ShutdownTimeout => Key::ShutdownTimeout,
-    }
+fn conflict_text(locale: Locale, name: &str, description: &str) -> Cow<'static, str> {
+    let adapter = match (
+        name.is_empty(),
+        description.is_empty() || name == description,
+    ) {
+        (true, _) => description.to_owned(),
+        (false, true) => name.to_owned(),
+        (false, false) => format!("{name} ({description})"),
+    };
+    Cow::Owned(
+        localization::format(locale, Key::TunConflict, &[("adapter", &adapter)])
+            .unwrap_or_else(|_| text(locale, Key::TunPreflightUnavailable).to_owned()),
+    )
+}
+
+macro_rules! error_keys {
+    ($($same:ident),* ; $($pattern:pat => $key:ident,)*) => {
+        pub fn error_key(error: ClientError) -> Key {
+            match error {
+                $(ClientError::$same => Key::$same,)*
+                $($pattern => Key::$key,)*
+            }
+        }
+    };
+}
+
+error_keys! {
+    ProbeConnectionNotReusable,
+    ProbeIcmpUnsupported,
+    ProbeIcmpRequiresTun,
+    TelemetryEndpointUnavailable,
+    StorageUnavailable,
+    StorageCorrupt,
+    RoutingProfileMissing,
+    RoutingProfileAssigned,
+    EngineInvalid,
+    EngineUntrusted,
+    SystemProxyUnavailable,
+    SystemProxyRestoreFailed,
+    TunPreflightUnavailable,
+    TunServiceUnavailable,
+    LinuxTunUnavailable,
+    EngineReadiness,
+    EngineStopped,
+    Cancelled,
+    DisconnectFirst,
+    ShutdownTimeout;
+    ClientError::InvalidInput | ClientError::InvalidUrl => InvalidInput,
+    ClientError::UnsupportedFormat | ClientError::InvalidSubscription => ParseFailed,
+    ClientError::UnsupportedFeature | ClientError::UnsupportedMode => Unsupported,
+    ClientError::UnsupportedXhttpUploadMethod => ProfileUnsupportedXhttpUploadMethod,
+    ClientError::PayloadTooLarge => InputTooLarge,
+    ClientError::Network => DownloadFailed,
+    ClientError::SubscriptionHttp(_) => SubscriptionHttpFailed,
+    ClientError::Timeout => NetworkTimeout,
+    ClientError::Tls => TlsFailed,
+    ClientError::StorageWrite => StoreFailed,
+    ClientError::NoProfileSelected => ProfileRequired,
+    ClientError::ProfileNotFound => ProfileMissing,
+    ClientError::SubscriptionNotFound => SubscriptionMissing,
+    ClientError::EngineNotFound => EngineUnavailable,
+    ClientError::EngineStart => EngineFailed,
+    ClientError::TunConflict(_) => TunConflict,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_conflict_message(error: ErrorNotice, locale: Locale, recovery: &str) {
+        let message = error.text(locale);
+        assert!(message.contains("AmneziaVPN (WireGuard Tunnel)"));
+        assert!(message.contains(recovery));
+        assert!(!message.contains("{adapter}"));
+        assert!(
+            error
+                .text_with_code(locale, error.key())
+                .contains("AmneziaVPN")
+        );
+    }
 
     #[test]
     fn tun_conflict_names_the_adapter_and_explains_recovery_in_both_locales() {
@@ -298,15 +252,7 @@ mod tests {
             (Locale::Russian, "Отключите другой VPN"),
             (Locale::English, "Disconnect the other VPN"),
         ] {
-            let message = error.text(locale);
-            assert!(message.contains("AmneziaVPN (WireGuard Tunnel)"));
-            assert!(message.contains(recovery));
-            assert!(!message.contains("{adapter}"));
-            assert!(
-                error
-                    .text_with_code(locale, error.key())
-                    .contains("AmneziaVPN")
-            );
+            assert_conflict_message(error, locale, recovery);
         }
         assert_eq!(error.key(), Key::TunConflict);
         assert_eq!(
@@ -315,9 +261,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hidden_details_apply_only_to_profiles_from_the_provider_subscription() {
-        let snapshot = ClientSnapshot {
+    fn hidden_provider_snapshot() -> ClientSnapshot {
+        ClientSnapshot {
             provider_subscriptions: vec![crate::session::ProviderSubscriptionSummary {
                 subscription_uuid: "hidden".to_owned(),
                 raw_config_hidden: true,
@@ -329,7 +274,12 @@ mod tests {
                 display: Default::default(),
             }],
             ..ClientSnapshot::default()
-        };
+        }
+    }
+
+    #[test]
+    fn hidden_details_apply_only_to_profiles_from_the_provider_subscription() {
+        let snapshot = hidden_provider_snapshot();
         let mut profile = ProfileSummary {
             profile_uuid: "server".to_owned(),
             name: "Server".to_owned(),
@@ -345,28 +295,18 @@ mod tests {
         assert!(!profile_details_hidden(&snapshot, &profile));
     }
 
-    #[test]
-    fn primary_action_is_truthful_for_pending_and_proxy_states() {
-        let mut snapshot = ClientSnapshot {
+    fn local_proxy_snapshot() -> ClientSnapshot {
+        ClientSnapshot {
             busy: false,
             mode_capabilities: ModeCapabilities {
                 local_proxy: true,
                 ..ModeCapabilities::default()
             },
             ..ClientSnapshot::default()
-        };
-        assert!(matches!(
-            primary_action(&snapshot, false),
-            (Key::Connect, None)
-        ));
-        snapshot.selected_profile_uuid = Some("profile".to_owned());
-        assert!(matches!(
-            primary_action(&snapshot, false),
-            (
-                Key::Connect,
-                Some(Intent::Connect(ConnectionMode::LocalProxy))
-            )
-        ));
+        }
+    }
+
+    fn assert_proxy_transitions(mut snapshot: ClientSnapshot) {
         snapshot.connection = ConnectionStatus::Connecting;
         snapshot.busy = true;
         assert!(matches!(
@@ -384,6 +324,24 @@ mod tests {
             primary_action(&snapshot, false),
             (Key::Disconnecting, None)
         ));
+    }
+
+    #[test]
+    fn primary_action_is_truthful_for_pending_and_proxy_states() {
+        let mut snapshot = local_proxy_snapshot();
+        assert!(matches!(
+            primary_action(&snapshot, false),
+            (Key::Connect, None)
+        ));
+        snapshot.selected_profile_uuid = Some("profile".to_owned());
+        assert!(matches!(
+            primary_action(&snapshot, false),
+            (
+                Key::Connect,
+                Some(Intent::Connect(ConnectionMode::LocalProxy))
+            )
+        ));
+        assert_proxy_transitions(snapshot);
     }
 
     #[test]

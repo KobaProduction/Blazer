@@ -54,13 +54,7 @@ pub fn run_cli(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     }
     let mut runtime = None;
     client_cli::launch(arguments, |notify| {
-        let mut options = ClientCoreOptions::default();
-        if let Some(path) = std::env::var_os("BLAZER_DATA_DIR") {
-            options.data_dir = path.into();
-        }
-        if let Some(path) = std::env::var_os("BLAZER_BLAZECORE_PATH") {
-            options.engine_path = path.into();
-        }
+        let options = cli_options();
         let engine_present = options.engine_path.is_file();
         let directory = options.data_dir.clone();
         let client = ClientHandle::spawn(options)?;
@@ -68,6 +62,17 @@ pub fn run_cli(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         client.set_notifier(notify);
         Ok((client, engine_present))
     })
+}
+
+fn cli_options() -> ClientCoreOptions {
+    let mut options = ClientCoreOptions::default();
+    if let Some(path) = std::env::var_os("BLAZER_DATA_DIR") {
+        options.data_dir = path.into();
+    }
+    if let Some(path) = std::env::var_os("BLAZER_BLAZECORE_PATH") {
+        options.engine_path = path.into();
+    }
+    options
 }
 
 fn open_window(
@@ -78,25 +83,12 @@ fn open_window(
     let data_dir = client_options.data_dir.clone();
     let client = ClientHandle::spawn(client_options).map_err(|error| {
         let detail = localization::text(Locale::Russian, error_key(error));
-        if launched_with_import {
-            rfd::MessageDialog::new()
-                .set_title(localization::text(Locale::Russian, Key::AppName))
-                .set_description(detail)
-                .set_level(rfd::MessageLevel::Error)
-                .show();
-        }
-        eframe::Error::AppCreation(std::io::Error::other(detail).into())
+        startup_error(detail, launched_with_import)
     })?;
     let _runtime = runtime_pipe::Server::start(&data_dir, client.runtime_control()).ok();
-    let options = eframe::NativeOptions {
-        persistence_path: Some(data_dir.join("window.ron")),
-        persist_window: false,
-        window_builder: Some(Box::new(crate::window_state::restore_viewport)),
-        ..native_options()
-    };
     eframe::run_native(
         localization::text(Locale::Russian, Key::AppName),
-        options,
+        window_options(&data_dir),
         Box::new(move |creation| {
             crate::set_taskbar_icon(creation);
             imports.attach(&creation.egui_ctx);
@@ -108,6 +100,26 @@ fn open_window(
             ))
         }),
     )
+}
+
+fn startup_error(detail: &str, launched_with_import: bool) -> eframe::Error {
+    if launched_with_import {
+        rfd::MessageDialog::new()
+            .set_title(localization::text(Locale::Russian, Key::AppName))
+            .set_description(detail)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+    eframe::Error::AppCreation(std::io::Error::other(detail.to_owned()).into())
+}
+
+fn window_options(data_dir: &std::path::Path) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        persistence_path: Some(data_dir.join("window.ron")),
+        persist_window: false,
+        window_builder: Some(Box::new(crate::window_state::restore_viewport)),
+        ..native_options()
+    }
 }
 
 pub(super) fn restore_import_window(context: &egui::Context, screen_capture: bool) {
@@ -178,18 +190,20 @@ mod tests {
             if closing {
                 viewport.events.push(egui::ViewportEvent::Close);
             }
-            let context = egui::Context::default();
-            let output =
-                context.run_logic(&input, |context| restore_import_window(context, capture));
-            let restores_window = output
-                .viewport_commands
-                .values()
-                .flatten()
-                .any(|command| matches!(command, egui::ViewportCommand::Minimized(false)));
+            let restores_window = restores_import_window(input, capture);
             assert_eq!(
                 restores_window, restore,
                 "minimized={minimized}, capture={capture}, closing={closing}"
             );
         }
+    }
+    fn restores_import_window(input: egui::RawInput, capture: bool) -> bool {
+        let context = egui::Context::default();
+        let output = context.run_logic(&input, |context| restore_import_window(context, capture));
+        output
+            .viewport_commands
+            .values()
+            .flatten()
+            .any(|command| matches!(command, egui::ViewportCommand::Minimized(false)))
     }
 }

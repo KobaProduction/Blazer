@@ -33,14 +33,17 @@ impl<'a> Input<'a> {
                 (parse_bound(min)?, parse_bound(max)?)
             }
         };
-        if max > i32::MAX as u32 {
-            return Err(ClientError::UnsupportedFeature);
-        }
-        if min > max {
-            return Err(ClientError::InvalidSubscription);
-        }
-        Ok((min, max))
+        validate_bounds(min, max)
     }
+}
+fn validate_bounds(min: u32, max: u32) -> Result<(u32, u32), ClientError> {
+    if max > i32::MAX as u32 {
+        return Err(ClientError::UnsupportedFeature);
+    }
+    if min > max {
+        return Err(ClientError::InvalidSubscription);
+    }
+    Ok((min, max))
 }
 
 fn parse_bound(value: &str) -> Result<u32, ClientError> {

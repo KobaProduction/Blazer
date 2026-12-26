@@ -59,68 +59,70 @@ fn checked_mutation_advances_only_on_exact_applied_generation() {
 }
 
 #[test]
-fn conflicted_or_uncertain_ack_never_resubmits() {
+fn uncertain_ack_never_resubmits() {
     let oversized = format!(
         r#"{{"status":"applied","generation":8,"extra":"{}"}}"#,
         "x".repeat(MAX_MESSAGE_BYTES)
     );
-    for (reply, failure) in [
-        (None, Failure::Unknown),
-        (Some(r#"{"status":"unknown"}"#), Failure::Unknown),
-        (Some(r#"{"status":"starting"}"#), Failure::Unknown),
-        (Some(r#"{"status":"not_running"}"#), Failure::Unknown),
-        (Some(r#"{"status":"applied"}"#), Failure::Unknown),
-        (
-            Some(r#"{"status":"valid","generation":7}"#),
-            Failure::Unknown,
-        ),
-        (
-            Some(r#"{"status":"applied","generation":7,"generation":8}"#),
-            Failure::Unknown,
-        ),
-        (
-            Some(r#"{"status":"unknown","status":"applied","generation":8}"#),
-            Failure::Unknown,
-        ),
-        (Some(oversized.as_str()), Failure::Unknown),
-        (
-            Some(r#"{"status":"stale","generation":12}"#),
-            Failure::Conflict,
-        ),
-        (
-            Some(r#"{"status":"applied","generation":9}"#),
-            Failure::Conflict,
-        ),
-        (
-            Some(r#"{"status":"unchanged","generation":8}"#),
-            Failure::Conflict,
-        ),
-        (
-            Some(r#"{"status":"rejected","generation":8}"#),
-            Failure::Conflict,
-        ),
+    for reply in [
+        None,
+        Some(r#"{"status":"unknown"}"#),
+        Some(r#"{"status":"starting"}"#),
+        Some(r#"{"status":"not_running"}"#),
+        Some(r#"{"status":"applied"}"#),
+        Some(r#"{"status":"valid","generation":7}"#),
+        Some(r#"{"status":"applied","generation":7,"generation":8}"#),
+        Some(r#"{"status":"unknown","status":"applied","generation":8}"#),
+        Some(oversized.as_str()),
     ] {
-        let mut revision = live();
-        assert_eq!(
-            revision.apply(FlowPolicy::Drain, changes(), |body| {
-                assert_eq!(generation(body), 7);
-                reply.map(String::from)
-            }),
-            Err(failure.clone()),
-            "{reply:?}"
-        );
-        assert_eq!(
-            revision.apply(FlowPolicy::Drain, changes(), |_| panic!(
-                "uncertain session must not submit another edit"
-            )),
-            Err(failure)
-        );
+        check_uncertain(reply, Failure::Unknown);
     }
+}
+
+#[test]
+fn conflicted_ack_never_resubmits() {
+    for reply in [
+        Some(r#"{"status":"stale","generation":12}"#),
+        Some(r#"{"status":"applied","generation":9}"#),
+        Some(r#"{"status":"unchanged","generation":8}"#),
+        Some(r#"{"status":"rejected","generation":8}"#),
+    ] {
+        check_uncertain(reply, Failure::Conflict);
+    }
+}
+fn check_uncertain(reply: Option<&str>, failure: Failure) {
+    let mut revision = live();
+    assert_eq!(
+        revision.apply(FlowPolicy::Drain, changes(), |body| {
+            assert_eq!(generation(body), 7);
+            reply.map(String::from)
+        }),
+        Err(failure.clone()),
+        "{reply:?}"
+    );
+    assert_eq!(
+        revision.apply(FlowPolicy::Drain, changes(), |_| panic!(
+            "uncertain session must not submit another edit"
+        )),
+        Err(failure)
+    );
 }
 
 #[test]
 fn known_no_effect_results_leave_the_checked_revision_intact() {
     let mut revision = live();
+    check_limits(&mut revision);
+    check_rejected(&mut revision);
+    check_restart(&mut revision);
+    assert_eq!(
+        revision.apply(FlowPolicy::Drain, changes(), |body| {
+            assert_eq!(generation(body), 7);
+            Some(r#"{"status":"applied","generation":8}"#.into())
+        }),
+        Ok(())
+    );
+}
+fn check_limits(revision: &mut Revision) {
     assert_eq!(
         revision.apply(FlowPolicy::Drain, vec![Value::Null; 257], |_| panic!(
             "oversized edit count reached Core"
@@ -135,6 +137,8 @@ fn known_no_effect_results_leave_the_checked_revision_intact() {
         ),
         Err(Failure::Rejected)
     );
+}
+fn check_rejected(revision: &mut Revision) {
     for reply in [
         r#"{"status":"busy"}"#,
         r#"{"status":"invalid"}"#,
@@ -149,18 +153,13 @@ fn known_no_effect_results_leave_the_checked_revision_intact() {
             Err(Failure::Rejected)
         );
     }
+}
+fn check_restart(revision: &mut Revision) {
     assert_eq!(
         revision.apply(FlowPolicy::Drain, changes(), |body| {
             assert_eq!(generation(body), 7);
             Some(r#"{"status":"restart_required","generation":7,"fields":["/inbounds","plain","/\n"]}"#.into())
         }),
         Err(Failure::RestartRequired(vec!["/inbounds".into()]))
-    );
-    assert_eq!(
-        revision.apply(FlowPolicy::Drain, changes(), |body| {
-            assert_eq!(generation(body), 7);
-            Some(r#"{"status":"applied","generation":8}"#.into())
-        }),
-        Ok(())
     );
 }

@@ -16,6 +16,15 @@ mod platform {
         process: Process,
     }
 
+    fn configure_environment(command: &mut Launch) {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            let path = Path::new(&system_root).join("System32");
+            command
+                .env_clear()
+                .env("SystemRoot", system_root)
+                .env("PATH", path);
+        }
+    }
     impl RuntimeProcess {
         pub(in crate::client_engine) fn spawn(
             directory: &Path,
@@ -34,13 +43,7 @@ mod platform {
                 .stdin(&null)
                 .stdout(&writer)
                 .stderr(&null);
-            if let Some(system_root) = std::env::var_os("SystemRoot") {
-                let path = Path::new(&system_root).join("System32");
-                command
-                    .env_clear()
-                    .env("SystemRoot", system_root)
-                    .env("PATH", path);
-            }
+            configure_environment(&mut command);
             let process = command.spawn_in_job(&job)?;
             Ok((Self { job, process }, File::from(stdout)))
         }

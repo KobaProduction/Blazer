@@ -22,37 +22,31 @@ pub(super) struct SystemProxyGuard {
 impl SystemProxyGuard {
     pub(super) fn start(address: SocketAddr, cancel: &Cancellation) -> Result<Self, ClientError> {
         cancel.check()?;
-        let executable =
-            std::env::current_exe().map_err(|_| ClientError::SystemProxyUnavailable)?;
-        let mut child = super::private::hidden_command(&executable)
-            .arg("--system-proxy-guard")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| ClientError::SystemProxyUnavailable)?;
+        let mut child =
+            spawn_guard(Stdio::piped()).map_err(|_| ClientError::SystemProxyUnavailable)?;
         let stdout = child
             .stdout
             .take()
             .ok_or(ClientError::SystemProxyUnavailable)?;
         let mut guard = Self { child };
         let ready = read_ready(stdout)?;
-        writeln!(
-            guard
-                .child
-                .stdin
-                .as_mut()
-                .ok_or(ClientError::SystemProxyUnavailable)?,
-            "{address}"
-        )
-        .map_err(|_| ClientError::SystemProxyUnavailable)?;
+        guard.send_address(address)?;
         if let Err(error) = wait_ready(ready, cancel) {
             guard.stop()?;
             return Err(error);
         }
         Ok(guard)
     }
-
+    fn send_address(&mut self, address: SocketAddr) -> Result<(), ClientError> {
+        writeln!(
+            self.child
+                .stdin
+                .as_mut()
+                .ok_or(ClientError::SystemProxyUnavailable)?,
+            "{address}"
+        )
+        .map_err(|_| ClientError::SystemProxyUnavailable)
+    }
     pub(super) fn is_running(&mut self) -> Result<bool, ClientError> {
         self.child
             .try_wait()
@@ -152,18 +146,20 @@ fn parse_address(command: &str) -> Result<SocketAddr, ClientError> {
     }
     Ok(address)
 }
-
+fn spawn_guard(stdout: Stdio) -> io::Result<Child> {
+    let executable = std::env::current_exe()?;
+    super::private::hidden_command(&executable)
+        .arg("--system-proxy-guard")
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+}
 /// Recover a durable lease abandoned by a terminated guardian. An active
 /// guardian holds the mutex and is left untouched, including from another UI.
 pub fn recover_system_proxy() -> Result<(), ClientError> {
-    let executable = std::env::current_exe().map_err(|_| ClientError::SystemProxyRestoreFailed)?;
-    let mut child = super::private::hidden_command(&executable)
-        .arg("--system-proxy-guard")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ClientError::SystemProxyRestoreFailed)?;
+    let mut child =
+        spawn_guard(Stdio::null()).map_err(|_| ClientError::SystemProxyRestoreFailed)?;
     if let Some(mut input) = child.stdin.take() {
         input
             .write_all(b"recover\n")

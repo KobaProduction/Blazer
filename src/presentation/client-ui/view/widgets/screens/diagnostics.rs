@@ -108,14 +108,12 @@ impl ViewFrame<'_> {
     pub(super) fn logs(&self, ui: &mut egui::Ui) {
         let tab_id = egui::Id::unique("diagnostics-log-tab");
         let report_id = egui::Id::unique("diagnostics-report");
-        let mut selected = ui
-            .ctx()
-            .data_mut(|data| data.get_temp::<LogTab>(tab_id))
-            .unwrap_or_default();
-        let mut report_open = ui
-            .ctx()
-            .data_mut(|data| data.get_temp::<bool>(report_id))
-            .unwrap_or_default();
+        let (mut selected, mut report_open) = ui.ctx().data_mut(|data| {
+            (
+                data.get_temp::<LogTab>(tab_id).unwrap_or_default(),
+                data.get_temp::<bool>(report_id).unwrap_or_default(),
+            )
+        });
         report_open |= ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::R));
         self.log_toolbar(ui, &mut selected, &mut report_open);
         ui.add_space(6.0);
@@ -133,42 +131,50 @@ impl ViewFrame<'_> {
 
     fn log_toolbar(&self, ui: &mut egui::Ui, selected: &mut LogTab, report_open: &mut bool) {
         ui.horizontal(|ui| {
-            let tabs_width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x).max(0.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("diagnostics-log-tabs")
-                .max_width(tabs_width)
-                .min_scrolled_width(0.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for tab in LogTab::ALL {
-                            self.log_tab(ui, selected, tab);
-                        }
-                    });
-                });
+            self.log_tabs(ui, selected);
             let label = self.tr(Key::LogActions);
             let (response, _) = egui::containers::menu::MenuButton::from_button(more_button(32.0))
                 .ui(ui, |ui| {
-                    let log = self.log_text(Some(*selected));
-                    let has_events = !log.is_empty();
-                    if ui
-                        .add_enabled(has_events, egui::Button::new(self.tr(Key::LogCopy)))
-                        .on_disabled_hover_text(self.tr(Key::LogEmpty))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(log);
-                        ui.close();
-                    }
-                    if ui.button(self.tr(Key::LogReport)).clicked() {
-                        *report_open = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(self.tr(Key::DiagnosticsPrivacy));
+                    self.log_actions(ui, *selected, report_open);
                 });
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
             response.on_hover_text(label);
         });
+    }
+
+    fn log_tabs(&self, ui: &mut egui::Ui, selected: &mut LogTab) {
+        let tabs_width = (ui.available_width() - 36.0 - ui.spacing().item_spacing.x).max(0.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("diagnostics-log-tabs")
+            .max_width(tabs_width)
+            .min_scrolled_width(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in LogTab::ALL {
+                        self.log_tab(ui, selected, tab);
+                    }
+                });
+            });
+    }
+
+    fn log_actions(&self, ui: &mut egui::Ui, selected: LogTab, report_open: &mut bool) {
+        let log = self.log_text(Some(selected));
+        let has_events = !log.is_empty();
+        if ui
+            .add_enabled(has_events, egui::Button::new(self.tr(Key::LogCopy)))
+            .on_disabled_hover_text(self.tr(Key::LogEmpty))
+            .clicked()
+        {
+            ui.ctx().copy_text(log);
+            ui.close();
+        }
+        if ui.button(self.tr(Key::LogReport)).clicked() {
+            *report_open = true;
+            ui.close();
+        }
+        ui.separator();
+        ui.label(self.tr(Key::DiagnosticsPrivacy));
     }
 
     fn log_tab(&self, ui: &mut egui::Ui, selected: &mut LogTab, tab: LogTab) {
@@ -203,23 +209,27 @@ impl ViewFrame<'_> {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        let text = self.log_text(Some(tab));
-                        if text.is_empty() {
-                            ui.weak(self.tr(Key::LogEmpty));
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(ui.visuals().strong_text_color()),
-                                )
-                                .extend()
-                                .selectable(true),
-                            );
-                        }
+                        self.log_body(ui, tab);
                     });
             });
+    }
+
+    fn log_body(&self, ui: &mut egui::Ui, tab: LogTab) {
+        let text = self.log_text(Some(tab));
+        if text.is_empty() {
+            ui.weak(self.tr(Key::LogEmpty));
+        } else {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .monospace()
+                        .size(12.0)
+                        .color(ui.visuals().strong_text_color()),
+                )
+                .extend()
+                .selectable(true),
+            );
+        }
     }
 
     fn log_text(&self, tab: Option<LogTab>) -> String {
@@ -238,13 +248,7 @@ impl ViewFrame<'_> {
                 _ => self.tr(message).into(),
             };
             if self.view.preview {
-                let seconds = sequence.min(599);
-                let _ = write!(
-                    text,
-                    "2026-11-11  12:{:02}:{:02}  ",
-                    seconds / 60,
-                    seconds % 60
-                );
+                write_preview_time(&mut text, sequence);
             }
             let _ = writeln!(text, "#{sequence:03}  [{category}]  {message}");
         }
@@ -255,84 +259,116 @@ impl ViewFrame<'_> {
         egui::Modal::new(id)
             .frame(egui::Frame::popup(ui.style()).inner_margin(self.layout.content_inset()))
             .show(ui.ctx(), |ui| {
-                let reserved = 2.0 * f32::from(self.layout.content_inset()) + 24.0;
-                ui.set_width(modal_content_width(ui, 650.0, reserved));
-                ui.spacing_mut().item_spacing.y = 10.0;
-                ui.heading(self.tr(Key::LogReport));
-                ui.weak(self.tr(Key::DiagnosticsPrivacy));
-                let version = self.message(Key::Version, &[("version", &self.version_label())]);
-                let count = self.message(
-                    Key::DiagnosticsCount,
-                    &[
-                        ("count", &self.snapshot.diagnostics.buffered.to_string()),
-                        ("dropped", &self.snapshot.diagnostics.dropped.to_string()),
-                    ],
-                );
-                ui.label(&version);
-                ui.label(&count);
-                let log = self.log_text(None);
-                egui::ScrollArea::both()
-                    .max_height((ui.ctx().content_rect().height() / 2.0).min(320.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if log.is_empty() {
-                            ui.weak(self.tr(Key::LogEmpty));
-                        } else {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&log).monospace()).extend(),
-                            );
-                        }
-                    });
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
-                        .min(CONNECTION_CONTROL_WIDTH);
-                    if ui
-                        .add(action_button(ui, self.tr(Key::Close), width))
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    if ui
-                        .add(action_button(ui, self.tr(Key::LogReportCopy), width))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(format!(
-                            "{}\n{version}\n{count}\n\n{log}",
-                            self.tr(Key::AppName)
-                        ));
-                    }
-                });
+                self.report_contents(ui);
             })
             .should_close()
     }
+    fn report_contents(&self, ui: &mut egui::Ui) {
+        let reserved = 2.0 * f32::from(self.layout.content_inset()) + 24.0;
+        ui.set_width(modal_content_width(ui, 650.0, reserved));
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.heading(self.tr(Key::LogReport));
+        ui.weak(self.tr(Key::DiagnosticsPrivacy));
+        let version = self.message(Key::Version, &[("version", &self.version_label())]);
+        let count = self.diagnostic_count();
+        ui.label(&version);
+        ui.label(&count);
+        let log = self.log_text(None);
+        self.report_log(ui, &log);
+        ui.separator();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.report_actions(ui, &version, &count, &log);
+        });
+    }
+
+    fn diagnostic_count(&self) -> String {
+        self.message(
+            Key::DiagnosticsCount,
+            &[
+                ("count", &self.snapshot.diagnostics.buffered.to_string()),
+                ("dropped", &self.snapshot.diagnostics.dropped.to_string()),
+            ],
+        )
+        .to_string()
+    }
+
+    fn report_log(&self, ui: &mut egui::Ui, log: &str) {
+        egui::ScrollArea::both()
+            .max_height((ui.ctx().content_rect().height() / 2.0).min(320.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if log.is_empty() {
+                    ui.weak(self.tr(Key::LogEmpty));
+                } else {
+                    ui.add(egui::Label::new(egui::RichText::new(log).monospace()).extend());
+                }
+            });
+    }
+
+    fn report_actions(&self, ui: &mut egui::Ui, version: &str, count: &str, log: &str) {
+        let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0)
+            .min(CONNECTION_CONTROL_WIDTH);
+        if ui
+            .add(action_button(ui, self.tr(Key::Close), width))
+            .clicked()
+        {
+            ui.close();
+        }
+        if ui
+            .add(action_button(ui, self.tr(Key::LogReportCopy), width))
+            .clicked()
+        {
+            ui.ctx().copy_text(format!(
+                "{}\n{version}\n{count}\n\n{log}",
+                self.tr(Key::AppName)
+            ));
+        }
+    }
+}
+
+fn write_preview_time(text: &mut String, sequence: u64) {
+    let seconds = sequence.min(599);
+    let _ = write!(
+        text,
+        "2026-11-11  12:{:02}:{:02}  ",
+        seconds / 60,
+        seconds % 60
+    );
 }
 
 fn event_labels(kind: ClientEventKind) -> (Key, Key) {
     let application = Key::LogCategoryApplication;
     let subscriptions = Key::LogCategorySubscriptions;
-    let profiles = Key::LogCategoryProfiles;
-    let connection = Key::LogCategoryConnection;
     match kind {
         ClientEventKind::Started => (application, Key::EventStarted),
         ClientEventKind::SubscriptionUpdated => (subscriptions, Key::EventSubscriptionUpdated),
         ClientEventKind::SubscriptionFallbackUsed => (subscriptions, Key::FallbackUsed),
-        ClientEventKind::SubscriptionFailed(error) => (subscriptions, error_key(error)),
+        ClientEventKind::SubscriptionFailed(error)
+        | ClientEventKind::SubscriptionSettingsFailed(error) => (subscriptions, error_key(error)),
         ClientEventKind::SubscriptionSettingsSaved => (subscriptions, Key::LogSettingsSaved),
-        ClientEventKind::SubscriptionSettingsFailed(error) => (subscriptions, error_key(error)),
         ClientEventKind::SubscriptionRemoved => (subscriptions, Key::EventSubscriptionRemoved),
-        ClientEventKind::ProfilesImported => (profiles, Key::EventProfilesImported),
-        ClientEventKind::ProfileUpdated => (profiles, Key::EventProfileUpdated),
-        ClientEventKind::ProfileSelected => (profiles, Key::EventProfileSelected),
-        ClientEventKind::ProfileRemoved => (profiles, Key::EventProfileRemoved),
-        ClientEventKind::ConnectionStarting => (connection, Key::Connecting),
-        ClientEventKind::Connected(mode) => (
+        other => runtime_labels(other),
+    }
+}
+
+fn runtime_labels(kind: ClientEventKind) -> (Key, Key) {
+    use ClientEventKind::*;
+    let profiles = Key::LogCategoryProfiles;
+    let connection = Key::LogCategoryConnection;
+    match kind {
+        ProfilesImported => (profiles, Key::EventProfilesImported),
+        ProfileUpdated => (profiles, Key::EventProfileUpdated),
+        ProfileSelected => (profiles, Key::EventProfileSelected),
+        ProfileRemoved => (profiles, Key::EventProfileRemoved),
+        ConnectionStarting => (connection, Key::Connecting),
+        Connected(mode) => (
             connection,
             state_key(ConnectionStatus::Connected, Some(mode)),
         ),
-        ClientEventKind::Disconnected => (connection, Key::Disconnected),
-        ClientEventKind::SettingsSaved => (Key::LogCategorySettings, Key::LogSettingsSaved),
-        ClientEventKind::Failed(error) => (Key::LogCategoryError, error_key(error)),
+        Disconnected => (connection, Key::Disconnected),
+        SettingsSaved => (Key::LogCategorySettings, Key::LogSettingsSaved),
+        Failed(error) => (Key::LogCategoryError, error_key(error)),
+        _ => unreachable!("application and subscription events handled by event_labels"),
     }
 }
 

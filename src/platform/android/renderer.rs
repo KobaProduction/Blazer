@@ -23,17 +23,56 @@ static ACTIVE_SURFACE: Mutex<Option<Arc<Surface>>> = Mutex::new(None);
 static NEXT_SURFACE: AtomicI64 = AtomicI64::new(1);
 static NEXT_QR_OPERATION: AtomicI64 = AtomicI64::new(1);
 
+jni::bind_java_type! {
+    Viewport => "com.kobaproduction.blazer.EguiNative$Viewport",
+    methods {
+        fn width() -> jint,
+        fn height() -> jint,
+        fn density() -> jfloat,
+    },
+}
+
+jni::bind_java_type! {
+    Pointer => "com.kobaproduction.blazer.EguiNative$Pointer",
+    methods {
+        fn id() -> jint,
+        fn x() -> jfloat,
+        fn y() -> jfloat,
+    },
+}
+
+jni::bind_java_type! {
+    KeyStroke => "com.kobaproduction.blazer.EguiNative$KeyStroke",
+    methods {
+        fn code() -> jint,
+        fn down() -> jboolean,
+        fn modifiers() -> jint,
+    },
+}
+
+jni::bind_java_type! {
+    QrRequest => "com.kobaproduction.blazer.EguiNative$QrRequest",
+    methods {
+        fn handle() -> jlong,
+        fn operation() -> jlong,
+    },
+}
+
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
     static extern fn create(update_revision: jint, github_updates: jboolean) -> jlong,
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    static extern fn render(handle: jlong, width: jint, height: jint, density: jfloat, now_nanos: jlong) -> [jbyte],
+    type_map = { Viewport => "com.kobaproduction.blazer.EguiNative$Viewport" },
+    name = "renderFrame",
+    static extern fn render(handle: jlong, viewport: Viewport, now_nanos: jlong) -> [jbyte],
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    static extern fn touch(handle: jlong, action: jint, pointer_id: jint, x: jfloat, y: jfloat),
+    type_map = { Pointer => "com.kobaproduction.blazer.EguiNative$Pointer" },
+    name = "pointerEvent",
+    static extern fn touch(handle: jlong, action: jint, pointer: Pointer),
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -41,7 +80,9 @@ const _: NativeMethod = native_method! {
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    static extern fn key(handle: jlong, keycode: jint, down: jboolean, meta_state: jint),
+    type_map = { KeyStroke => "com.kobaproduction.blazer.EguiNative$KeyStroke" },
+    name = "keyEvent",
+    static extern fn key(handle: jlong, stroke: KeyStroke),
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -58,8 +99,9 @@ const _: NativeMethod = native_method! {
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
-    name = "importedQr",
-    static extern fn imported_qr(handle: jlong, operation: jlong, status: jint, value: JString),
+    type_map = { QrRequest => "com.kobaproduction.blazer.EguiNative$QrRequest" },
+    name = "qrResult",
+    static extern fn imported_qr(request: QrRequest, status: jint, value: JString),
 };
 const _: NativeMethod = native_method! {
     java_type = "com.kobaproduction.blazer.EguiNative",
@@ -202,10 +244,23 @@ impl Surface {
         let context = egui::Context::default();
         let repaint = self.java.clone();
         context.set_request_repaint_callback(move |request| repaint.repaint(request.delay));
+        let host = self.ui_host();
+        let controller = Controller::new(self.client.clone(), self.dirty.clone());
+        let view = BlazerView::new(&context, controller, host);
+        Renderer {
+            context,
+            view,
+            input: input::InputState::default(),
+            ime_owner: None,
+            textures: textures::Textures::default(),
+        }
+    }
+
+    fn ui_host(&self) -> UiHost {
         let tunnel = self.java.clone();
         let qr = self.java.clone();
         let camera = self.java.clone();
-        let host = UiHost {
+        UiHost {
             request_tunnel_start: Some(Arc::new(move || tunnel.request_tunnel_start())),
             native_qr_picker: Some(Arc::new(move |title, send| {
                 qr.start_qr(send, Key::QrUnreadableImage, |operation| {
@@ -219,15 +274,6 @@ impl Surface {
             })),
             app_updates: updates::controls(self),
             ..UiHost::default()
-        };
-        let controller = Controller::new(self.client.clone(), self.dirty.clone());
-        let view = BlazerView::new(&context, controller, host);
-        Renderer {
-            context,
-            view,
-            input: input::InputState::default(),
-            textures: textures::Textures::default(),
-            ime_owner: None,
         }
     }
 
@@ -243,8 +289,8 @@ struct Renderer {
     context: egui::Context,
     view: BlazerView,
     input: input::InputState,
-    textures: textures::Textures,
     ime_owner: Option<egui::Id>,
+    textures: textures::Textures,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +323,14 @@ impl Renderer {
             self.textures.request_replay();
             return None;
         }
+        let keyboard = self.update_keyboard(&output);
+        let packet = packet::encode(&self.context, output, frame, keyboard);
+        if packet.is_none() {
+            self.textures.request_replay();
+        }
+        packet
+    }
+    fn update_keyboard(&mut self, output: &egui::FullOutput) -> packet::Keyboard {
         // Resizing for the IME can clip a focused text edit for a frame.
         // Only the same editor may keep the keyboard open across that gap.
         let focused = self.context.memory(|memory| memory.focused());
@@ -285,17 +339,10 @@ impl Renderer {
         } else if focused != self.ime_owner {
             self.ime_owner = None;
         }
-        let packet = packet::encode(
-            &self.context,
-            output,
-            frame,
-            self.ime_owner.is_some(),
-            self.input.take_paste_request(),
-        );
-        if packet.is_none() {
-            self.textures.request_replay();
+        packet::Keyboard {
+            keep_open: self.ime_owner.is_some(),
+            paste: self.input.take_paste_request(),
         }
-        packet
     }
 }
 
@@ -309,12 +356,7 @@ fn create(
         return Ok(0);
     };
     let handle = NEXT_SURFACE.fetch_add(1, Ordering::Relaxed);
-    let java = JavaUi {
-        handle,
-        vm: env.get_java_vm()?,
-        class: env.new_global_ref(&class)?,
-        pending_qr: Mutex::new(None),
-    };
+    let java = java_surface(env, &class, handle)?;
     let Ok(mut active) = ACTIVE_SURFACE.lock() else {
         return Ok(0);
     };
@@ -328,6 +370,19 @@ fn create(
         github_updates,
     }));
     Ok(handle)
+}
+
+fn java_surface(
+    env: &mut Env<'_>,
+    class: &JClass<'_>,
+    handle: jlong,
+) -> jni::errors::Result<JavaUi> {
+    Ok(JavaUi {
+        handle,
+        vm: env.get_java_vm()?,
+        class: env.new_global_ref(class)?,
+        pending_qr: Mutex::new(None),
+    })
 }
 
 fn current_surface(handle: jlong) -> Option<Arc<Surface>> {
@@ -351,14 +406,17 @@ fn render<'local>(
     env: &mut Env<'local>,
     _: JClass<'local>,
     handle: jlong,
-    width: jint,
-    height: jint,
-    density: jfloat,
+    viewport: Viewport<'local>,
     now_nanos: jlong,
 ) -> jni::errors::Result<JByteArray<'local>> {
-    let data = Frame::new(width, height, density, now_nanos)
-        .zip(current_surface(handle))
-        .and_then(|(frame, surface)| surface.render(frame));
+    let data = Frame::new(
+        viewport.width(env)?,
+        viewport.height(env)?,
+        viewport.density(env)?,
+        now_nanos,
+    )
+    .zip(current_surface(handle))
+    .and_then(|(frame, surface)| surface.render(frame));
     data.map_or_else(
         || Ok(JByteArray::null()),
         |data| env.byte_array_from_slice(&data),
@@ -386,141 +444,5 @@ fn destroy(_: &mut Env<'_>, _: JClass<'_>, handle: jlong) -> jni::errors::Result
     Ok(())
 }
 
-fn push(handle: jlong, event: InputEvent) {
-    if let Some(surface) = current_surface(handle)
-        && let Ok(mut input) = surface.input.lock()
-    {
-        input.push(event);
-    }
-}
-
-fn touch(
-    _: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    action: jint,
-    pointer_id: jint,
-    x: jfloat,
-    y: jfloat,
-) -> jni::errors::Result<()> {
-    if let Some(event) = input::touch(action, pointer_id, x, y) {
-        push(handle, event);
-    }
-    Ok(())
-}
-
-fn key(
-    _: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    code: jint,
-    down: jboolean,
-    meta: jint,
-) -> jni::errors::Result<()> {
-    push(handle, InputEvent::Key { code, down, meta });
-    Ok(())
-}
-
-fn text(
-    env: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    value: JString<'_>,
-) -> jni::errors::Result<()> {
-    push_text(env, handle, &value, egui::Event::Text)
-}
-
-fn paste(
-    env: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    value: JString<'_>,
-) -> jni::errors::Result<()> {
-    push_text(env, handle, &value, egui::Event::Paste)
-}
-
-fn ime(
-    env: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    phase: jint,
-    value: JString<'_>,
-) -> jni::errors::Result<()> {
-    match phase {
-        1 => push_text(env, handle, &value, preedit),
-        2 => push_text(env, handle, &value, |text| {
-            egui::Event::Ime(egui::ImeEvent::Commit(text))
-        }),
-        3 => {
-            push(handle, InputEvent::Egui(preedit(String::new())));
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn preedit(text: String) -> egui::Event {
-    egui::Event::Ime(egui::ImeEvent::Preedit {
-        text,
-        active_range_chars: None,
-    })
-}
-
-fn delete_surrounding(
-    _: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    before: jint,
-    after: jint,
-) -> jni::errors::Result<()> {
-    let (Ok(before_chars), Ok(after_chars)) = (usize::try_from(before), usize::try_from(after))
-    else {
-        return Ok(());
-    };
-    let event = egui::ImeEvent::DeleteSurrounding {
-        before_chars,
-        after_chars,
-    };
-    push(handle, InputEvent::Egui(egui::Event::Ime(event)));
-    Ok(())
-}
-
-fn push_text(
-    env: &mut Env<'_>,
-    handle: jlong,
-    value: &JString<'_>,
-    map: impl FnOnce(String) -> egui::Event,
-) -> jni::errors::Result<()> {
-    let text = value.mutf8_chars(env)?.to_string();
-    if text.len() <= input::MAX_INPUT_BYTES {
-        push(handle, InputEvent::Egui(map(text)));
-    }
-    Ok(())
-}
-
-fn imported_qr(
-    env: &mut Env<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    operation: jlong,
-    status: jint,
-    value: JString<'_>,
-) -> jni::errors::Result<()> {
-    let Some(pending) = current_surface(handle).and_then(|surface| surface.java.take_qr(operation))
-    else {
-        return Ok(());
-    };
-    let result = match status {
-        0 => Ok(None),
-        1 if !value.is_null() => value
-            .mutf8_chars(env)
-            .ok()
-            .map(|text| text.to_string())
-            .filter(|text| !text.is_empty() && text.len() <= input::MAX_INPUT_BYTES)
-            .map(Some)
-            .ok_or(pending.error),
-        _ => Err(pending.error),
-    };
-    let _ = pending.send.send(result);
-    Ok(())
-}
+mod events;
+use events::*;

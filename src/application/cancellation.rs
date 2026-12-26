@@ -54,13 +54,8 @@ pub struct Cancelled<'a> {
     cancellation: &'a Cancellation,
 }
 
-impl Future for Cancelled<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if self.cancellation.check().is_err() {
-            return Poll::Ready(());
-        }
+impl Cancelled<'_> {
+    fn register_waker(&self, context: &Context<'_>) {
         if let Ok(mut waiters) = self.cancellation.signal.waiters.lock() {
             if let Some((_, waker)) = waiters
                 .iter_mut()
@@ -74,6 +69,17 @@ impl Future for Cancelled<'_> {
                 waiters.push((self.cancellation.request_id, context.waker().clone()));
             }
         }
+    }
+}
+
+impl Future for Cancelled<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.cancellation.check().is_err() {
+            return Poll::Ready(());
+        }
+        self.register_waker(context);
         if self.cancellation.check().is_err() {
             Poll::Ready(())
         } else {

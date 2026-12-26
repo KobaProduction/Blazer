@@ -28,6 +28,14 @@ impl Error {
     }
 }
 
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 pub fn image(bytes: &[u8]) -> Result<String, Error> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(Error::TooLarge);
@@ -39,11 +47,7 @@ pub fn image(bytes: &[u8]) -> Result<String, Error> {
     let (width, height) = probe.into_dimensions().map_err(|_| Error::Image)?;
     check_dimensions(width as usize, height as usize)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
+    reader.limits(image_limits());
     let decoded = reader.decode().map_err(|error| match error {
         image::ImageError::Limits(_) => Error::TooLarge,
         _ => Error::Image,

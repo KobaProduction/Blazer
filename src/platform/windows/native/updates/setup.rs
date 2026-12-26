@@ -57,6 +57,26 @@ pub(super) fn stage(
     body: impl Read,
     on_progress: impl FnMut(u64),
 ) -> io::Result<StagedSetup> {
+    validate_asset(&asset)?;
+    let directory = tempfile::Builder::new()
+        .prefix("BlazerUpdate-")
+        .tempdir_in(cache_root()?)?;
+    let path = directory.path().join(&asset.name);
+    write_setup(&path, &asset, body, on_progress)?;
+    // FILE_SHARE_READ permits execution but prevents replacement/deletion between
+    // digest validation and the bootstrap's elevated child loading the same file.
+    let locked = OpenOptions::new().read(true).share_mode(1).open(&path)?;
+    verify(&locked, asset.size, &asset.sha256)?;
+    mark_staging(&directory, &asset)?;
+    Ok(StagedSetup {
+        directory,
+        locked,
+        release: super::feed::release_summary(&asset),
+        asset,
+    })
+}
+
+fn validate_asset(asset: &ReleaseAsset) -> io::Result<()> {
     if asset.size == 0
         || asset.size > MAX_SETUP_BYTES
         || !valid_digest(&asset.sha256)
@@ -64,11 +84,16 @@ pub(super) fn stage(
     {
         return Err(invalid("invalid setup size or digest"));
     }
-    let directory = tempfile::Builder::new()
-        .prefix("BlazerUpdate-")
-        .tempdir_in(cache_root()?)?;
-    let path = directory.path().join(&asset.name);
-    let mut destination = File::create_new(&path)?;
+    Ok(())
+}
+
+fn write_setup(
+    path: &Path,
+    asset: &ReleaseAsset,
+    body: impl Read,
+    on_progress: impl FnMut(u64),
+) -> io::Result<()> {
+    let mut destination = File::create_new(path)?;
     let body = DownloadReader {
         body,
         received: 0,
@@ -78,12 +103,10 @@ pub(super) fn stage(
     if copied != asset.size {
         return Err(invalid("setup size does not match GitHub metadata"));
     }
-    destination.sync_all()?;
-    drop(destination);
-    // FILE_SHARE_READ permits execution but prevents replacement/deletion between
-    // digest validation and the bootstrap's elevated child loading the same file.
-    let locked = OpenOptions::new().read(true).share_mode(1).open(&path)?;
-    verify(&locked, asset.size, &asset.sha256)?;
+    destination.sync_all()
+}
+
+fn mark_staging(directory: &TempDir, asset: &ReleaseAsset) -> io::Result<()> {
     let marker = StagingMarker {
         product: "KobaProduction.Blazer.Windows.Update".into(),
         file: asset.name.clone(),
@@ -92,12 +115,7 @@ pub(super) fn stage(
         File::create_new(directory.path().join(STAGING_MARKER))?,
         &marker,
     )?;
-    Ok(StagedSetup {
-        directory,
-        locked,
-        release: super::feed::release_summary(&asset),
-        asset,
-    })
+    Ok(())
 }
 
 struct DownloadReader<R, F> {
@@ -155,22 +173,8 @@ fn cleanup_directory(path: &Path) {
     if marker.product != "KobaProduction.Blazer.Windows.Update" || !valid_name(&marker.file) {
         return;
     }
-    let Ok(entries) = fs::read_dir(path) else {
+    if !staging_contents_match(path, &marker) {
         return;
-    };
-    let allowed = [marker.file.as_str(), STAGING_MARKER];
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return;
-        };
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| allowed.contains(&name))
-            || !regular_path(&entry.path(), false)
-        {
-            return;
-        }
     }
     // Active executables/downloads deny deletion; retain their marker for retry.
     if fs::remove_file(path.join(&marker.file)).is_err() {
@@ -178,6 +182,27 @@ fn cleanup_directory(path: &Path) {
     }
     let _ = fs::remove_file(marker_path);
     let _ = fs::remove_dir(path);
+}
+
+fn staging_contents_match(path: &Path, marker: &StagingMarker) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let allowed = [marker.file.as_str(), STAGING_MARKER];
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| allowed.contains(&name))
+            || !regular_path(&entry.path(), false)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_staging_marker(path: &Path) -> Option<StagingMarker> {
@@ -265,9 +290,7 @@ mod tests {
     fn verified_setup_is_launched_with_update_flag() {
         use vpn_infrastructure::app_updates::{Platform, with_update_fixture};
 
-        let fixture = std::env::var_os("BLAZER_TEST_UPDATE_SETUP")
-            .expect("BLAZER_TEST_UPDATE_SETUP must point to the silent NSIS fixture");
-        let bytes = fs::read(fixture).unwrap();
+        let bytes = setup_fixture();
         let mut tampered = bytes.clone();
         tampered[0] ^= 1;
         let rejected = with_update_fixture(
@@ -288,8 +311,14 @@ mod tests {
         assert!(matches!(staged.launch(), Ok(SetupOutcome::Completed)));
     }
 
+    fn setup_fixture() -> Vec<u8> {
+        let fixture = std::env::var_os("BLAZER_TEST_UPDATE_SETUP")
+            .expect("BLAZER_TEST_UPDATE_SETUP must point to the silent NSIS fixture");
+        fs::read(fixture).unwrap()
+    }
+
     #[test]
-    fn staged_setup_rejects_changed_or_oversized_payload_and_locks_verified_bytes() {
+    fn staged_setup_rejects_changed_or_oversized_payload() {
         let bytes = b"MZ synthetic installer fixture";
         let expected = asset(bytes);
         let mut traversal = expected.clone();
@@ -307,6 +336,12 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn staged_setup_locks_verified_bytes() {
+        let bytes = b"MZ synthetic installer fixture";
+        let expected = asset(bytes);
         let mut progress = Vec::new();
         let body = bytes[..2].chain(&bytes[2..]);
         let staged = stage(expected, body, |received| progress.push(received)).unwrap();

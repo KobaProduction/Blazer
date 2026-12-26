@@ -13,6 +13,36 @@ pub(super) struct NetworkChange<'a> {
     options: &'a vpn_domain::routing::NetworkOptions,
 }
 
+impl ActiveConnection {
+    fn refresh_matching_profile(&mut self, change: &NetworkChange<'_>) -> bool {
+        if same_peer(&self.applied, change.profile)
+            && same_policy(self.routing.as_ref(), change.policy.as_ref())
+        {
+            self.profile_uuid.clone_from(&change.profile.profile_uuid);
+            self.applied = change.profile.clone();
+            self.update_error = None;
+            return true;
+        }
+        false
+    }
+    fn update_blocked(&self) -> bool {
+        matches!(
+            self.update_error,
+            Some(
+                crate::session::RuntimeUpdateError::Unknown
+                    | crate::session::RuntimeUpdateError::Conflict
+            )
+        )
+    }
+
+    fn confirm_change(&mut self, change: NetworkChange<'_>) {
+        self.profile_uuid.clone_from(&change.profile.profile_uuid);
+        self.applied = change.profile.clone();
+        self.routing = change.policy;
+        self.update_error = None;
+    }
+}
+
 impl ClientApplication {
     pub(super) fn network_change<'a>(
         &self,
@@ -41,38 +71,19 @@ impl ClientApplication {
             return;
         };
         active.settings_revision += 1;
-        if matches!(
-            active.update_error,
-            Some(
-                crate::session::RuntimeUpdateError::Unknown
-                    | crate::session::RuntimeUpdateError::Conflict
-            )
-        ) {
+        if active.update_blocked() {
             return;
         }
-        if same_peer(&active.applied, change.profile)
-            && same_policy(active.routing.as_ref(), change.policy.as_ref())
-        {
-            active.profile_uuid.clone_from(&change.profile.profile_uuid);
-            active.applied = change.profile.clone();
-            active.update_error = None;
+        if active.refresh_matching_profile(&change) {
             return;
         }
-        match self.services.engine.try_update(
-            &active.applied,
-            change.profile,
-            active.routing.as_ref(),
-            change.policy.as_ref(),
-            change
-                .options
-                .switch(&active.profile_uuid, &change.profile.profile_uuid),
-        ) {
-            Ok(()) => {
-                active.profile_uuid.clone_from(&change.profile.profile_uuid);
-                active.applied = change.profile.clone();
-                active.routing = change.policy;
-                active.update_error = None;
-            }
+        let policy = change
+            .options
+            .switch(&active.profile_uuid, &change.profile.profile_uuid);
+        let old = crate::client::RoutedProfile::new(&active.applied, active.routing.as_ref());
+        let next = crate::client::RoutedProfile::new(change.profile, change.policy.as_ref());
+        match self.services.engine.try_update(old, next, policy) {
+            Ok(()) => active.confirm_change(change),
             Err(error) => active.update_error = Some(error),
         }
     }
@@ -81,40 +92,49 @@ impl ClientApplication {
         let active_routing = self.routing_for_active();
         RoutingSnapshot {
             dirty: self.saved_network.is_some(),
-            update_error: self
-                .active
-                .as_ref()
-                .and_then(|active| active.update_error.clone()),
+            update_error: self.active.as_ref().and_then(|a| a.update_error.clone()),
             can_rollback: self.previous_network.is_some(),
-            saved: selected(&self.catalog)
-                .and_then(|item| self.catalog.routing.for_profile(item))
-                .as_ref()
-                .map(RoutingSelection::from),
+            saved: self.selected_routing(),
             saved_for_active: active_routing
                 .as_ref()
                 .and_then(|(_, target)| target.as_ref())
                 .map(RoutingSelection::from),
-            active: self
-                .active
-                .as_ref()
-                .and_then(|active| active.routing.as_ref())
-                .map(RoutingSelection::from),
-            active_mode_available: self
-                .active_mode()
-                .is_some_and(|mode| self.services.engine.supports_routing(mode)),
+            active: self.active_selection(),
+            active_mode_available: self.active_routing_available(),
             pending_reconnect: active_routing
                 .and_then(|(active, target)| self.pending_routing_change(active, target.as_ref())),
-            local_proxy_available: self
-                .services
-                .engine
-                .supports_routing(ConnectionMode::LocalProxy),
-            system_proxy_available: self
-                .services
-                .engine
-                .supports_routing(ConnectionMode::SystemProxy),
-            tun_available: self.services.engine.supports_routing(ConnectionMode::Tun),
+            ..self.routing_capabilities()
+        }
+    }
+
+    fn selected_routing(&self) -> Option<RoutingSelection> {
+        selected(&self.catalog)
+            .and_then(|item| self.catalog.routing.for_profile(item))
+            .as_ref()
+            .map(RoutingSelection::from)
+    }
+
+    fn active_selection(&self) -> Option<RoutingSelection> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.routing.as_ref())
+            .map(RoutingSelection::from)
+    }
+
+    fn active_routing_available(&self) -> bool {
+        self.active_mode()
+            .is_some_and(|mode| self.services.engine.supports_routing(mode))
+    }
+
+    fn routing_capabilities(&self) -> RoutingSnapshot {
+        let engine = &self.services.engine;
+        RoutingSnapshot {
+            local_proxy_available: engine.supports_routing(ConnectionMode::LocalProxy),
+            system_proxy_available: engine.supports_routing(ConnectionMode::SystemProxy),
+            tun_available: engine.supports_routing(ConnectionMode::Tun),
             last_saved_profile_uuid: self.last_saved_routing_uuid.clone(),
             catalog: self.catalog.routing.clone(),
+            ..Default::default()
         }
     }
 
@@ -179,14 +199,7 @@ impl ClientApplication {
         input: RoutingInput,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
-        input.validate()?;
-        self.services
-            .normalizer
-            .validate_anti_dpi(&input.anti_dpi)?;
-        cancel.check()?;
-        self.services
-            .engine
-            .validate_network(&[], Some(&input), cancel)?;
+        self.validate_routing_input(&input, cancel)?;
         let profile = self.routing_profile_update(uuid, input)?;
         let uuid = profile.uuid.clone();
         if self.catalog.routing.lookup(&uuid) != Some(&profile) {
@@ -204,22 +217,28 @@ impl ClientApplication {
         Ok(())
     }
 
+    fn validate_routing_input(
+        &self,
+        input: &RoutingInput,
+        cancel: &Cancellation,
+    ) -> Result<(), ClientError> {
+        input.validate()?;
+        self.services
+            .normalizer
+            .validate_anti_dpi(&input.anti_dpi)?;
+        cancel.check()?;
+        self.services
+            .engine
+            .validate_network(&[], Some(input), cancel)
+    }
+
     fn routing_profile_update(
         &self,
         uuid: Option<String>,
         input: RoutingInput,
     ) -> Result<RoutingProfile, ClientError> {
         let Some(uuid) = uuid else {
-            let uuid = self.services.uuids.new_uuid();
-            if self.catalog.routing.lookup(&uuid).is_some() {
-                return Err(ClientError::StorageWrite);
-            }
-            return Ok(RoutingProfile {
-                overlay: None,
-                uuid,
-                revision: 1,
-                input,
-            });
+            return self.new_routing_profile(input);
         };
         let existing = self
             .catalog
@@ -239,14 +258,23 @@ impl ClientApplication {
         })
     }
 
+    fn new_routing_profile(&self, input: RoutingInput) -> Result<RoutingProfile, ClientError> {
+        let uuid = self.services.uuids.new_uuid();
+        if self.catalog.routing.lookup(&uuid).is_some() {
+            return Err(ClientError::StorageWrite);
+        }
+        Ok(RoutingProfile {
+            overlay: None,
+            uuid,
+            revision: 1,
+            input,
+        })
+    }
     pub fn remove_routing_profile(&mut self, uuid: &str) -> Result<(), ClientError> {
         if self.catalog.routing.lookup(uuid).is_none() {
             return Err(ClientError::RoutingProfileMissing);
         }
-        let active = self
-            .active
-            .as_ref()
-            .and_then(|active| active.routing.as_ref());
+        let active = self.active.as_ref().and_then(|a| a.routing.as_ref());
         if self.catalog.routing.is_assigned(uuid)
             || active.is_some_and(|profile| profile.uuid == uuid)
         {
@@ -275,30 +303,36 @@ impl ClientApplication {
             return Err(ClientError::RoutingProfileMissing);
         }
         let mut candidate = self.catalog.clone();
-        match subscription_uuid {
-            None => {
-                candidate.routing.default_profile_uuid =
-                    assignment.profile_uuid.filter(|_| assignment.enabled);
-            }
-            Some(uuid) => {
-                if !candidate
-                    .subscriptions
-                    .iter()
-                    .any(|subscription| subscription.subscription_uuid == uuid)
-                {
-                    return Err(ClientError::SubscriptionNotFound);
-                }
-                if assignment == RoutingAssignment::default() {
-                    candidate.routing.assignments.remove(&uuid);
-                } else {
-                    candidate.routing.assignments.insert(uuid, assignment);
-                }
-            }
+        if let Some(uuid) = subscription_uuid {
+            Self::assign_subscription(&mut candidate, uuid, assignment)?;
+        } else {
+            candidate.routing.default_profile_uuid =
+                assignment.profile_uuid.filter(|_| assignment.enabled);
         }
         if candidate.routing == self.catalog.routing {
             return Ok(());
         }
         self.commit(candidate)
+    }
+
+    fn assign_subscription(
+        candidate: &mut super::Catalog,
+        uuid: String,
+        assignment: RoutingAssignment,
+    ) -> Result<(), ClientError> {
+        if !candidate
+            .subscriptions
+            .iter()
+            .any(|subscription| subscription.subscription_uuid == uuid)
+        {
+            return Err(ClientError::SubscriptionNotFound);
+        }
+        if assignment == RoutingAssignment::default() {
+            candidate.routing.assignments.remove(&uuid);
+        } else {
+            candidate.routing.assignments.insert(uuid, assignment);
+        }
+        Ok(())
     }
 
     pub fn set_dns_policy(

@@ -24,7 +24,11 @@ pub(crate) fn policy(text: &str) -> Result<Value, ClientError> {
         &value,
         &["anti_dpi_profiles", "anti_dpi", "anti_dpi_auto", "rules"],
     )?;
-    let profiles = value["anti_dpi_profiles"].as_object().ok_or(INVALID)?;
+    check_policy_references(&value)?;
+    Ok(value)
+}
+
+fn check_profiles(profiles: &serde_json::Map<String, Value>) -> Result<(), ClientError> {
     if profiles.is_empty()
         || profiles.iter().any(|(name, p)| {
             name.trim().is_empty()
@@ -35,6 +39,12 @@ pub(crate) fn policy(text: &str) -> Result<Value, ClientError> {
     {
         return Err(INVALID);
     }
+    Ok(())
+}
+
+fn check_policy_references(value: &Value) -> Result<(), ClientError> {
+    let profiles = value["anti_dpi_profiles"].as_object().ok_or(INVALID)?;
+    check_profiles(profiles)?;
     let mut references = std::collections::BTreeSet::new();
     if let Some(rules) = value.get("rules") {
         for rule in rules.as_array().ok_or(INVALID)? {
@@ -44,12 +54,12 @@ pub(crate) fn policy(text: &str) -> Result<Value, ClientError> {
         }
     }
     if value.get("anti_dpi").is_some() || value.get("anti_dpi_auto").is_some() {
-        binding(&value, &mut references)?;
+        binding(value, &mut references)?;
     }
     if references.is_empty() || references.iter().any(|name| !profiles.contains_key(*name)) {
         return Err(INVALID);
     }
-    Ok(value)
+    Ok(())
 }
 
 fn transport_names<'a>(
@@ -104,30 +114,34 @@ fn binding<'a>(
             names.insert(name);
         }
         (Some(map @ Value::Object(_)), None) => transport_names(map, names)?,
-        (None, Some(auto)) => {
-            fields(
-                auto,
-                &[
-                    "target",
-                    "profiles",
-                    "fallback_profile",
-                    "transport",
-                    "quic_version",
-                    "ca_pem",
-                ],
-            )?;
-            if let Some(fallback) = auto.get("fallback_profile") {
-                names.insert(fallback.as_str().ok_or(INVALID)?);
-            }
-            let profiles = auto["profiles"].as_array().ok_or(INVALID)?;
-            if profiles.is_empty() || !string(auto, "target")?.starts_with("https://") {
-                return Err(INVALID);
-            }
-            for profile in profiles {
-                names.insert(profile.as_str().ok_or(INVALID)?);
-            }
-        }
+        (None, Some(auto)) => automatic_binding(auto, names)?,
         _ => return Err(INVALID),
+    }
+    Ok(())
+}
+
+fn automatic_binding<'a>(
+    auto: &'a Value,
+    names: &mut std::collections::BTreeSet<&'a str>,
+) -> Result<(), ClientError> {
+    const FIELDS: &[&str] = &[
+        "target",
+        "profiles",
+        "fallback_profile",
+        "transport",
+        "quic_version",
+        "ca_pem",
+    ];
+    fields(auto, FIELDS)?;
+    if let Some(fallback) = auto.get("fallback_profile") {
+        names.insert(fallback.as_str().ok_or(INVALID)?);
+    }
+    let profiles = auto["profiles"].as_array().ok_or(INVALID)?;
+    if profiles.is_empty() || !string(auto, "target")?.starts_with("https://") {
+        return Err(INVALID);
+    }
+    for profile in profiles {
+        names.insert(profile.as_str().ok_or(INVALID)?);
     }
     Ok(())
 }
@@ -180,10 +194,9 @@ fn import_rule(
 }
 
 /// Direct exits belong to the policy and must never appear as selectable peers.
-fn resolve_direct_exits(document: &mut Value, policy_name: &str) -> Result<(), ClientError> {
-    let Some(exits) = document.get_mut("outbounds").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
+type DirectExits = std::collections::BTreeMap<String, Option<Value>>;
+
+fn take_direct(exits: &mut serde_json::Map<String, Value>) -> Result<DirectExits, ClientError> {
     let mut direct = std::collections::BTreeMap::new();
     for (name, exit) in exits.iter() {
         if exit["protocol"]["type"] == "direct" {
@@ -196,6 +209,14 @@ fn resolve_direct_exits(document: &mut Value, policy_name: &str) -> Result<(), C
         }
     }
     exits.retain(|name, _| !direct.contains_key(name));
+    Ok(direct)
+}
+
+fn resolve_direct_exits(document: &mut Value, policy_name: &str) -> Result<(), ClientError> {
+    let Some(exits) = document.get_mut("outbounds").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let direct = take_direct(exits)?;
     let policy = &mut document["routing"][policy_name];
     if policy["default"]["target"]
         .as_str()
@@ -204,19 +225,24 @@ fn resolve_direct_exits(document: &mut Value, policy_name: &str) -> Result<(), C
         return Err(ClientError::UnsupportedFeature);
     }
     for rule in policy["rules"].as_array_mut().ok_or(INVALID)? {
-        let Some(binding) = rule["action"]["target"]
-            .as_str()
-            .and_then(|id| direct.get(id))
-        else {
-            continue;
-        };
-        rule["action"]["target"] = json!("direct");
-        if let Some(name) = binding {
-            if rule.get("anti_dpi").is_some() || rule.get("anti_dpi_auto").is_some() {
-                return Err(INVALID);
-            }
-            rule["anti_dpi"] = json!(name);
+        resolve_direct_rule(rule, &direct)?;
+    }
+    Ok(())
+}
+
+fn resolve_direct_rule(rule: &mut Value, direct: &DirectExits) -> Result<(), ClientError> {
+    let Some(binding) = rule["action"]["target"]
+        .as_str()
+        .and_then(|id| direct.get(id))
+    else {
+        return Ok(());
+    };
+    rule["action"]["target"] = json!("direct");
+    if let Some(name) = binding {
+        if rule.get("anti_dpi").is_some() || rule.get("anti_dpi_auto").is_some() {
+            return Err(INVALID);
         }
+        rule["anti_dpi"] = json!(name);
     }
     Ok(())
 }
@@ -234,7 +260,13 @@ pub(super) fn take_provider(document: &mut Value) -> Result<Option<RoutingInput>
     }
     let name = policies.keys().next().ok_or(INVALID)?.clone();
     resolve_direct_exits(document, &name)?;
-    let policy_doc = &document["routing"][&name];
+    let (input, proxy) = provider_input(document, &name)?;
+    remove_provider_policy(document, &name, &proxy)?;
+    Ok(Some(input))
+}
+
+fn provider_input(document: &Value, name: &str) -> Result<(RoutingInput, String), ClientError> {
+    let policy_doc = &document["routing"][name];
     let proxy = string(&policy_doc["default"], "target")?.to_owned();
     if proxy == "direct" || action(&policy_doc["default"], &proxy)? != RouteAction::Proxy {
         return Err(ClientError::UnsupportedFeature);
@@ -247,11 +279,21 @@ pub(super) fn take_provider(document: &mut Value) -> Result<Option<RoutingInput>
         .map(|r| import_rule(r, &proxy, &mut bindings))
         .collect::<Result<Vec<_>, _>>()?;
     let mut input = RoutingInput {
-        title: name.clone(),
+        title: name.to_owned(),
         rules,
         ..Default::default()
     };
-    if let Some(settings) = document.get("settings") {
+    attach_bindings(&mut input, document.get("settings"), bindings)?;
+    input.validate()?;
+    Ok((input, proxy))
+}
+
+fn attach_bindings(
+    input: &mut RoutingInput,
+    settings: Option<&Value>,
+    bindings: Vec<Value>,
+) -> Result<(), ClientError> {
+    if let Some(settings) = settings {
         fields(settings, &["anti_dpi_profiles"])?;
         input.anti_dpi =
             json!({"anti_dpi_profiles": settings["anti_dpi_profiles"], "rules": bindings})
@@ -260,18 +302,25 @@ pub(super) fn take_provider(document: &mut Value) -> Result<Option<RoutingInput>
     } else if !bindings.is_empty() {
         return Err(INVALID);
     }
-    input.validate()?;
+    Ok(())
+}
+
+fn remove_provider_policy(
+    document: &mut Value,
+    name: &str,
+    proxy: &str,
+) -> Result<(), ClientError> {
     document.as_object_mut().ok_or(INVALID)?.remove("settings");
     if document.get("inbounds").is_none() {
-        fields(&document["routing"][&name], &["rules", "default"])?;
-        if document["outbounds"].get(&proxy).is_none() {
+        fields(&document["routing"][name], &["rules", "default"])?;
+        if document["outbounds"].get(proxy).is_none() {
             return Err(INVALID);
         }
         document.as_object_mut().ok_or(INVALID)?.remove("routing");
     } else {
         document["routing"][name]["rules"] = json!([]);
     }
-    Ok(Some(input))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,6 +373,10 @@ mod tests {
             policy(&input.anti_dpi).unwrap()["rules"][0]["anti_dpi"],
             "web"
         );
+        reject_reserved_direct(doc);
+    }
+
+    fn reject_reserved_direct(mut doc: Value) {
         doc["outbounds"]["direct"] = doc["outbounds"]["vpn"].clone();
         assert!(
             SubscriptionNormalizer

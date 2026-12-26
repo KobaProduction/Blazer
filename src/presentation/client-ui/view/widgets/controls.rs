@@ -44,7 +44,7 @@ pub(super) fn selector(
     selected: &str,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    styled_selector(ui, id, width, selected, false, contents);
+    styled_selector(ui, id, width, (selected, false), contents);
 }
 
 pub(super) fn field_selector(
@@ -54,73 +54,80 @@ pub(super) fn field_selector(
     selected: &str,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    styled_selector(ui, id, width, selected, true, contents);
+    styled_selector(ui, id, width, (selected, true), contents);
 }
 
 fn styled_selector(
     ui: &mut egui::Ui,
     id: &str,
     width: f32,
-    selected: &str,
-    secondary: bool,
+    (selected, secondary): (&str, bool),
     contents: impl FnOnce(&mut egui::Ui),
 ) {
     ui.scope(|ui| {
-        let width = width.min(ui.available_width());
-        let height = (ui.ctx().content_rect().height() - 48.0).clamp(52.0, 260.0);
-        let spacing = ui.spacing_mut();
-        spacing.interact_size.y = SELECTOR_HEIGHT;
-        spacing.button_padding = egui::vec2(10.0, 4.0);
         let menu_widgets = ui.visuals().widgets.clone();
         let enabled = ui.is_enabled();
-        let widgets = &mut ui.visuals_mut().widgets;
-        for state in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-            &mut widgets.open,
-        ] {
-            state.weak_bg_fill = state.bg_fill;
-            state.expansion = 0.0;
-            state.corner_radius = egui::CornerRadius::same(5);
-            if enabled && !secondary {
-                state.fg_stroke.color = BUTTON_TEXT;
-            }
-        }
-        widgets.open.weak_bg_fill = widgets.inactive.bg_fill;
+        selector_style(ui, enabled && !secondary);
         let mut selector = egui::ComboBox::from_id_salt(id)
-            .width(width)
-            .height(height)
+            .width(width.min(ui.available_width()))
+            .height((ui.ctx().content_rect().height() - 48.0).clamp(52.0, 260.0))
             .selected_text((egui::Atom::grow(), selected))
             .truncate()
             .popup_style(egui::style::StyleModifier::new(move |style| {
-                style.spacing.menu_margin = egui::Margin::same(3);
-                style.spacing.item_spacing.y = 0.0;
                 style.visuals.widgets = menu_widgets.clone();
-                style.visuals.window_stroke = egui::Stroke::new(1.0, style.visuals.hyperlink_color);
-                style.visuals.window_corner_radius = egui::CornerRadius::same(5);
-                style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
-                style.visuals.widgets.hovered.bg_stroke =
-                    egui::Stroke::new(1.0, style.visuals.hyperlink_color);
-                style.visuals.widgets.hovered.expansion = 0.0;
+                popup_style(style);
             }));
         selector.add_class_if(crate::view::theme::SECONDARY_BUTTON, secondary);
         selector.add_class_if(DISABLED_BUTTON, !enabled);
         let _response = selector.show_ui(ui, contents).response;
         #[cfg(all(debug_assertions, feature = "demo"))]
-        if let Some(target) = ui
-            .ctx()
-            .data(|data| data.get_temp::<&str>(selector_capture_id()))
-            && target == id
-        {
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(
-                    selector_capture_id().with("position"),
-                    _response.rect.center(),
-                );
-            });
-        }
+        record_selector(ui, id, _response.rect.center());
     });
+}
+
+fn selector_style(ui: &mut egui::Ui, enabled: bool) {
+    let spacing = ui.spacing_mut();
+    spacing.interact_size.y = SELECTOR_HEIGHT;
+    spacing.button_padding = egui::vec2(10.0, 4.0);
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        state.weak_bg_fill = state.bg_fill;
+        state.expansion = 0.0;
+        state.corner_radius = egui::CornerRadius::same(5);
+        if enabled {
+            state.fg_stroke.color = BUTTON_TEXT;
+        }
+    }
+    widgets.open.weak_bg_fill = widgets.inactive.bg_fill;
+}
+
+fn popup_style(style: &mut egui::Style) {
+    style.spacing.menu_margin = egui::Margin::same(3);
+    style.spacing.item_spacing.y = 0.0;
+
+    style.visuals.window_stroke = egui::Stroke::new(1.0, style.visuals.hyperlink_color);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(5);
+    style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, style.visuals.hyperlink_color);
+    style.visuals.widgets.hovered.expansion = 0.0;
+}
+
+#[cfg(all(debug_assertions, feature = "demo"))]
+fn record_selector(ui: &egui::Ui, id: &str, center: egui::Pos2) {
+    if let Some(target) = ui
+        .ctx()
+        .data(|data| data.get_temp::<&str>(selector_capture_id()))
+        && target == id
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(selector_capture_id().with("position"), center);
+        });
+    }
 }
 
 #[cfg(all(debug_assertions, feature = "demo"))]
@@ -181,15 +188,7 @@ pub(super) fn feedback(ui: &mut egui::Ui, message: &str, dismiss: Option<&str>) 
             ui.set_min_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.label(egui::RichText::new("!").strong().color(accent));
-                let width = ui.available_width() - if dismiss.is_some() { 30.0 } else { 0.0 };
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width.max(1.0), 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_min_width(width.max(1.0));
-                        ui.add(egui::Label::new(message).wrap());
-                    },
-                );
+                feedback_text(ui, message, dismiss.is_some());
                 dismiss.is_some_and(|label| {
                     ui.add(egui::Button::new("×").frame(false))
                         .on_hover_text(label)
@@ -199,4 +198,16 @@ pub(super) fn feedback(ui: &mut egui::Ui, message: &str, dismiss: Option<&str>) 
             .inner
         })
         .inner
+}
+
+fn feedback_text(ui: &mut egui::Ui, message: &str, can_dismiss: bool) {
+    let width = ui.available_width() - if can_dismiss { 30.0 } else { 0.0 };
+    ui.allocate_ui_with_layout(
+        egui::vec2(width.max(1.0), 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_min_width(width.max(1.0));
+            ui.add(egui::Label::new(message).wrap());
+        },
+    );
 }

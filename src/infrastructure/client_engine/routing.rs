@@ -52,24 +52,30 @@ fn apply_base(
         .ok_or(vpn_domain::client::ClientError::EngineInvalid)?;
     let mut applied = false;
     for rule in rules.iter_mut().filter(|r| r["action"] == route("direct")) {
-        let selection = policy["rules"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["match"] == rule["match"]))
-            .unwrap_or(&policy);
-        for key in ["anti_dpi", "anti_dpi_auto"] {
-            if let Some(value) = selection.get(key) {
-                rule[key] = value.clone();
-                if key == "anti_dpi" {
-                    rule["require_anti_dpi"] = json!(true);
-                }
-                applied = true;
-            }
-        }
+        applied |= bind_direct(rule, &policy);
     }
     if applied {
         document["settings"]["anti_dpi_profiles"] = policy["anti_dpi_profiles"].clone();
     }
     Ok(())
+}
+
+fn bind_direct(rule: &mut Value, policy: &Value) -> bool {
+    let mut applied = false;
+    let selection = policy["rules"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["match"] == rule["match"]))
+        .unwrap_or(policy);
+    for key in ["anti_dpi", "anti_dpi_auto"] {
+        if let Some(value) = selection.get(key) {
+            rule[key] = value.clone();
+            if key == "anti_dpi" {
+                rule["require_anti_dpi"] = json!(true);
+            }
+            applied = true;
+        }
+    }
+    applied
 }
 
 pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
@@ -94,35 +100,11 @@ pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vpn_domain::routing::RoutingInput;
 
     #[test]
     fn routing_preserves_match_order_and_route_actions() {
-        let policy = RoutingInput {
-            anti_dpi: String::new(),
-            title: "Route fixture".into(),
-            rules: vec![
-                RouteRule {
-                    target: RouteTarget::Domain("blocked.example".into()),
-                    action: RouteAction::Block,
-                },
-                RouteRule {
-                    target: RouteTarget::DomainSuffix("example".into()),
-                    action: RouteAction::Direct,
-                },
-                RouteRule {
-                    target: RouteTarget::Cidr("192.0.2.0/24".into()),
-                    action: RouteAction::Proxy,
-                },
-                RouteRule {
-                    target: RouteTarget::Cidr("::/0".into()),
-                    action: RouteAction::Block,
-                },
-            ],
-            dns: DnsPolicy::Automatic,
-        };
+        let policy = fixture_rules();
         let rules: Vec<_> = policy
-            .rules
             .iter()
             .map(render_rule)
             .collect::<Result<_, _>>()
@@ -136,6 +118,18 @@ mod tests {
                 {"match": {"ip_cidr": ["::/0"]}, "action": {"type": "reject"}}
             ])
         );
+    }
+
+    fn fixture_rules() -> Vec<RouteRule> {
+        use RouteAction::*;
+        use RouteTarget::*;
+        let rule = |target, action| RouteRule { target, action };
+        vec![
+            rule(Domain("blocked.example".into()), Block),
+            rule(DomainSuffix("example".into()), Direct),
+            rule(Cidr("192.0.2.0/24".into()), Proxy),
+            rule(Cidr("::/0".into()), Block),
+        ]
     }
 
     #[test]
@@ -154,6 +148,11 @@ mod tests {
             }),
             Some(json!({"url": "tls://[2001:db8::53]:8853", "server_name": "dns.example"}))
         );
+    }
+
+    #[test]
+    fn https_dns_keeps_literal_endpoint_and_path() {
+        let endpoint = "[2001:db8::53]:8853".parse().unwrap();
         assert_eq!(
             dns_server(&DnsPolicy::Https {
                 endpoint,

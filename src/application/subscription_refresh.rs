@@ -35,8 +35,7 @@ impl AutomaticRefresh {
         &self,
         subscriptions: &'a [Subscription],
         active: Option<&str>,
-        now: Instant,
-        unix: u64,
+        (now, unix): (Instant, u64),
         include_launch: bool,
     ) -> Option<(&'a str, Duration)> {
         subscriptions
@@ -74,11 +73,8 @@ impl AutomaticRefresh {
             Duration::from_secs(unix.saturating_sub(last))
         });
         let since_attempt = attempt.map_or(interval, |last| now.saturating_duration_since(last.at));
-        Some(
-            interval
-                .saturating_sub(since_success.min(since_attempt))
-                .max(retry),
-        )
+        let elapsed = since_success.min(since_attempt);
+        Some(interval.saturating_sub(elapsed).max(retry))
     }
 
     /// Include subscriptions skipped during an active connection in the next platform wakeup.
@@ -175,7 +171,7 @@ mod tests {
         let now = Instant::now();
         let mut schedule = AutomaticRefresh::default();
         assert_eq!(
-            schedule.next(&subscriptions, None, now, 5_000, false),
+            schedule.next(&subscriptions, None, (now, 5_000), false),
             Some(("fixture", Duration::ZERO))
         );
         schedule.attempted("fixture", now, 5_000, true);
@@ -184,8 +180,7 @@ mod tests {
             schedule.next(
                 &subscriptions,
                 None,
-                now + Duration::from_secs(3_599),
-                9_000,
+                (now + Duration::from_secs(3_599), 9_000),
                 false,
             ),
             Some(("fixture", Duration::from_secs(1)))
@@ -198,35 +193,39 @@ mod tests {
         let now = Instant::now();
         let schedule = AutomaticRefresh::default();
         assert_eq!(
-            schedule.next(&subscriptions, Some("fixture"), now, 5_000, true),
+            schedule.next(&subscriptions, Some("fixture"), (now, 5_000), true),
             None
         );
         assert_eq!(schedule.periodic_deadline(&subscriptions), Some(4_600));
         assert_eq!(
-            schedule.next(&subscriptions, None, now, 5_000, true),
+            schedule.next(&subscriptions, None, (now, 5_000), true),
             Some(("fixture", Duration::ZERO))
         );
     }
 
-    #[test]
-    fn saved_failure_defers_periodic_and_launch_refresh_after_restart() {
+    fn failed_subscription() -> Subscription {
         let mut subscription = periodic_subscription();
         subscription.provider.last_automatic_failure_unix = Some(5_000);
         subscription.provider.metadata.values.insert(
             ProviderKey::SubscriptionAutoUpdateOpenEnable,
             Secret::new("1"),
         );
-        let subscriptions = [subscription];
+        subscription
+    }
+
+    #[test]
+    fn saved_failure_defers_periodic_and_launch_refresh_after_restart() {
+        let subscriptions = [failed_subscription()];
         let now = Instant::now();
         let mut restarted = AutomaticRefresh::default();
         restarted.start_launch(&subscriptions);
         for include_launch in [false, true] {
             assert_eq!(
-                restarted.next(&subscriptions, None, now, 5_001, include_launch),
+                restarted.next(&subscriptions, None, (now, 5_001), include_launch),
                 Some(("fixture", Duration::from_secs(3_599)))
             );
             assert_eq!(
-                restarted.next(&subscriptions, None, now, 8_600, include_launch),
+                restarted.next(&subscriptions, None, (now, 8_600), include_launch),
                 Some(("fixture", Duration::ZERO))
             );
         }

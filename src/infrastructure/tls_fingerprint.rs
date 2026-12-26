@@ -1,67 +1,94 @@
 //! Fingerprint aliases from import formats and identifiers supported by BlazeCore.
 
+const SUPPORTED: &[&str] = &[
+    "firefox-120",
+    "firefox-148",
+    "hello360_11_0",
+    "hello360_7_5",
+    "helloandroid_11_okhttp",
+    "hellochrome_100",
+    "hellochrome_102",
+    "hellochrome_106_shuffle",
+    "hellochrome_115_pq",
+    "hellochrome_120",
+    "hellochrome_120_pq",
+    "hellochrome_131",
+    "hellochrome_133",
+    "hellochrome_155",
+    "hellochrome_58",
+    "hellochrome_62",
+    "hellochrome_70",
+    "hellochrome_72",
+    "hellochrome_83",
+    "hellochrome_87",
+    "hellochrome_96",
+    "helloedge_106",
+    "helloedge_85",
+    "hellofirefox_102",
+    "hellofirefox_105",
+    "hellofirefox_55",
+    "hellofirefox_56",
+    "hellofirefox_63",
+    "hellofirefox_65",
+    "hellofirefox_99",
+    "helloios_11_1",
+    "helloios_12_1",
+    "helloios_13",
+    "helloios_14",
+    "helloqq_11_1",
+    "hellosafari_16_0",
+    "hellosafari_26_3",
+    "random",
+    "unsafe",
+];
+
+const ALIASES: &[(&str, &str)] = &[
+    ("360", "hello360_7_5"),
+    ("android", "helloandroid_11_okhttp"),
+    ("chrome", "hellochrome_155"),
+    ("chrome-120", "hellochrome_120"),
+    ("chrome-155", "hellochrome_155"),
+    ("edge", "helloedge_85"),
+    ("firefox_120", "firefox-120"),
+    ("hellofirefox_120", "firefox-120"),
+    ("firefox", "firefox-148"),
+    ("firefox_148", "firefox-148"),
+    ("firefox_auto", "firefox-148"),
+    ("hellofirefox_auto", "firefox-148"),
+    ("hellofirefox_148", "firefox-148"),
+    ("hello360_auto", "hello360_7_5"),
+    ("hellochrome_auto", "hellochrome_155"),
+    ("helloedge_auto", "helloedge_85"),
+    ("hellogolang", "unsafe"),
+    ("helloios_auto", "helloios_14"),
+    ("helloqq_auto", "helloqq_11_1"),
+    ("hellosafari_auto", "hellosafari_26_3"),
+    ("ios", "helloios_14"),
+    ("qq", "helloqq_11_1"),
+    ("safari", "hellosafari_26_3"),
+];
+
 pub(crate) fn import_name(name: &str) -> Option<&'static str> {
-    match name {
-        "360" => Some("hello360_7_5"),
-        "android" => Some("helloandroid_11_okhttp"),
-        "chrome" => Some("hellochrome_155"),
-        "chrome-120" => Some("hellochrome_120"),
-        "chrome-155" => Some("hellochrome_155"),
-        "edge" => Some("helloedge_85"),
-        "firefox-120" | "firefox_120" | "hellofirefox_120" => Some("firefox-120"),
-        "firefox" | "firefox-148" | "firefox_148" | "firefox_auto" | "hellofirefox_auto"
-        | "hellofirefox_148" => Some("firefox-148"),
-        "hello360_11_0" => Some("hello360_11_0"),
-        "hello360_7_5" => Some("hello360_7_5"),
-        "hello360_auto" => Some("hello360_7_5"),
-        "helloandroid_11_okhttp" => Some("helloandroid_11_okhttp"),
-        "hellochrome_100" => Some("hellochrome_100"),
-        "hellochrome_102" => Some("hellochrome_102"),
-        "hellochrome_106_shuffle" => Some("hellochrome_106_shuffle"),
-        "hellochrome_115_pq" => Some("hellochrome_115_pq"),
-        "hellochrome_120" => Some("hellochrome_120"),
-        "hellochrome_120_pq" => Some("hellochrome_120_pq"),
-        "hellochrome_131" => Some("hellochrome_131"),
-        "hellochrome_133" => Some("hellochrome_133"),
-        "hellochrome_155" => Some("hellochrome_155"),
-        "hellochrome_58" => Some("hellochrome_58"),
-        "hellochrome_62" => Some("hellochrome_62"),
-        "hellochrome_70" => Some("hellochrome_70"),
-        "hellochrome_72" => Some("hellochrome_72"),
-        "hellochrome_83" => Some("hellochrome_83"),
-        "hellochrome_87" => Some("hellochrome_87"),
-        "hellochrome_96" => Some("hellochrome_96"),
-        "hellochrome_auto" => Some("hellochrome_155"),
-        "helloedge_106" => Some("helloedge_106"),
-        "helloedge_85" => Some("helloedge_85"),
-        "helloedge_auto" => Some("helloedge_85"),
-        "hellofirefox_102" => Some("hellofirefox_102"),
-        "hellofirefox_105" => Some("hellofirefox_105"),
-        "hellofirefox_55" => Some("hellofirefox_55"),
-        "hellofirefox_56" => Some("hellofirefox_56"),
-        "hellofirefox_63" => Some("hellofirefox_63"),
-        "hellofirefox_65" => Some("hellofirefox_65"),
-        "hellofirefox_99" => Some("hellofirefox_99"),
-        "hellogolang" => Some("unsafe"),
-        "helloios_11_1" => Some("helloios_11_1"),
-        "helloios_12_1" => Some("helloios_12_1"),
-        "helloios_13" => Some("helloios_13"),
-        "helloios_14" => Some("helloios_14"),
-        "helloios_auto" => Some("helloios_14"),
-        "helloqq_11_1" => Some("helloqq_11_1"),
-        "helloqq_auto" => Some("helloqq_11_1"),
-        "hellosafari_16_0" => Some("hellosafari_16_0"),
-        "hellosafari_26_3" => Some("hellosafari_26_3"),
-        "hellosafari_auto" => Some("hellosafari_26_3"),
-        "ios" => Some("helloios_14"),
-        "qq" => Some("helloqq_11_1"),
-        "random" => Some("random"),
-        "safari" => Some("hellosafari_26_3"),
-        "unsafe" => Some("unsafe"),
-        _ => None,
-    }
+    SUPPORTED
+        .iter()
+        .copied()
+        .find(|&id| id == name)
+        .or_else(|| {
+            ALIASES
+                .iter()
+                .find_map(|&(alias, id)| (alias == name).then_some(id))
+        })
 }
 
 pub(crate) fn is_supported(name: &str) -> bool {
-    import_name(name) == Some(name)
+    SUPPORTED.contains(&name)
+}
+
+#[test]
+fn aliases_resolve_to_supported_identifiers() {
+    for &(alias, id) in ALIASES {
+        assert!(!is_supported(alias));
+        assert!(is_supported(id));
+        assert_eq!(import_name(alias), Some(id));
+    }
 }

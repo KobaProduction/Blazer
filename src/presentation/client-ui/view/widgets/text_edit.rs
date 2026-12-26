@@ -23,22 +23,10 @@ impl TextActions {
 
     fn touch_menu(self, locale: Locale, field: &mut TextEditOutput) {
         let response = (*field.response).clone();
-        field.cursor_range = field.state.cursor.range(&field.galley);
-        if response.long_touched() {
-            select_at_touch(&response, field, self);
-        }
-        let reopen = response.long_touched()
-            || self.has_selection(field) && (response.double_clicked() || response.drag_stopped());
-        let popup_id = Popup::default_response_id(&response);
-        let selection_id = popup_id.with("selection");
-        let closed = !Popup::is_id_open(&response.ctx, popup_id) || response.clicked();
-        if !reopen && (closed || response.changed()) {
-            Popup::close_id(&response.ctx, popup_id);
-            response
-                .ctx
-                .data_mut(|data| data.remove::<CCursorRange>(selection_id));
+        let Some(reopen) = self.prepare_menu(&response, field) else {
             return;
-        }
+        };
+        let selection_id = Popup::default_response_id(&response).with("selection");
         // Opening a menu item can take focus from the editor on touch down.
         // Keep the selection the menu was opened for until an action is chosen.
         if reopen {
@@ -46,22 +34,46 @@ impl TextActions {
         } else {
             field.cursor_range = response.ctx.data(|data| data.get_temp(selection_id));
         }
+        if let Some(action) = self.show_menu(locale, field, reopen) {
+            apply_action(&response, field, action);
+            save_menu_selection(&response, selection_id, field.cursor_range);
+        }
+    }
+
+    fn prepare_menu(self, response: &Response, field: &mut TextEditOutput) -> Option<bool> {
+        field.cursor_range = field.state.cursor.range(&field.galley);
+        if response.long_touched() {
+            select_at_touch(response, field, self);
+        }
+        let reopen = response.long_touched()
+            || self.has_selection(field) && (response.double_clicked() || response.drag_stopped());
+        let popup_id = Popup::default_response_id(response);
+        let selection_id = popup_id.with("selection");
+        let closed = !Popup::is_id_open(&response.ctx, popup_id) || response.clicked();
+        if !reopen && (closed || response.changed()) {
+            Popup::close_id(&response.ctx, popup_id);
+            response
+                .ctx
+                .data_mut(|data| data.remove::<CCursorRange>(selection_id));
+            return None;
+        }
+        Some(reopen)
+    }
+
+    fn show_menu(self, locale: Locale, field: &TextEditOutput, reopen: bool) -> Option<Action> {
+        let response = &*field.response;
         let selected = self.has_selection(field);
-        let action = Popup::menu(&response)
+        Popup::menu(response)
             .open_memory(reopen.then_some(SetOpenCommand::Bool(true)))
             .anchor(egui::pos2(
                 field.text_clip_rect.left(),
-                menu_y(&response, field),
+                menu_y(response, field),
             ))
             .align(egui::RectAlign::TOP_START)
             .gap(4.0)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.menu_actions(ui, locale, field, selected))
-            .and_then(|result| result.inner);
-        if let Some(action) = action {
-            apply_action(&response, field, action);
-            save_menu_selection(&response, selection_id, field.cursor_range);
-        }
+            .and_then(|result| result.inner)
     }
 
     fn has_selection(self, field: &TextEditOutput) -> bool {
@@ -78,9 +90,23 @@ impl TextActions {
         field: &TextEditOutput,
         selected: bool,
     ) -> Option<Action> {
+        let actions = self.available_actions(field, selected);
+        ui.spacing_mut().interact_size.y = 36.0;
+        for (visible, label, action) in actions {
+            if visible && ui.button(text(locale, label)).clicked() {
+                if action != Action::SelectAll {
+                    ui.close();
+                }
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    fn available_actions(self, field: &TextEditOutput, selected: bool) -> [(bool, Key, Action); 5] {
         let editable = self != Self::ReadOnly;
         let all = CCursorRange::select_all(&field.galley);
-        let actions = [
+        [
             (selected, Key::CopyText, Action::Copy),
             (selected && editable, Key::CutText, Action::Cut),
             (editable, Key::Paste, Action::Paste),
@@ -94,17 +120,7 @@ impl TextActions {
                 Key::SearchSelectedText,
                 Action::Search,
             ),
-        ];
-        ui.spacing_mut().interact_size.y = 36.0;
-        for (visible, label, action) in actions {
-            if visible && ui.button(text(locale, label)).clicked() {
-                if action != Action::SelectAll {
-                    ui.close();
-                }
-                return Some(action);
-            }
-        }
-        None
+        ]
     }
 }
 

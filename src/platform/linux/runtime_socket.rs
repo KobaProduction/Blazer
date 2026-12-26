@@ -37,37 +37,42 @@ pub struct Server {
 impl Server {
     pub fn start(directory: PathBuf, control: RuntimeControl) -> io::Result<Self> {
         let path = endpoint(directory)?;
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.file_type().is_socket()
-                || UnixStream::connect(&path)
-                    .err()
-                    .is_none_or(|e| e.kind() != io::ErrorKind::ConnectionRefused)
-            {
-                return Err(io::Error::other("runtime socket in use"));
-            }
-            fs::remove_file(&path)?;
-        }
-        let listener = UnixListener::bind(&path)?;
-        listener.set_nonblocking(true)?;
+        let listener = bind_runtime(&path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let worker = thread::Builder::new()
             .name("blazer-runtime".into())
-            .spawn(move || {
-                while !done.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((socket, _)) => {
-                            let _ = serve(socket, &control);
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(100)),
-                    }
-                }
-            })?;
+            .spawn(move || accept_requests(listener, control, done))?;
         Ok(Self {
             path,
             stop,
             worker: Some(worker),
         })
+    }
+}
+fn bind_runtime(path: &std::path::Path) -> io::Result<UnixListener> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket()
+            || UnixStream::connect(path)
+                .err()
+                .is_none_or(|e| e.kind() != io::ErrorKind::ConnectionRefused)
+        {
+            return Err(io::Error::other("runtime socket in use"));
+        }
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+fn accept_requests(listener: UnixListener, control: RuntimeControl, done: Arc<AtomicBool>) {
+    while !done.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let _ = serve(socket, &control);
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
     }
 }
 impl Drop for Server {

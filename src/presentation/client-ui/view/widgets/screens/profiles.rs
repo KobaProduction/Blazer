@@ -1,3 +1,4 @@
+const SERVER_HEIGHT: f32 = 44.0;
 use vpn_presentation::session::{
     ProfileLatency, ProfileSummary, ProfileUnavailableReason, UnavailableProfile,
 };
@@ -12,7 +13,7 @@ use crate::view::widgets::icons::paint_failure_badge;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{self, Intent};
 
-const SERVER_HEIGHT: f32 = 44.0;
+mod ping;
 
 impl ViewFrame<'_> {
     pub(super) fn profile_row(
@@ -27,32 +28,13 @@ impl ViewFrame<'_> {
                 egui::vec2(ui.available_width(), SERVER_HEIGHT),
                 egui::Sense::hover(),
             );
-            let compact = rect.width() < 225.0;
-            let action_width = if compact { 28.0 } else { 34.0 };
-            let split = rect.right() - action_width;
-            let choice = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
-            let mut select_rect = choice;
-            select_rect.max.x =
-                (choice.right() - if compact { 48.0 } else { 58.0 }).max(choice.left());
-            let response = self.profile_choice(ui, select_rect, profile, selected);
+            let row = ProfileRow::new(rect);
+            let response = self.profile_choice(ui, row.select, profile, selected);
             paint_row(ui, rect, selected, &response);
-            server_identity(
-                ui,
-                select_rect,
-                &profile.name,
-                &profile.protocol,
-                &profile.protocol,
-                compact,
-                0.0,
-            );
-            let test =
-                egui::Rect::from_min_max(egui::pos2(select_rect.right(), rect.top()), choice.max);
-            self.profile_ping(ui, test, profile, ping);
-            self.profile_editor_button(
-                ui,
-                egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max),
-                profile,
-            );
+            let labels = Identity::new(&profile.name, &profile.protocol, &profile.protocol);
+            server_identity(ui, row.select, labels, row.compact, 0.0);
+            self.profile_ping(ui, &row, profile, ping);
+            self.profile_editor_button(ui, row.edit, profile);
         });
     }
 
@@ -78,15 +60,8 @@ impl ViewFrame<'_> {
         } else {
             full_subtitle
         };
-        server_identity(
-            ui,
-            rect,
-            name,
-            subtitle,
-            full_subtitle,
-            rect.width() < 225.0,
-            6.0,
-        );
+        let labels = Identity::new(name, subtitle, full_subtitle);
+        server_identity(ui, rect, labels, rect.width() < 225.0, 6.0);
     }
 
     fn profile_choice(
@@ -115,266 +90,6 @@ impl ViewFrame<'_> {
             Key::ModeFinishFirst
         };
         response.on_disabled_hover_text(self.tr(disabled_reason))
-    }
-
-    fn profile_ping(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        profile: &ProfileSummary,
-        display: PingDisplay,
-    ) {
-        if self.profile_probe_pending(profile) {
-            self.profile_ping_at(ui, rect, profile, display);
-            return;
-        }
-        let latency = self.profile_latency(profile);
-        let blocked = self.profile_ping_unavailable(Some(profile));
-        let button = self
-            .row_test_button(ui, latency, display)
-            .frame_when_inactive(false)
-            .truncate();
-        let response = ui
-            .add_enabled_ui(blocked.is_none(), |ui| {
-                ui.spacing_mut().button_padding.x = 1.0;
-                ui.put(rect, button)
-            })
-            .inner;
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                blocked.is_none(),
-                self.tr(Key::PingTest),
-            )
-        });
-        if let Some(reason) = blocked {
-            response.on_disabled_hover_text(self.tr(reason));
-            return;
-        }
-        if response.clicked() {
-            self.emit(Intent::ProbeProfile(profile.profile_uuid.clone()));
-        }
-        if let Some(value) = latency
-            && (display == PingDisplay::Icon || !matches!(value, ProfileLatency::Reachable { .. }))
-        {
-            response.on_hover_text(self.ping_status(value));
-        }
-    }
-
-    fn row_test_button(
-        &self,
-        ui: &egui::Ui,
-        latency: Option<ProfileLatency>,
-        display: PingDisplay,
-    ) -> egui::Button<'static> {
-        match latency {
-            None => egui::Button::new(
-                egui::RichText::new(self.tr(Key::TestServer)).color(ui.visuals().hyperlink_color),
-            ),
-            Some(value @ ProfileLatency::Reachable { milliseconds }) => {
-                let color = theme::ping_color(ui.visuals(), milliseconds);
-                if display == PingDisplay::Icon {
-                    egui::Button::new(egui::Atom::paint(
-                        egui::Vec2::splat(8.0),
-                        move |ui, args| {
-                            ui.painter().circle_filled(args.rect.center(), 4.0, color);
-                        },
-                    ))
-                } else {
-                    egui::Button::new(egui::RichText::new(self.ping_status(value)).color(color))
-                }
-            }
-            Some(_) => egui::Button::new(egui::Atom::paint(egui::Vec2::splat(18.0), |ui, args| {
-                paint_failure_badge(
-                    ui.painter(),
-                    args.rect.center(),
-                    theme::ping_failure_color(ui.visuals()),
-                    ui.visuals().extreme_bg_color,
-                );
-            })),
-        }
-    }
-
-    fn profile_ping_at(
-        &self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        profile: &ProfileSummary,
-        display: PingDisplay,
-    ) {
-        if self.profile_probe_pending(profile) {
-            egui::Spinner::new().paint_at(
-                ui,
-                egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.0)),
-            );
-            return;
-        }
-        if let Some(latency) = self.profile_latency(profile) {
-            ui.put(rect, |ui: &mut egui::Ui| {
-                self.ping_indicator(ui, latency, display)
-            });
-        }
-    }
-
-    pub(super) fn selected_profile_ping(
-        &self,
-        ui: &mut egui::Ui,
-        profile: Option<&ProfileSummary>,
-    ) {
-        if let Some(profile) = profile
-            && (self.profile_probe_pending(profile) || self.profile_latency(profile).is_some())
-        {
-            let provider = profile
-                .subscription_uuid
-                .as_deref()
-                .and_then(|uuid| self.subscription_provider(uuid))
-                .map(|provider| &provider.display);
-            let (rect, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
-            self.profile_ping_at(ui, rect, profile, self.group_ping_display(provider));
-        }
-    }
-
-    fn ping_indicator(
-        &self,
-        ui: &mut egui::Ui,
-        latency: ProfileLatency,
-        display: PingDisplay,
-    ) -> egui::Response {
-        let description = self.ping_status(latency);
-        let value = match latency {
-            ProfileLatency::Reachable { milliseconds } => {
-                let color = theme::ping_color(ui.visuals(), milliseconds);
-                if display == PingDisplay::Icon {
-                    return ping_badge(ui, color, false).on_hover_text(description);
-                }
-                egui::RichText::new(description.as_str())
-                    .small()
-                    .color(color)
-            }
-            _ => {
-                let color = theme::ping_failure_color(ui.visuals());
-                let badge = ping_badge(ui, color, true);
-                badge.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &description)
-                });
-                return badge.on_hover_text(description);
-            }
-        };
-        ui.add(
-            egui::Label::new(value)
-                .selectable(false)
-                .truncate()
-                .halign(egui::Align::Center),
-        )
-        .on_hover_text(description)
-    }
-
-    pub(in crate::view::widgets) fn profile_ping_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        profile: Option<&ProfileSummary>,
-        prominent: bool,
-    ) -> bool {
-        let pending = profile.is_some_and(|profile| self.profile_probe_pending(profile));
-        let label = self.tr(Key::PingTest);
-        let mut button = egui::Button::new(label).truncate();
-        if pending && !prominent {
-            let spinner = egui::Atom::paint(egui::Vec2::splat(14.0), |ui, args| {
-                egui::Spinner::new().paint_at(ui, args.rect);
-            });
-            button = egui::Button::new((label, spinner)).truncate();
-        }
-        if prominent {
-            button = button.min_size(egui::vec2(
-                ui.available_width().min(CONNECTION_CONTROL_WIDTH),
-                SELECTOR_HEIGHT,
-            ));
-        }
-        let blocked = self.profile_ping_unavailable(profile);
-        let response = ui.add_enabled(blocked.is_none(), button);
-        if let Some(reason) = blocked {
-            response.on_disabled_hover_text(self.tr(reason));
-            return false;
-        }
-        if let Some(profile) = profile {
-            let clicked = response.clicked();
-            if let Some(latency) = self.profile_latency(profile) {
-                response.on_hover_text(self.ping_status(latency));
-            }
-            if clicked {
-                self.emit(Intent::ProbeProfile(profile.profile_uuid.clone()));
-                return true;
-            }
-        }
-        false
-    }
-
-    fn profile_ping_unavailable(&self, profile: Option<&ProfileSummary>) -> Option<Key> {
-        self.probe_blocked()
-            .or_else(|| {
-                profile
-                    .filter(|profile| self.profile_probe_pending(profile))
-                    .map(|_| Key::Working)
-            })
-            .or_else(|| {
-                if self.snapshot.profiles.is_empty() {
-                    Some(Key::NoAvailableServers)
-                } else {
-                    profile.is_none().then_some(Key::SelectProfile)
-                }
-            })
-    }
-
-    pub(in crate::view::widgets) fn probe_blocked(&self) -> Option<Key> {
-        if self.snapshot.busy || self.view.subscription_refresh.is_some() {
-            Some(Key::Working)
-        } else if self.snapshot.cleanup_required {
-            Some(Key::CleanupRequired)
-        } else if !self.snapshot.profile_probe_available {
-            Some(Key::PingProxyUnavailable)
-        } else {
-            None
-        }
-    }
-
-    fn profile_latency(&self, profile: &ProfileSummary) -> Option<ProfileLatency> {
-        self.snapshot
-            .profile_latencies
-            .get(&profile.profile_uuid)
-            .copied()
-    }
-
-    fn profile_probe_pending(&self, profile: &ProfileSummary) -> bool {
-        self.probe_pending(&profile.profile_uuid)
-    }
-
-    fn probe_pending(&self, id: &str) -> bool {
-        self.snapshot.profile_probes.get(id).is_some_and(|status| {
-            matches!(
-                status.state,
-                vpn_presentation::session::ProfileProbeState::Queued
-                    | vpn_presentation::session::ProfileProbeState::Running
-            )
-        })
-    }
-
-    pub(in crate::view::widgets) fn ping_status(&self, latency: ProfileLatency) -> String {
-        match latency {
-            ProfileLatency::Reachable { milliseconds } => self.message(
-                Key::PingMilliseconds,
-                &[("time", &milliseconds.to_string())],
-            ),
-            ProfileLatency::TimedOut => self.tr(Key::PingTimedOut).to_owned(),
-            ProfileLatency::Unreachable => self.tr(Key::PingUnreachable).to_owned(),
-            ProfileLatency::CheckUnreachable => self.tr(Key::PingCheckUnreachable).to_owned(),
-            ProfileLatency::Failed(error) => {
-                let notice = model::ErrorNotice::Client(error);
-                notice
-                    .text_with_code(self.view.locale, notice.key())
-                    .into_owned()
-            }
-        }
     }
 
     fn profile_editor_button(
@@ -414,12 +129,58 @@ fn ping_badge(ui: &mut egui::Ui, color: egui::Color32, cross: bool) -> egui::Res
     response
 }
 
+struct ProfileRow {
+    select: egui::Rect,
+    edit: egui::Rect,
+    choice: egui::Rect,
+    compact: bool,
+}
+
+impl ProfileRow {
+    fn new(rect: egui::Rect) -> Self {
+        let compact = rect.width() < 225.0;
+        let action_width = if compact { 28.0 } else { 34.0 };
+        let split = rect.right() - action_width;
+        let choice = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+        let mut select_rect = choice;
+        select_rect.max.x = (choice.right() - if compact { 48.0 } else { 58.0 }).max(choice.left());
+        let edit = egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max);
+        Self {
+            select: select_rect,
+            choice,
+            compact,
+            edit,
+        }
+    }
+
+    fn ping_area(&self) -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(self.select.right(), self.choice.top()),
+            self.choice.max,
+        )
+    }
+}
+
+struct Identity<'a> {
+    name: &'a str,
+    subtitle: &'a str,
+    subtitle_tooltip: &'a str,
+}
+
+impl<'a> Identity<'a> {
+    fn new(name: &'a str, subtitle: &'a str, subtitle_tooltip: &'a str) -> Self {
+        Self {
+            name,
+            subtitle,
+            subtitle_tooltip,
+        }
+    }
+}
+
 fn server_identity(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    name: &str,
-    subtitle: &str,
-    subtitle_tooltip: &str,
+    mut labels: Identity<'_>,
     compact: bool,
     trailing_width: f32,
 ) {
@@ -432,15 +193,24 @@ fn server_identity(
         ui,
         egui::pos2(rect.left() + badge_x, rect.center().y),
         badge_size,
-        name,
+        labels.name,
     );
-    let name = server_name(name);
+    labels.name = server_name(labels.name);
     let left = rect.left() + left_padding;
     let right = (rect.right() - trailing_width).max(left);
     if compact {
-        compact_profile_text(ui, rect, left, right, name, subtitle, subtitle_tooltip);
+        compact_profile_text(ui, rect, left, right, labels);
         return;
     }
+    profile_text(ui, rect, (left, right), labels);
+}
+
+fn profile_text(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    (left, right): (f32, f32),
+    labels: Identity<'_>,
+) {
     let identity = egui::Rect::from_min_max(
         egui::pos2(left, rect.top() + 5.0),
         egui::pos2(right, rect.bottom() - 4.0),
@@ -452,6 +222,17 @@ fn server_identity(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     ui.spacing_mut().item_spacing.y = 1.0;
+    identity_labels(&mut ui, labels);
+}
+
+fn identity_labels(
+    ui: &mut egui::Ui,
+    Identity {
+        name,
+        subtitle,
+        subtitle_tooltip,
+    }: Identity<'_>,
+) {
     ui.add(
         egui::Label::new(egui::RichText::new(name).strong())
             .selectable(false)
@@ -471,9 +252,7 @@ fn compact_profile_text(
     row: egui::Rect,
     left: f32,
     right: f32,
-    name: &str,
-    subtitle: &str,
-    subtitle_tooltip: &str,
+    labels: Identity<'_>,
 ) {
     let top = egui::Rect::from_min_max(
         egui::pos2(left, row.top() + 3.0),
@@ -483,6 +262,19 @@ fn compact_profile_text(
         egui::pos2(left, row.center().y),
         egui::pos2(right, row.bottom() - 2.0),
     );
+    compact_labels(ui, top, bottom, labels);
+}
+
+fn compact_labels(
+    ui: &mut egui::Ui,
+    top: egui::Rect,
+    bottom: egui::Rect,
+    Identity {
+        name,
+        subtitle,
+        subtitle_tooltip,
+    }: Identity<'_>,
+) {
     let labels = [
         ("name", top, egui::RichText::new(name).strong(), name),
         (

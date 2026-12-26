@@ -91,16 +91,7 @@ impl InputState {
         frame: Frame,
         scale: f32,
     ) -> RawInput {
-        let bounds = Rect::from_min_size(Pos2::ZERO, frame.size_pixels / scale);
-        let mut raw = RawInput {
-            screen_rect: Some(bounds),
-            time: Some(frame.now_seconds),
-            ..RawInput::default()
-        };
-        let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
-        viewport.native_pixels_per_point = Some(frame.density);
-        viewport.inner_rect = Some(bounds);
-        viewport.focused = Some(true);
+        let mut raw = frame_input(frame, scale);
         if queue.reset_pointer
             && let Some((id, pos)) = self.primary.take()
         {
@@ -174,17 +165,7 @@ impl InputState {
     }
 
     fn key(&mut self, events: &mut Vec<Event>, code: i32, down: bool, meta: i32) {
-        const SHIFT: i32 = 0x01;
-        const ALT: i32 = 0x02;
-        const CTRL: i32 = 0x1000;
-        let ctrl = meta & CTRL != 0;
-        let modifiers = Modifiers {
-            alt: meta & ALT != 0,
-            ctrl,
-            shift: meta & SHIFT != 0,
-            command: ctrl,
-            ..Modifiers::NONE
-        };
+        let modifiers = key_modifiers(meta);
         if self.modifiers != modifiers {
             self.modifiers = modifiers;
             events.push(Event::ModifiersChanged(modifiers));
@@ -192,7 +173,7 @@ impl InputState {
         let Some(key) = egui_key(code) else {
             return;
         };
-        if ctrl && down && self.clipboard_shortcut(events, key) {
+        if modifiers.ctrl && down && self.clipboard_shortcut(events, key) {
             return;
         }
         events.push(Event::Key {
@@ -225,29 +206,61 @@ fn push_touch(events: &mut Vec<Event>, phase: TouchPhase, id: u64, pos: Pos2) {
     });
 }
 
+// Android KeyEvent.KEYCODE_* values. Text, including non-Latin scripts, arrives via IME.
+const ANDROID_KEYS: &[(i32, Key)] = &[
+    (19, Key::ArrowUp),
+    (20, Key::ArrowDown),
+    (21, Key::ArrowLeft),
+    (22, Key::ArrowRight),
+    (29, Key::A),
+    (31, Key::C),
+    (50, Key::V),
+    (52, Key::X),
+    (53, Key::Y),
+    (54, Key::Z),
+    (61, Key::Tab),
+    (62, Key::Space),
+    (66, Key::Enter),
+    (160, Key::Enter),
+    (67, Key::Backspace),
+    (92, Key::PageUp),
+    (93, Key::PageDown),
+    (111, Key::Escape),
+    (112, Key::Delete),
+    (122, Key::Home),
+    (123, Key::End),
+];
+
 fn egui_key(code: i32) -> Option<Key> {
-    // Android KeyEvent.KEYCODE_* values. Text, including non-Latin scripts, arrives via IME.
-    Some(match code {
-        19 => Key::ArrowUp,
-        20 => Key::ArrowDown,
-        21 => Key::ArrowLeft,
-        22 => Key::ArrowRight,
-        29 => Key::A,
-        31 => Key::C,
-        50 => Key::V,
-        52 => Key::X,
-        53 => Key::Y,
-        54 => Key::Z,
-        61 => Key::Tab,
-        62 => Key::Space,
-        66 | 160 => Key::Enter,
-        67 => Key::Backspace,
-        92 => Key::PageUp,
-        93 => Key::PageDown,
-        111 => Key::Escape,
-        112 => Key::Delete,
-        122 => Key::Home,
-        123 => Key::End,
-        _ => return None,
-    })
+    ANDROID_KEYS
+        .iter()
+        .find_map(|&(id, key)| (code == id).then_some(key))
+}
+
+fn frame_input(frame: Frame, scale: f32) -> RawInput {
+    let bounds = Rect::from_min_size(Pos2::ZERO, frame.size_pixels / scale);
+    let mut raw = RawInput {
+        screen_rect: Some(bounds),
+        time: Some(frame.now_seconds),
+        ..RawInput::default()
+    };
+    let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+    viewport.native_pixels_per_point = Some(frame.density);
+    viewport.inner_rect = Some(bounds);
+    viewport.focused = Some(true);
+    raw
+}
+
+fn key_modifiers(meta: i32) -> Modifiers {
+    const SHIFT: i32 = 0x01;
+    const ALT: i32 = 0x02;
+    const CTRL: i32 = 0x1000;
+    let ctrl = meta & CTRL != 0;
+    Modifiers {
+        alt: meta & ALT != 0,
+        ctrl,
+        shift: meta & SHIFT != 0,
+        command: ctrl,
+        ..Modifiers::NONE
+    }
 }

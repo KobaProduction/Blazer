@@ -85,6 +85,16 @@ fn prepare(payload: &[u8]) -> Result<ObserverPreparation, i32> {
         return Err(-1);
     }
     let request: serde_json::Value = serde_json::from_slice(payload).map_err(|_| -1)?;
+    let prepared = prepare_profile(&request)?;
+    let configuration = decorate(&request, &prepared)?;
+    let handle = register(prepared)?;
+    Ok(ObserverPreparation {
+        handle,
+        code: 0,
+        configuration: configuration.into(),
+    })
+}
+fn prepare_profile(request: &serde_json::Value) -> Result<PreparedObservatory, i32> {
     let source = request
         .get("observatoryProfile")
         .and_then(serde_json::Value::as_str)
@@ -94,9 +104,11 @@ fn prepare(payload: &[u8]) -> Result<ObserverPreparation, i32> {
         .map_err(|_| -1)?
         .try_into()
         .map_err(|_| -1)?;
-    let prepared = PreparedObservatory::for_embedded_profile(&profile)
+    PreparedObservatory::for_embedded_profile(&profile)
         .map_err(|_| -6)?
-        .ok_or(-6)?;
+        .ok_or(-6)
+}
+fn decorate(request: &serde_json::Value, prepared: &PreparedObservatory) -> Result<Vec<u8>, i32> {
     let mut document = request
         .get("configuration")
         .filter(|value| value["version"] == 1)
@@ -107,6 +119,9 @@ fn prepare(payload: &[u8]) -> Result<ObserverPreparation, i32> {
     if configuration.len() > MAX_PAYLOAD {
         return Err(-1);
     }
+    Ok(configuration)
+}
+fn register(prepared: PreparedObservatory) -> Result<u64, i32> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if handle == 0 {
         return Err(-8);
@@ -122,11 +137,7 @@ fn prepare(payload: &[u8]) -> Result<ObserverPreparation, i32> {
             monitor: None,
         },
     );
-    Ok(ObserverPreparation {
-        handle,
-        code: 0,
-        configuration: configuration.into(),
-    })
+    Ok(handle)
 }
 
 #[ffi_export]
@@ -174,15 +185,19 @@ pub fn blazer_observer_start(
     let Some(session) = sessions.get_mut(&handle) else {
         return -2;
     };
+    let control = NativeControl {
+        generation: core_generation,
+        ready,
+        select,
+    };
+    start_monitor(session, control)
+}
+fn start_monitor(session: &mut Session, control: NativeControl) -> i32 {
     let Some(prepared) = session.prepared.take() else {
         return -3;
     };
     let cancel = Cancellation::new(Arc::new(CancellationSignal::default()), 1);
-    let control = Arc::new(NativeControl {
-        generation: core_generation,
-        ready,
-        select,
-    });
+    let control = Arc::new(control);
     match prepared.start_with_control(&cancel, control) {
         Ok(monitor) => {
             session.monitor = Some(monitor);
@@ -263,14 +278,7 @@ mod tests {
         let prepared = blazer_observer_prepare(payload.as_slice().into());
         assert_eq!(prepared.code, 0);
         assert_ne!(prepared.handle, 0);
-        let records: serde_json::Value =
-            serde_json::from_slice(prepared.configuration.as_ref().as_ref()).unwrap();
-        assert_eq!(records["inbounds"].as_object().unwrap().len(), 1);
-        assert!(records.get("management").is_none());
-        assert_eq!(
-            records["inbounds"]["blazer-observer-0"]["protocol"]["username"],
-            "observer"
-        );
+        check_configuration(&prepared);
         blazer_observer_free_configuration(prepared.configuration);
         assert_eq!(blazer_observer_status(prepared.handle), 0);
         assert_eq!(blazer_observer_release_ports(prepared.handle), 0);
@@ -285,7 +293,16 @@ mod tests {
         );
         assert_next_session(&payload, prepared.handle);
     }
-
+    fn check_configuration(prepared: &ObserverPreparation) {
+        let records: serde_json::Value =
+            serde_json::from_slice(prepared.configuration.as_ref().as_ref()).unwrap();
+        assert_eq!(records["inbounds"].as_object().unwrap().len(), 1);
+        assert!(records.get("management").is_none());
+        assert_eq!(
+            records["inbounds"]["blazer-observer-0"]["protocol"]["username"],
+            "observer"
+        );
+    }
     fn assert_next_session(payload: &[u8], previous: u64) {
         let next = blazer_observer_prepare(payload.into());
         assert_eq!(next.code, 0);

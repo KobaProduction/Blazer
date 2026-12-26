@@ -37,25 +37,29 @@ mod windows {
         );
         UiHost {
             device_info: Some(device),
-            pick_configuration: Some(Arc::new(|title| {
-                rfd::FileDialog::new()
-                    .set_title(title)
-                    .add_filter("VPN", &["conf", "vpn", "vpnuri", "json", "txt"])
-                    .pick_file()
-                    .map(read_configuration)
-                    .transpose()
-            })),
-            pick_qr_image: Some(Arc::new(|title| {
-                rfd::FileDialog::new()
-                    .set_title(title)
-                    .add_filter("PNG / JPEG / WebP", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                    .map(decode_qr_file)
-                    .transpose()
-            })),
+            pick_configuration: Some(Arc::new(pick_configuration)),
+            pick_qr_image: Some(Arc::new(pick_qr_image)),
             capture_qr_image: Some(Arc::new(|| capture_qr_image().map(Some))),
             ..UiHost::default()
         }
+    }
+
+    fn pick_configuration(title: &str) -> Result<Option<String>, Key> {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("VPN", &["conf", "vpn", "vpnuri", "json", "txt"])
+            .pick_file()
+            .map(read_configuration)
+            .transpose()
+    }
+
+    fn pick_qr_image(title: &str) -> Result<Option<String>, Key> {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("PNG / JPEG / WebP", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+            .map(decode_qr_file)
+            .transpose()
     }
 
     fn read_configuration(path: PathBuf) -> Result<String, Key> {

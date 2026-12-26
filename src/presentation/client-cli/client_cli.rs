@@ -22,30 +22,37 @@ pub fn launch<S: ClientSession>(
     arguments: impl Iterator<Item = OsString>,
     open_session: impl FnOnce(SessionNotifier) -> Result<(S, bool), ClientError>,
 ) -> ExitCode {
-    let Ok(arguments) = arguments
-        .map(OsString::into_string)
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        eprintln!("Command arguments must be valid Unicode.");
-        return ExitCode::from(2);
-    };
-    let words: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let action = match Action::parse(&words) {
-        Ok(Some(action)) => action,
-        Ok(None) => {
-            render::help();
-            return ExitCode::SUCCESS;
-        }
-        Err(()) => {
-            eprintln!("Unsupported command. Use blazer --cli --help");
-            return ExitCode::from(2);
-        }
+    let action = match parse_arguments(arguments) {
+        Ok(action) => action,
+        Err(exit) => return exit,
     };
     match run(action, open_session) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{}", render::error_message(error));
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<Action, ExitCode> {
+    let Ok(arguments) = arguments
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Command arguments must be valid Unicode.");
+        return Err(ExitCode::from(2));
+    };
+    let words: Vec<_> = arguments.iter().map(String::as_str).collect();
+    match Action::parse(&words) {
+        Ok(Some(action)) => Ok(action),
+        Ok(None) => {
+            render::help();
+            Err(ExitCode::SUCCESS)
+        }
+        Err(()) => {
+            eprintln!("Unsupported command. Use blazer --cli --help");
+            Err(ExitCode::from(2))
         }
     }
 }
@@ -74,59 +81,86 @@ fn run_action(
 ) -> Result<(), ClientError> {
     let initial = wait_for(client, updates, |snapshot| !snapshot.busy)?;
     match action {
-        Action::Status => render::status(&initial, engine_present),
-        Action::Profiles => render::profiles(&initial),
-        Action::Subscriptions => render::subscriptions(&initial),
-        Action::Settings => render::settings(&initial),
-        Action::PingSettings => render::ping_settings(&initial),
-        Action::Diagnostics => render::diagnostics(&initial),
-        Action::ExportWireGuard(uuid) => {
-            let item = initial
-                .profiles
-                .iter()
-                .find(|p| p.profile_uuid == uuid)
-                .ok_or(ClientError::ProfileNotFound)?;
-            if !matches!(item.protocol.as_str(), "AmneziaWG" | "WireGuard") {
-                return Err(ClientError::UnsupportedFeature);
-            }
-            println!(
-                "{}",
-                item.source
-                    .as_ref()
-                    .ok_or(ClientError::UnsupportedFeature)?
-                    .expose()
-            );
-        }
-        Action::ExportAntiDpi(uuid) => {
-            let item = initial
-                .routing
-                .catalog
-                .lookup(&uuid)
-                .ok_or(ClientError::RoutingProfileMissing)?;
-            println!("{}", item.input.anti_dpi);
-        }
-        Action::Routing(uuid) => render::routing(&initial, uuid.as_deref())?,
-        Action::Serve(mode) => return serve_connection(client, updates, wakeup, mode),
-        Action::Execute(operation) => {
-            if let command::Operation::WireGuardEdit(uuid) = &operation {
-                let profile = initial
-                    .profiles
-                    .iter()
-                    .find(|p| p.profile_uuid == *uuid)
-                    .ok_or(ClientError::ProfileNotFound)?;
-                if !matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard") {
-                    return Err(ClientError::UnsupportedFeature);
-                }
-            }
-            let (command, completion) = operation.request(
-                io::stdin().lock(),
-                &initial.routing.catalog,
-                &initial.probe_settings,
-            )?;
-            let result = complete(client, updates, command)?;
-            render::completion(completion, &result)?;
-        }
+        Action::Serve(mode) => serve_connection(client, updates, wakeup, mode),
+        Action::Execute(operation) => execute_operation(client, updates, &initial, operation),
+        other => display(other, &initial, engine_present),
     }
+}
+
+fn display(
+    action: Action,
+    initial: &ClientSnapshot,
+    engine_present: bool,
+) -> Result<(), ClientError> {
+    match action {
+        Action::Status => render::status(initial, engine_present),
+        Action::Profiles => render::profiles(initial),
+        Action::Subscriptions => render::subscriptions(initial),
+        Action::Settings => render::settings(initial),
+        Action::PingSettings => render::ping_settings(initial),
+        Action::Diagnostics => render::diagnostics(initial),
+        Action::ExportWireGuard(uuid) => export_wireguard(initial, &uuid)?,
+        Action::ExportAntiDpi(uuid) => export_anti_dpi(initial, &uuid)?,
+        Action::Routing(uuid) => render::routing(initial, uuid.as_deref())?,
+        Action::Serve(_) | Action::Execute(_) => unreachable!("actions handled by run_action"),
+    }
+    Ok(())
+}
+
+fn wireguard<'a>(
+    initial: &'a ClientSnapshot,
+    uuid: &str,
+) -> Result<&'a client_core::ProfileSummary, ClientError> {
+    let item = initial
+        .profiles
+        .iter()
+        .find(|p| p.profile_uuid == uuid)
+        .ok_or(ClientError::ProfileNotFound)?;
+    if !matches!(item.protocol.as_str(), "AmneziaWG" | "WireGuard") {
+        return Err(ClientError::UnsupportedFeature);
+    }
+    Ok(item)
+}
+
+fn export_wireguard(initial: &ClientSnapshot, uuid: &str) -> Result<(), ClientError> {
+    let item = wireguard(initial, uuid)?;
+    println!(
+        "{}",
+        item.source
+            .as_ref()
+            .ok_or(ClientError::UnsupportedFeature)?
+            .expose()
+    );
+    Ok(())
+}
+
+fn export_anti_dpi(initial: &ClientSnapshot, uuid: &str) -> Result<(), ClientError> {
+    let item = initial
+        .routing
+        .catalog
+        .lookup(uuid)
+        .ok_or(ClientError::RoutingProfileMissing)?;
+    println!("{}", item.input.anti_dpi);
+    Ok(())
+}
+
+fn execute_operation(
+    client: &impl ClientSession,
+    updates: &Receiver<()>,
+    initial: &ClientSnapshot,
+    operation: command::Operation,
+) -> Result<(), ClientError> {
+    if let command::Operation::WireGuardEdit(uuid) = &operation {
+        wireguard(initial, uuid)?;
+    }
+    let (command, completion) = operation.request(
+        io::stdin().lock(),
+        &initial.routing.catalog,
+        &initial.probe_settings,
+    )?;
+    let result = complete(client, updates, command)?;
+    render::completion(completion, &result)?;
+
     Ok(())
 }
 
@@ -208,16 +242,7 @@ fn serve_connection(
 ) -> Result<(), ClientError> {
     let connected = complete(client, updates, ClientCommand::Connect { mode })?;
     render::connection(&connected, mode)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stdin_stop = stop.clone();
-    std::thread::Builder::new()
-        .name("blazer-headless-stdin".to_owned())
-        .spawn(move || {
-            let _ = io::stdin().lock().skip_until(b'\n');
-            stdin_stop.store(true, Ordering::Release);
-            let _ = wakeup.try_send(());
-        })
-        .map_err(|_| ClientError::EngineStart)?;
+    let stop = watch_stdin(wakeup)?;
 
     loop {
         let snapshot = client.snapshot();
@@ -229,4 +254,18 @@ fn serve_connection(
         }
         updates.recv().map_err(|_| ClientError::EngineStopped)?;
     }
+}
+
+fn watch_stdin(wakeup: SyncSender<()>) -> Result<Arc<AtomicBool>, ClientError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stdin_stop = stop.clone();
+    std::thread::Builder::new()
+        .name("blazer-headless-stdin".to_owned())
+        .spawn(move || {
+            let _ = io::stdin().lock().skip_until(b'\n');
+            stdin_stop.store(true, Ordering::Release);
+            let _ = wakeup.try_send(());
+        })
+        .map_err(|_| ClientError::EngineStart)?;
+    Ok(stop)
 }

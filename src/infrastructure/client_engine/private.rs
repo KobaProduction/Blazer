@@ -157,29 +157,20 @@ pub(super) fn hidden_command(path: &Path) -> Command {
 mod tests {
     use super::*;
 
-    #[test]
-    fn windows_releases_runtime_profile_after_abrupt_owner_exit() {
-        const CHILD_DIRECTORY: &str = "BLAZER_TEST_RUNTIME_PROFILE_DIRECTORY";
-        const ABRUPT_EXIT: i32 = 57;
-        if let Some(root) = std::env::var_os(CHILD_DIRECTORY) {
-            let mut directory = PrivateDirectory::create(Path::new(&root)).unwrap();
-            let path = directory.write_profile(b"child fixture").unwrap();
-            assert_eq!(fs::read(path).unwrap(), b"child fixture");
-            std::process::exit(ABRUPT_EXIT);
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        let mut live = PrivateDirectory::create(root.path()).unwrap();
-        let live_profile = live.write_profile(b"live fixture").unwrap();
+    const CHILD_DIRECTORY: &str = "BLAZER_TEST_RUNTIME_PROFILE_DIRECTORY";
+    const ABRUPT_EXIT: i32 = 57;
+    fn run_child(root: &Path) {
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "client_engine::private::tests::windows_releases_runtime_profile_after_abrupt_owner_exit",
             ])
-            .env(CHILD_DIRECTORY, root.path())
+            .env(CHILD_DIRECTORY, root)
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(ABRUPT_EXIT));
+    }
+    fn check_entries(live: &PrivateDirectory, live_profile: &Path) {
         let entries = fs::read_dir(live.0.parent().unwrap())
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
@@ -196,6 +187,21 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn windows_releases_runtime_profile_after_abrupt_owner_exit() {
+        if let Some(root) = std::env::var_os(CHILD_DIRECTORY) {
+            let mut directory = PrivateDirectory::create(Path::new(&root)).unwrap();
+            let path = directory.write_profile(b"child fixture").unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"child fixture");
+            std::process::exit(ABRUPT_EXIT);
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut live = PrivateDirectory::create(root.path()).unwrap();
+        let live_profile = live.write_profile(b"live fixture").unwrap();
+        run_child(root.path());
+        check_entries(&live, &live_profile);
         drop(live);
         assert!(!live_profile.exists());
     }

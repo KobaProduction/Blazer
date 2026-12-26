@@ -2,8 +2,8 @@
 //! equivalent renders and is never opened, closed or transferred here.
 use super::{AndroidPlatform, runtime_protocol::Revision};
 use crate::client_engine::{render_android_routed, runtime_edit::profile_edits};
+use vpn_application::client::RoutedProfile;
 use vpn_application::session::RuntimeUpdateError as Failure;
-use vpn_domain::{client::ProxyProfile, routing::RoutingProfile};
 
 pub(super) struct Session {
     handle: i64,
@@ -41,18 +41,19 @@ impl Session {
     pub(super) fn apply(
         &mut self,
         hooks: &AndroidPlatform,
-        old: &ProxyProfile,
-        new: &ProxyProfile,
-        current: Option<&RoutingProfile>,
-        next: Option<&RoutingProfile>,
+        old: RoutedProfile<'_>,
+        new: RoutedProfile<'_>,
         policy: vpn_domain::routing::FlowPolicy,
     ) -> Result<(), Failure> {
         let render =
             |profile, policy| render_android_routed(profile, self.descriptor, self.port, policy);
-        let (Ok(before), Ok(after)) = (render(old, current), render(new, next)) else {
+        let (Ok(before), Ok(after)) = (
+            render(old.profile, old.routing),
+            render(new.profile, new.routing),
+        ) else {
             return Err(Failure::Rejected);
         };
-        let changes = profile_edits(old, new, before, after, self.probe_listener)
+        let changes = profile_edits(old.profile, new.profile, before, after, self.probe_listener)
             .ok_or(Failure::Unsupported)?;
         if changes.is_empty() {
             return Ok(());

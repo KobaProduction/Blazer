@@ -21,6 +21,12 @@ use crate::session::{ModeCapabilities, ProfileLatency, RoutingProfile, Telemetry
 pub use ports::*;
 pub use probe::{PreparedProfileProbe, ProbeRevision};
 
+pub struct TelemetryChange {
+    pub mode: TelemetryMode,
+    pub endpoint: String,
+    pub bearer: TelemetryBearerChange,
+}
+
 pub struct ClientApplication {
     catalog: Catalog,
     saved_network: Option<Box<Catalog>>,
@@ -42,10 +48,7 @@ struct ActiveConnection {
 }
 
 impl ClientApplication {
-    pub fn load(services: ClientServices) -> Result<Self, ClientError> {
-        let mut catalog = services.store.load()?.unwrap_or_default();
-        catalog.validate()?;
-        let capabilities = services.engine.capabilities();
+    fn choose_supported_mode(catalog: &mut Catalog, capabilities: ModeCapabilities) {
         if !capabilities.supports(catalog.settings.connection_mode)
             && let Some(mode) = [
                 ConnectionMode::LocalProxy,
@@ -57,6 +60,12 @@ impl ClientApplication {
         {
             catalog.settings.connection_mode = mode;
         }
+    }
+
+    pub fn load(services: ClientServices) -> Result<Self, ClientError> {
+        let mut catalog = services.store.load()?.unwrap_or_default();
+        catalog.validate()?;
+        Self::choose_supported_mode(&mut catalog, services.engine.capabilities());
         Ok(Self {
             catalog,
             saved_network: None,
@@ -185,27 +194,34 @@ impl ClientApplication {
         Ok(())
     }
 
+    fn profile_index(catalog: &Catalog) -> HashMap<&str, &CatalogProfile> {
+        catalog
+            .profiles
+            .iter()
+            .map(|item| (item.profile.profile_uuid.as_str(), item))
+            .collect()
+    }
+
+    fn same_probe_target(
+        previous: &Catalog,
+        old: &CatalogProfile,
+        candidate: &Catalog,
+        new: &CatalogProfile,
+    ) -> bool {
+        old.profile.host == new.profile.host
+            && old.profile.port == new.profile.port
+            && old.profile.same_connection_settings(&new.profile)
+            && previous.routing.for_profile(old) == candidate.routing.for_profile(new)
+    }
+
     fn publish_catalog(&mut self, candidate: Catalog) {
         if !self.profile_latencies.is_empty() {
-            let old_profiles = self
-                .catalog
-                .profiles
-                .iter()
-                .map(|item| (item.profile.profile_uuid.as_str(), item))
-                .collect::<HashMap<_, _>>();
-            let new_profiles = candidate
-                .profiles
-                .iter()
-                .map(|item| (item.profile.profile_uuid.as_str(), item))
-                .collect::<HashMap<_, _>>();
+            let old_profiles = Self::profile_index(&self.catalog);
+            let new_profiles = Self::profile_index(&candidate);
             self.profile_latencies.retain(|uuid, _| {
                 if let Some(new) = new_profiles.get(uuid.as_str()) {
                     return old_profiles.get(uuid.as_str()).is_some_and(|old| {
-                        old.profile.host == new.profile.host
-                            && old.profile.port == new.profile.port
-                            && old.profile.same_connection_settings(&new.profile)
-                            && self.catalog.routing.for_profile(old)
-                                == candidate.routing.for_profile(new)
+                        Self::same_probe_target(&self.catalog, old, &candidate, new)
                     });
                 }
                 candidate
@@ -224,33 +240,40 @@ impl ClientApplication {
         self.commit(candidate)
     }
 
+    fn manual_settings(
+        &self,
+        mut settings: TelemetrySettings,
+        change: TelemetryChange,
+    ) -> Result<TelemetrySettings, ClientError> {
+        let endpoint = change.endpoint.trim_matches(' ');
+        TelemetrySettings::validate_endpoint(endpoint)?;
+        let canonical = self.services.source.endpoint(endpoint)?;
+        let canonical = canonical.url.expose();
+        settings.bearer_token = match change.bearer {
+            TelemetryBearerChange::Keep if settings.endpoint.as_deref() == Some(canonical) => {
+                settings.bearer_token
+            }
+            TelemetryBearerChange::Keep | TelemetryBearerChange::Clear => None,
+            TelemetryBearerChange::Replace(token) => Some(Secret::new(token)),
+        };
+        settings.endpoint = Some(canonical.to_owned());
+        settings.validate()?;
+        TelemetrySettings::validate_transport(canonical, settings.bearer_token.is_some())?;
+        Ok(settings)
+    }
+
     pub fn set_telemetry_settings(
         &mut self,
-        mode: TelemetryMode,
-        endpoint: String,
-        bearer: TelemetryBearerChange,
+        change: TelemetryChange,
         cancel: &Cancellation,
         verify_manual: impl FnOnce(&TelemetrySettings, &Cancellation) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         cancel.check()?;
         let current = &self.catalog.settings.telemetry;
         let mut settings = current.clone();
-        settings.mode = mode;
-        if mode == TelemetryMode::Manual {
-            let endpoint = endpoint.trim_matches(' ');
-            TelemetrySettings::validate_endpoint(endpoint)?;
-            let canonical = self.services.source.endpoint(endpoint)?;
-            let canonical = canonical.url.expose();
-            settings.bearer_token = match bearer {
-                TelemetryBearerChange::Keep if settings.endpoint.as_deref() == Some(canonical) => {
-                    settings.bearer_token
-                }
-                TelemetryBearerChange::Keep | TelemetryBearerChange::Clear => None,
-                TelemetryBearerChange::Replace(token) => Some(Secret::new(token)),
-            };
-            settings.endpoint = Some(canonical.to_owned());
-            settings.validate()?;
-            TelemetrySettings::validate_transport(canonical, settings.bearer_token.is_some())?;
+        settings.mode = change.mode;
+        if change.mode == TelemetryMode::Manual {
+            settings = self.manual_settings(settings, change)?;
             verify_manual(&settings, cancel)?;
         }
         cancel.check()?;

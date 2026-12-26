@@ -100,43 +100,10 @@ pub(super) fn apply(document: &mut Value, overlay: &Overlay) -> Result<(), Clien
     let mut profiles = document["settings"]["anti_dpi_profiles"].clone();
     let local = policy(overlay.local.as_ref())?;
     let remote = policy(overlay.provider.as_ref())?;
-    let mut priority = Vec::new();
-    let mut blocks = Vec::new();
-    let mut mandatory = Vec::new();
-    if let Some(provider) = &overlay.provider {
-        for rule in &provider.rules {
-            let mut value = render_rule(rule)?;
-            if rule.action == RouteAction::Block {
-                blocks.push(value);
-            } else if rule.action == RouteAction::Direct && has_binding(select(&remote, &value)) {
-                let selected = if overlay.replace_provider {
-                    &local
-                } else {
-                    &remote
-                };
-                bind(&mut value, selected, "provider", &mut profiles, true)?;
-                mandatory.push(value);
-            }
-        }
-    }
-    if overlay.priority
-        && let Some(input) = &overlay.local
-    {
-        for rule in input
-            .rules
-            .iter()
-            .filter(|r| r.action == RouteAction::Direct)
-        {
-            let mut value = render_rule(rule)?;
-            bind(&mut value, &local, "local", &mut profiles, true)?;
-            priority.push(value);
-        }
-    }
-    if !overlay.override_blocks {
-        std::mem::swap(&mut blocks, &mut priority);
-    }
-    priority.append(&mut blocks);
-    priority.append(&mut mandatory);
+    let mut order = RuleOrder::default();
+    order.add_provider(overlay, &local, &remote, &mut profiles)?;
+    order.add_local(overlay, &local, &mut profiles)?;
+    let mut priority = order.into_rules(overlay.override_blocks);
     let rules = document["routing"][super::super::config::MAIN_INGRESS]["rules"]
         .as_array_mut()
         .ok_or(ClientError::EngineInvalid)?;
@@ -146,6 +113,72 @@ pub(super) fn apply(document: &mut Value, overlay: &Overlay) -> Result<(), Clien
         document["settings"]["anti_dpi_profiles"] = profiles;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct RuleOrder {
+    priority: Vec<Value>,
+    blocks: Vec<Value>,
+    mandatory: Vec<Value>,
+}
+
+impl RuleOrder {
+    fn add_provider(
+        &mut self,
+        overlay: &Overlay,
+        local: &Value,
+        remote: &Value,
+        profiles: &mut Value,
+    ) -> Result<(), ClientError> {
+        let Some(provider) = &overlay.provider else {
+            return Ok(());
+        };
+        let selected = if overlay.replace_provider {
+            local
+        } else {
+            remote
+        };
+        for rule in &provider.rules {
+            let mut value = render_rule(rule)?;
+            if rule.action == RouteAction::Block {
+                self.blocks.push(value);
+            } else if rule.action == RouteAction::Direct && has_binding(select(remote, &value)) {
+                bind(&mut value, selected, "provider", profiles, true)?;
+                self.mandatory.push(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_local(
+        &mut self,
+        overlay: &Overlay,
+        local: &Value,
+        profiles: &mut Value,
+    ) -> Result<(), ClientError> {
+        let Some(input) = overlay.local.as_ref().filter(|_| overlay.priority) else {
+            return Ok(());
+        };
+        for rule in input
+            .rules
+            .iter()
+            .filter(|r| r.action == RouteAction::Direct)
+        {
+            let mut value = render_rule(rule)?;
+            bind(&mut value, local, "local", profiles, true)?;
+            self.priority.push(value);
+        }
+        Ok(())
+    }
+
+    fn into_rules(mut self, override_blocks: bool) -> Vec<Value> {
+        if !override_blocks {
+            std::mem::swap(&mut self.blocks, &mut self.priority);
+        }
+        self.priority.append(&mut self.blocks);
+        self.priority.append(&mut self.mandatory);
+        self.priority
+    }
 }
 
 fn has_binding(rule: &Value) -> bool {
@@ -180,7 +213,6 @@ mod tests {
         });
         for replace_provider in [false, true] {
             for override_blocks in [false, true] {
-                let mut doc = json!({"routing":{"blazer-ingress":{"rules":[]}}});
                 let overlay = Overlay {
                     provider: Some(remote.clone()),
                     local: Some(local.clone()),
@@ -188,17 +220,25 @@ mod tests {
                     override_blocks,
                     replace_provider,
                 };
-                apply(&mut doc, &overlay).unwrap();
-                let rules = &doc["routing"]["blazer-ingress"]["rules"];
-                assert_eq!(rules[0]["action"]["type"] == "reject", !override_blocks);
-                assert_eq!(rules[2]["require_anti_dpi"], true);
-                assert_eq!(rules[2]["match"]["domain"][0], "provider.test");
-                let key = rules[2]["anti_dpi"].as_str().unwrap();
-                assert_eq!(
-                    doc["settings"]["anti_dpi_profiles"][key]["strategy"] == "tcp_write_split",
-                    replace_provider
-                );
+                check_order(&overlay);
             }
         }
+    }
+
+    fn check_order(overlay: &Overlay) {
+        let mut doc = json!({"routing":{"blazer-ingress":{"rules":[]}}});
+        apply(&mut doc, overlay).unwrap();
+        let rules = &doc["routing"]["blazer-ingress"]["rules"];
+        assert_eq!(
+            rules[0]["action"]["type"] == "reject",
+            !overlay.override_blocks
+        );
+        assert_eq!(rules[2]["require_anti_dpi"], true);
+        assert_eq!(rules[2]["match"]["domain"][0], "provider.test");
+        let key = rules[2]["anti_dpi"].as_str().unwrap();
+        assert_eq!(
+            doc["settings"]["anti_dpi_profiles"][key]["strategy"] == "tcp_write_split",
+            overlay.replace_provider
+        );
     }
 }

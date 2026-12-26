@@ -96,9 +96,9 @@ impl RoutingCatalog {
         Some(local)
     }
 
-    pub(super) fn overlay(&self, source: Option<&str>) -> Option<Box<Overlay>> {
+    fn provider_overlay(&self, source: Option<&str>) -> Option<RoutingInput> {
         let options = &self.options;
-        let provider = source
+        source
             .and_then(|id| self.providers.get(id))
             .filter(|p| {
                 (!p.input.anti_dpi.is_empty()
@@ -108,7 +108,11 @@ impl RoutingCatalog {
                         .any(|rule| rule.action == RouteAction::Direct))
                     || (options.enabled && options.priority)
             })
-            .map(|p| p.input.clone());
+            .map(|p| p.input.clone())
+    }
+    pub(super) fn overlay(&self, source: Option<&str>) -> Option<Box<Overlay>> {
+        let options = &self.options;
+        let provider = self.provider_overlay(source);
         let local = self
             .local()
             .filter(|_| {
@@ -129,8 +133,8 @@ impl RoutingCatalog {
     }
 }
 
-pub fn standalone_profile() -> CatalogProfile {
-    let graph = ProxyGraph {
+fn local_graph() -> ProxyGraph {
+    ProxyGraph {
         outbounds: vec![GraphOutbound {
             tag: "local".into(),
             kind: GraphOutboundKind::Direct,
@@ -140,7 +144,10 @@ pub fn standalone_profile() -> CatalogProfile {
         default_target: GraphTarget::Outbound("local".into()),
         dns: Default::default(),
         observatory: None,
-    };
+    }
+}
+pub fn standalone_profile() -> CatalogProfile {
+    let graph = local_graph();
     CatalogProfile {
         subscription_uuid: None,
         profile: ProxyProfile {

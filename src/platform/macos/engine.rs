@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use vpn_application::client::{Cancellation, ClientEnginePort, EngineRuntime, ProxyProfile};
 use vpn_infrastructure::client_engine::BlazeCoreProcess;
-use vpn_presentation::session::{ClientError, ConnectionMode, ModeCapabilities, RoutingProfile};
+use vpn_presentation::session::{ClientError, ConnectionMode, ModeCapabilities};
 
 use crate::tunnel_control::AppleTunnel;
 
@@ -33,13 +33,22 @@ impl ClientEnginePort for MacEngine {
     fn prepare_profile_probe(
         &self,
         profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        reuse: bool,
+        vpn_application::client::ProbeContext {
+            active,
+            reuse_active_proxy: reuse,
+        }: vpn_application::client::ProbeContext<'_>,
         settings: &vpn_presentation::session::ProbeSettings,
         routing: Option<vpn_presentation::session::RoutingProfile>,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
-        self.proxy
-            .prepare_profile_probe(profile, active, reuse, settings, routing)
+        self.proxy.prepare_profile_probe(
+            profile,
+            vpn_application::client::ProbeContext {
+                active,
+                reuse_active_proxy: reuse,
+            },
+            settings,
+            routing,
+        )
     }
     fn capabilities(&self) -> ModeCapabilities {
         ModeCapabilities {
@@ -59,13 +68,22 @@ impl ClientEnginePort for MacEngine {
     fn probe_tunnel(
         &self,
         profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        reuse_active_proxy: bool,
+        vpn_application::client::ProbeContext {
+            active,
+            reuse_active_proxy,
+        }: vpn_application::client::ProbeContext<'_>,
         settings: &vpn_presentation::session::ProbeSettings,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
-        self.proxy
-            .probe_tunnel(profile, active, reuse_active_proxy, settings, cancel)
+        self.proxy.probe_tunnel(
+            profile,
+            vpn_application::client::ProbeContext {
+                active,
+                reuse_active_proxy,
+            },
+            settings,
+            cancel,
+        )
     }
 
     fn supports_routing(&self, mode: ConnectionMode) -> bool {
@@ -79,22 +97,30 @@ impl ClientEnginePort for MacEngine {
         port: u16,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
-        self.start_with_routing(mode, profile, port, None, cancel)
+        self.start_with_routing(
+            mode,
+            vpn_application::client::RoutedProfile::new(profile, None),
+            port,
+            cancel,
+        )
     }
 
     fn start_with_routing(
         &mut self,
         mode: ConnectionMode,
-        profile: &ProxyProfile,
+        vpn_application::client::RoutedProfile {profile, routing}: vpn_application::client::RoutedProfile<'_>,
         port: u16,
-        routing: Option<&RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         if self.active.is_some() {
             return Err(ClientError::DisconnectFirst);
         }
-        self.adapter(mode)
-            .start_with_routing(mode, profile, port, routing, cancel)?;
+        self.adapter(mode).start_with_routing(
+            mode,
+            vpn_application::client::RoutedProfile::new(profile, routing),
+            port,
+            cancel,
+        )?;
         self.active = Some(mode);
         Ok(())
     }

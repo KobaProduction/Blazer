@@ -1,7 +1,5 @@
-use std::{cell::Cell, fmt, net::IpAddr};
-
-use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
+use std::net::IpAddr;
 use vpn_application::client::{ProfileUnavailableReason, UnavailableProfile};
 use vpn_domain::client::TcpProbeEndpoint;
 
@@ -86,24 +84,7 @@ fn append_wrapped_outbounds(
         }
         return budget.retain(xray_graph::parse(document)?, profiles);
     }
-    fields(document, &["outbounds", "inbounds", "log"])?;
-    if outbounds.is_empty() {
-        return Err(ClientError::InvalidSubscription);
-    }
-    let xray = outbounds
-        .iter()
-        .all(|outbound| outbound.get("protocol").is_some_and(Value::is_string));
-    wrapper_options(document, xray)?;
-    if outbounds.len() > MAX_PROFILES - profiles.len() {
-        return Err(ClientError::PayloadTooLarge);
-    }
-    for outbound in outbounds {
-        if static_xray_outbound(outbound, xray)? {
-            continue;
-        }
-        budget.retain(parse_outbound(outbound)?, profiles)?;
-    }
-    Ok(())
+    append_proxies(document, outbounds, profiles, budget)
 }
 
 fn wrapper_options(document: &Value, xray: bool) -> Result<(), ClientError> {
@@ -156,17 +137,9 @@ pub(super) fn append_subscription_entries(
         .as_array()
         .map_or(std::slice::from_ref(&value), Vec::as_slice);
     for item in items {
-        if ["error", "errors", "message"]
-            .iter()
-            .any(|key| item.get(key).is_some())
-        {
-            return Err(ClientError::InvalidSubscription);
-        }
+        reject_error_envelope(item)?;
         if blazecore::recognizes(item) {
-            for (name, outbound) in &blazecore::outbounds(item)? {
-                let profile = blazecore::parse(item, name, outbound);
-                append_normalized_outbound(outbound, Some(name), profile, profiles)?;
-            }
+            append_core(item, profiles)?;
             continue;
         }
         match (item.as_str(), item.get("outbounds")) {
@@ -178,50 +151,19 @@ pub(super) fn append_subscription_entries(
     Ok(())
 }
 
-fn append_subscription_wrapper(
-    document: &Value,
-    outbounds: &Value,
-    profiles: &mut SubscriptionProfiles,
-) -> Result<(), ClientError> {
-    let Some(outbounds) = outbounds.as_array() else {
-        return append_subscription_outbound(document, None, profiles);
-    };
-    if outbounds.len() > MAX_PROFILES {
-        return Err(ClientError::PayloadTooLarge);
-    }
-    if !outbounds.iter().any(is_proxy_outbound) {
-        return append_subscription_outbound(document, None, profiles);
-    }
-    let name = optional_str(document, "remarks")?.unwrap_or_default();
-    if let Some(outbound) = standalone_xray_xhttp(document, outbounds) {
-        return append_normalized_outbound(
-            outbound,
-            Some(name),
-            parse_wrapped_xhttp(document, outbound),
-            profiles,
-        );
-    }
-    if xray_graph::recognizes(document) {
-        return profiles.append(xray_graph::parse(document), true, |reason| {
-            unavailable_wrapper(outbounds, name, reason)
-        });
-    }
-    let xray = outbounds
+fn reject_error_envelope(item: &Value) -> Result<(), ClientError> {
+    if ["error", "errors", "message"]
         .iter()
-        .filter(|outbound| is_proxy_outbound(outbound))
-        .all(|outbound| outbound.get("protocol").is_some_and(Value::is_string));
-    if !independent_outbounds(document, outbounds, xray)? {
-        return append_unavailable_wrapper(outbounds, name, profiles);
+        .any(|key| item.get(key).is_some())
+    {
+        return Err(ClientError::InvalidSubscription);
     }
-    let single_proxy = outbounds
-        .iter()
-        .filter(|value| is_proxy_outbound(value))
-        .count()
-        == 1;
-    for outbound in outbounds {
-        if !static_xray_outbound(outbound, true)? {
-            append_subscription_outbound(outbound, single_proxy.then_some(name), profiles)?;
-        }
+    Ok(())
+}
+fn append_core(item: &Value, profiles: &mut SubscriptionProfiles) -> Result<(), ClientError> {
+    for (name, outbound) in &blazecore::outbounds(item)? {
+        let profile = blazecore::parse(item, name, outbound);
+        append_normalized_outbound(outbound, Some(name), profile, profiles)?;
     }
     Ok(())
 }
@@ -250,129 +192,8 @@ fn unavailable_wrapper(
         .with_probe_endpoint(only_proxy.and_then(tcp_probe_endpoint))
 }
 
-fn standalone_xray_xhttp<'a>(document: &Value, outbounds: &'a [Value]) -> Option<&'a Value> {
-    let (proxy, static_outbounds) = outbounds.split_first()?;
-    // AsIs and no rules leave the first outbound as the only route. A plain global DNS
-    // list is unused by this route; its outbound has no local DNS resolution directive.
-    (is_proxy_outbound(proxy)
-        && proxy.get("protocol").is_some_and(Value::is_string)
-        && xray::uses_xhttp(proxy)
-        && fields(
-            document,
-            &["outbounds", "inbounds", "log", "remarks", "routing", "dns"],
-        )
-        .is_ok()
-        && wrapper_options(document, true).is_ok()
-        && check_empty(document, "inbounds", |value| {
-            value.as_array().is_some_and(|inbounds| {
-                inbounds.iter().all(|inbound| {
-                    matches!(
-                        inbound.get("protocol").and_then(Value::as_str),
-                        Some("socks" | "http")
-                    )
-                })
-            })
-        })
-        .is_ok()
-        && baseline_xray_routing(document)
-        && static_outbounds.iter().all(|outbound| {
-            matches!(static_xray_outbound(outbound, true), Ok(true))
-                && check_empty(outbound, "settings", |settings| {
-                    settings.as_object().is_some_and(Map::is_empty)
-                })
-                .is_ok()
-        }))
-    .then_some(proxy)
-}
-
-fn baseline_xray_routing(document: &Value) -> bool {
-    check_empty(document, "routing", |routing| {
-        fields(routing, &["domainStrategy", "rules"]).is_ok()
-            && check_empty(routing, "domainStrategy", |strategy| {
-                strategy.as_str() == Some("AsIs")
-            })
-            .is_ok()
-            && check_empty(routing, "rules", |rules| {
-                rules.as_array().is_some_and(Vec::is_empty)
-            })
-            .is_ok()
-    })
-    .is_ok()
-        && check_empty(document, "dns", |dns| {
-            fields(dns, &["servers"]).is_ok()
-                && check_empty(dns, "servers", |servers| {
-                    servers.as_array().is_some_and(|servers| {
-                        servers.iter().all(|server| {
-                            server
-                                .as_str()
-                                .is_some_and(|ip| ip.parse::<IpAddr>().is_ok())
-                        })
-                    })
-                })
-                .is_ok()
-        })
-        .is_ok()
-}
-
-fn parse_wrapped_xhttp(document: &Value, outbound: &Value) -> Result<ProxyProfile, ClientError> {
-    let mut profile = parse_outbound(outbound)?;
-    apply_wrapper_name(&mut profile, optional_str(document, "remarks")?);
-    let source =
-        serde_json::to_string_pretty(document).map_err(|_| ClientError::InvalidSubscription)?;
-    profile.source = Some(vpn_domain::client::Secret::new(source));
-    Ok(profile)
-}
-
-fn independent_outbounds(
-    document: &Value,
-    outbounds: &[Value],
-    xray: bool,
-) -> Result<bool, ClientError> {
-    // Only recognize configuration sections here. An API error envelope may also have an outbounds field.
-    fields(
-        document,
-        &[
-            "outbounds",
-            "inbounds",
-            "log",
-            "remarks",
-            "routing",
-            "route",
-            "dns",
-            "api",
-            "stats",
-            "policy",
-            "observatory",
-            "burstObservatory",
-            "fakedns",
-            "reverse",
-            "services",
-            "endpoints",
-            "experimental",
-            "ntp",
-            "metrics",
-            "transport",
-        ],
-    )
-    .map_err(|_| ClientError::InvalidSubscription)?;
-    Ok(
-        fields(document, &["outbounds", "inbounds", "log", "remarks"]).is_ok()
-            && wrapper_options(document, xray).is_ok()
-            && outbounds
-                .iter()
-                .all(|outbound| static_xray_outbound(outbound, true).is_ok()),
-    )
-}
-
-fn wrapper_protocol(outbounds: &[Value]) -> Option<&'static str> {
-    let mut protocols = outbounds
-        .iter()
-        .filter(|value| is_proxy_outbound(value))
-        .map(outbound_protocol);
-    let first = protocols.next().flatten()?;
-    protocols.all(|label| label == Some(first)).then_some(first)
-}
-
+mod wrapper;
+use wrapper::*;
 fn append_subscription_outbound(
     outbound: &Value,
     wrapper_name: Option<&str>,
@@ -429,26 +250,28 @@ fn tcp_probe_endpoint(outbound: &Value) -> Option<TcpProbeEndpoint> {
         return None;
     }
     let (host, port) = if let Some(kind) = outbound.get("protocol").and_then(Value::as_str) {
-        let stream = outbound.get("streamSettings");
-        if let Some(stream) = stream {
-            if !stream.is_object() || stream.get("sockopt").is_some() {
-                return None;
-            }
-            if stream
-                .get("network")
-                .is_some_and(|network| !network.as_str().is_some_and(is_tcp_transport))
-            {
-                return None;
-            }
-        }
-        let server = xray::endpoint(kind, outbound.get("settings")?).ok()?;
-        (string(server, "address").ok()?, port(server, "port").ok()?)
+        xray_tcp_address(kind, outbound)?
     } else {
         sing_box_tcp_address(outbound)?
     };
     TcpProbeEndpoint::new(&endpoint_host(host).ok()?, port)
 }
-
+fn xray_tcp_address<'a>(kind: &str, outbound: &'a Value) -> Option<(&'a str, u16)> {
+    let stream = outbound.get("streamSettings");
+    if let Some(stream) = stream {
+        if !stream.is_object() || stream.get("sockopt").is_some() {
+            return None;
+        }
+        if stream
+            .get("network")
+            .is_some_and(|network| !network.as_str().is_some_and(is_tcp_transport))
+        {
+            return None;
+        }
+    }
+    let server = xray::endpoint(kind, outbound.get("settings")?).ok()?;
+    Some((string(server, "address").ok()?, port(server, "port").ok()?))
+}
 fn sing_box_tcp_address(outbound: &Value) -> Option<(&str, u16)> {
     let kind = outbound.get("type")?.as_str()?;
     if !matches!(
@@ -503,11 +326,8 @@ fn outbound_protocol(value: &Value) -> Option<&'static str> {
         .and_then(protocol_label)
 }
 
-pub(crate) fn parse_value(input: &str) -> Result<Value, ClientError> {
-    serde_json::from_str::<UniqueValue>(input)
-        .map(|value| value.0)
-        .map_err(|_| ClientError::InvalidSubscription)
-}
+mod unique;
+pub(crate) use unique::parse_value;
 
 pub(super) fn fields(value: &Value, allowed: &[&str]) -> Result<(), ClientError> {
     let object = value.as_object().ok_or(ClientError::InvalidSubscription)?;
@@ -595,99 +415,5 @@ pub(super) fn host_header(value: &Value) -> Result<Option<&str>, ClientError> {
             .map(Some)
             .ok_or(ClientError::InvalidSubscription),
         _ => Err(ClientError::UnsupportedFeature),
-    }
-}
-
-struct UniqueValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        // Small JSON values can occupy much more memory in the parsed tree.
-        let remaining = Cell::new(16 * vpn_application::MAX_SUBSCRIPTION_BYTES);
-        UniqueVisitor(&remaining).deserialize(decoder).map(Self)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct UniqueVisitor<'a>(&'a Cell<usize>);
-
-impl UniqueVisitor<'_> {
-    fn charge<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
-        let left = self
-            .0
-            .get()
-            .checked_sub(bytes)
-            .ok_or_else(|| E::custom("expanded configuration exceeds size limit"))?;
-        self.0.set(left);
-        Ok(())
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for UniqueVisitor<'_> {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<Value, D::Error> {
-        self.charge(size_of::<Value>())?;
-        decoder.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for UniqueVisitor<'_> {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a configuration value with unique keys")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
-        let mut object = Map::new();
-        while let Some(key) = access.next_key::<String>()? {
-            self.charge(key.len() + size_of::<String>())?;
-            let value = access.next_value_seed(self)?;
-            if object.insert(key, value).is_some() {
-                return Err(de::Error::custom("duplicate configuration key"));
-            }
-        }
-        Ok(Value::Object(object))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
-        let mut values = Vec::new();
-        while let Some(value) = access.next_element_seed(self)? {
-            values.push(value);
-        }
-        Ok(Value::Array(values))
-    }
-
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
-        Ok(Value::Bool(value))
-    }
-
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
-        Ok(Value::Number(Number::from(value)))
-    }
-
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("non-finite number"))
-    }
-
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
-        self.charge(value.len())?;
-        Ok(Value::String(value.to_owned()))
-    }
-
-    fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
-        self.charge(value.len())?;
-        Ok(Value::String(value))
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
     }
 }

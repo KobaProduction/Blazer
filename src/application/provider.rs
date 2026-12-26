@@ -81,12 +81,7 @@ pub(crate) fn fetch_update(
     settings: &ClientSettings,
     cancel: &Cancellation,
 ) -> Result<(FetchOutcome, bool), ClientError> {
-    let prior_metadata = state
-        .authority_origin
-        .as_ref()
-        .filter(|origin| *origin == &primary.origin);
-    let timeout =
-        Duration::from_secs(prior_metadata.map_or(9, |_| state.metadata.request_timeout()));
+    let timeout = request_timeout(primary, state);
     let fallback = state.fallback.as_ref().filter(|fallback| {
         !primary.same_request(fallback) && check_security(primary, fallback).is_ok()
     });
@@ -98,6 +93,23 @@ pub(crate) fn fetch_update(
         send_hwid: settings.send_subscription_hwid,
         user_agent: settings.subscription_user_agent.as_ref(),
     };
+    fetch_with_fallback(source, request, fallback, cancel)
+}
+
+fn request_timeout(primary: &ProviderEndpoint, state: &ProviderState) -> Duration {
+    let prior_metadata = state
+        .authority_origin
+        .as_ref()
+        .filter(|origin| *origin == &primary.origin);
+    Duration::from_secs(prior_metadata.map_or(9, |_| state.metadata.request_timeout()))
+}
+
+fn fetch_with_fallback<'a>(
+    source: &dyn SubscriptionSourcePort,
+    request: FetchRequest<'a>,
+    fallback: Option<&'a ProviderEndpoint>,
+    cancel: &Cancellation,
+) -> Result<(FetchOutcome, bool), ClientError> {
     match source.fetch(request, cancel) {
         Ok(result) => Ok((result, false)),
         Err(error) if error.allows_fallback() => {
@@ -105,11 +117,9 @@ pub(crate) fn fetch_update(
             cancel.check()?;
             let request = FetchRequest {
                 endpoint: fallback,
-                timeout,
                 follow_same_origin_redirects: false,
                 known_version: None,
-                send_hwid: settings.send_subscription_hwid,
-                user_agent: settings.subscription_user_agent.as_ref(),
+                ..request
             };
             Ok((source.fetch(request, cancel)?, true))
         }
@@ -127,8 +137,7 @@ pub(crate) fn record_success(state: &mut ProviderState, used_fallback: bool) {
 }
 
 pub(crate) fn stage_provider(
-    source: &dyn SubscriptionSourcePort,
-    uuids: &dyn UuidPort,
+    services: &crate::client::ClientServices,
     primary: ProviderEndpoint,
     mut state: ProviderState,
     incoming: ProviderMetadata,
@@ -143,6 +152,16 @@ pub(crate) fn stage_provider(
     update_authority(&mut state, &primary);
     // A complete primary document owns the current metadata, including omitted fields.
     state.metadata = incoming;
+    stage_primary(services, primary, state)
+}
+
+fn stage_primary(
+    services: &crate::client::ClientServices,
+    primary: ProviderEndpoint,
+    mut state: ProviderState,
+) -> Result<(Secret, ProviderState), ClientError> {
+    let source = services.source.as_ref();
+    let uuids = services.uuids.as_ref();
     update_fallback(source, uuids, &primary, &mut state)?;
     let migration = migration_target(source, &primary, &state.metadata)?;
     let next_primary = stage_endpoint(
@@ -153,6 +172,11 @@ pub(crate) fn stage_provider(
         uuids,
     )?
     .unwrap_or(primary);
+    remove_duplicate_fallback(&mut state, &next_primary);
+    Ok((next_primary.url, state))
+}
+
+fn remove_duplicate_fallback(state: &mut ProviderState, next_primary: &ProviderEndpoint) {
     if state
         .fallback
         .as_ref()
@@ -161,7 +185,6 @@ pub(crate) fn stage_provider(
         state.fallback = None;
         state.fallback_user_set = false;
     }
-    Ok((next_primary.url, state))
 }
 
 fn update_fallback(
@@ -181,14 +204,8 @@ fn update_fallback(
         .value(ProviderKey::FallbackUrl)
         .map(|fallback| source.endpoint(fallback.expose()))
         .transpose()?;
-    if target.is_none()
-        && state
-            .fallback
-            .as_ref()
-            .is_some_and(|fallback| fallback.origin == primary.origin)
-    {
-        // Same-origin fallbacks are applied automatically. Cross-origin ones required consent.
-        state.fallback = None;
+    if target.is_none() {
+        clear_automatic_fallback(state, primary);
     }
     if let Some(target) =
         stage_endpoint(state, primary, target, ProviderChangeKind::Fallback, uuids)?
@@ -196,6 +213,17 @@ fn update_fallback(
         state.fallback = (!primary.same_request(&target)).then_some(target);
     }
     Ok(())
+}
+
+fn clear_automatic_fallback(state: &mut ProviderState, primary: &ProviderEndpoint) {
+    if state
+        .fallback
+        .as_ref()
+        .is_some_and(|fallback| fallback.origin == primary.origin)
+    {
+        // Same-origin fallbacks are applied automatically. Cross-origin ones required consent.
+        state.fallback = None;
+    }
 }
 
 fn update_authority(state: &mut ProviderState, primary: &ProviderEndpoint) {
@@ -244,6 +272,17 @@ fn stage_endpoint(
         state.pending.retain(|pending| pending.kind != kind);
         return Ok(None);
     }
+    propose_change(state, primary, target, kind, uuids);
+    Ok(None)
+}
+
+fn propose_change(
+    state: &mut ProviderState,
+    primary: &ProviderEndpoint,
+    target: ProviderEndpoint,
+    kind: ProviderChangeKind,
+    uuids: &dyn UuidPort,
+) {
     if !state.pending.iter().any(|pending| {
         pending.kind == kind && pending.from_origin == primary.origin && pending.endpoint == target
     }) {
@@ -255,7 +294,6 @@ fn stage_endpoint(
             endpoint: target,
         });
     }
-    Ok(None)
 }
 
 pub(crate) fn resolve_pending(
@@ -280,21 +318,24 @@ pub(crate) fn resolve_pending(
             Ok(None)
         }
         ProviderChangeKind::Migration => {
-            // Approval is tied to the previous origin; a new primary does not inherit its proposals.
-            state.pending.clear();
-            state.cached_version = None;
-            if !state.fallback_user_set {
-                state.fallback = None;
-            }
-            if state.fallback.as_ref().is_some_and(|fallback| {
-                pending.endpoint.same_request(fallback)
-                    || check_security(&pending.endpoint, fallback).is_err()
-            }) {
-                state.fallback = None;
-                state.fallback_user_set = false;
-            }
+            approve_migration(state, &pending.endpoint);
             Ok(Some(pending.endpoint.url))
         }
+    }
+}
+
+fn approve_migration(state: &mut ProviderState, endpoint: &ProviderEndpoint) {
+    // Approval is tied to the previous origin; a new primary does not inherit its proposals.
+    state.pending.clear();
+    state.cached_version = None;
+    if !state.fallback_user_set {
+        state.fallback = None;
+    }
+    if state.fallback.as_ref().is_some_and(|fallback| {
+        endpoint.same_request(fallback) || check_security(endpoint, fallback).is_err()
+    }) {
+        state.fallback = None;
+        state.fallback_user_set = false;
     }
 }
 

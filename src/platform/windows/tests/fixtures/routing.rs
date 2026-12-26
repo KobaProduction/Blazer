@@ -26,29 +26,8 @@ fn routing_commands_persist_order_assignment_and_dns() {
     assert!(before.contains("revision=1"));
     assert!(before.ends_with(std::str::from_utf8(first).unwrap()));
 
-    data.run(
-        &[
-            "routing",
-            "dns",
-            &uuid,
-            "https",
-            "[::1]:443",
-            "dns.test",
-            "/dns-query",
-        ],
-        None,
-    );
-    let updated = data.run(&["routing", "show", &uuid], None);
-    assert!(updated.contains("revision=2"));
-    assert!(updated.contains("dns https [::1]:443 dns.test /dns-query"));
-    assert!(updated.ends_with(std::str::from_utf8(first).unwrap()));
-
-    let copied = data.run(&["routing", "copy", &uuid, "Copied rules"], None);
-    let copy_uuid = saved_uuid(&copied);
-    assert_ne!(copy_uuid, uuid);
-    let copied = data.run(&["routing", "show", copy_uuid], None);
-    assert!(copied.contains("dns https [::1]:443 dns.test /dns-query"));
-    assert!(copied.ends_with(std::str::from_utf8(first).unwrap()));
+    update_dns(&data, &uuid, first);
+    check_copy(&data, &uuid, first);
 
     let rejected = data
         .command()
@@ -59,6 +38,34 @@ fn routing_commands_persist_order_assignment_and_dns() {
     data.run(&["routing", "assign", "global", "none", "disabled"], None);
     data.run(&["routing", "remove", &uuid], None);
     assert!(!data.run(&["routing"], None).contains(&uuid));
+}
+
+fn update_dns(data: &TempData, uuid: &str, first: &[u8]) {
+    data.run(
+        &[
+            "routing",
+            "dns",
+            uuid,
+            "https",
+            "[::1]:443",
+            "dns.test",
+            "/dns-query",
+        ],
+        None,
+    );
+    let updated = data.run(&["routing", "show", uuid], None);
+    assert!(updated.contains("revision=2"));
+    assert!(updated.contains("dns https [::1]:443 dns.test /dns-query"));
+    assert!(updated.ends_with(std::str::from_utf8(first).unwrap()));
+}
+
+fn check_copy(data: &TempData, uuid: &str, first: &[u8]) {
+    let copied = data.run(&["routing", "copy", uuid, "Copied rules"], None);
+    let copy_uuid = saved_uuid(&copied);
+    assert_ne!(copy_uuid, uuid);
+    let copied = data.run(&["routing", "show", copy_uuid], None);
+    assert!(copied.contains("dns https [::1]:443 dns.test /dns-query"));
+    assert!(copied.ends_with(std::str::from_utf8(first).unwrap()));
 }
 
 #[test]
@@ -72,17 +79,7 @@ fn routing_commands_drive_localproxy_dns_and_first_match() {
     let direct_v6 = bind(Ipv6Addr::LOCALHOST);
     let upstream = bind(Ipv4Addr::LOCALHOST);
     let dns = bind(Ipv4Addr::LOCALHOST);
-    let input = format!(
-        "dns tcp {}\nblock domain {BLOCKED_NAME}\ndirect suffix route.test\ndirect cidr 127.0.0.1/32\ndirect cidr ::1/128\nproxy cidr 127.0.0.2/32\nblock cidr 127.0.0.2/32\n",
-        dns.local_addr().unwrap()
-    );
-    let uuid = add_profile(&data, input.as_bytes());
-    assign_global(&data, &uuid);
-    let profile = format!(
-        "http://{}#Loopback-route-fixture",
-        upstream.local_addr().unwrap()
-    );
-    data.run(&["import"], Some(profile.as_bytes()));
+    let uuid = configure_routes(&data, &dns, &upstream);
     let (mut process, address, active) = start_proxy(&data, blazecore.as_os_str());
     assert_eq!(active.trim(), format!("routing_active={uuid} revision=1"));
 
@@ -96,6 +93,21 @@ fn routing_commands_drive_localproxy_dns_and_first_match() {
     assert_proxy_route(address, &upstream, Ipv4Addr::new(127, 0, 0, 3));
     process.stop();
     TcpListener::bind(address).expect("headless shutdown released proxy port");
+}
+
+fn configure_routes(data: &TempData, dns: &TcpListener, upstream: &TcpListener) -> String {
+    let input = format!(
+        "dns tcp {}\nblock domain {BLOCKED_NAME}\ndirect suffix route.test\ndirect cidr 127.0.0.1/32\ndirect cidr ::1/128\nproxy cidr 127.0.0.2/32\nblock cidr 127.0.0.2/32\n",
+        dns.local_addr().unwrap()
+    );
+    let uuid = add_profile(data, input.as_bytes());
+    assign_global(data, &uuid);
+    let profile = format!(
+        "http://{}#Loopback-route-fixture",
+        upstream.local_addr().unwrap()
+    );
+    data.run(&["import"], Some(profile.as_bytes()));
+    uuid
 }
 
 fn add_profile(data: &TempData, input: &[u8]) -> String {
@@ -148,15 +160,7 @@ fn start_proxy(data: &TempData, blazecore: &OsStr) -> (ProxyProcess, SocketAddr,
             .spawn()
             .expect("start headless LocalProxy"),
     );
-    let stdout = BufReader::new(process.0.stdout.take().unwrap());
-    let (ready, lines) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let _ = ready.send(stdout.lines().take(3).collect::<Result<Vec<_>, _>>());
-    });
-    let lines = lines
-        .recv_timeout(TIMEOUT)
-        .expect("headless startup timed out")
-        .expect("read headless startup lines");
+    let lines = startup_lines(&mut process);
     let [proxy, http, active] = lines.as_slice() else {
         panic!("headless startup ended early: {lines:?}")
     };
@@ -167,6 +171,18 @@ fn start_proxy(data: &TempData, blazecore: &OsStr) -> (ProxyProcess, SocketAddr,
         .unwrap();
     assert!(http.starts_with("http_proxy="), "{http:?}");
     (process, address, active.clone())
+}
+
+fn startup_lines(process: &mut ProxyProcess) -> Vec<String> {
+    let stdout = BufReader::new(process.0.stdout.take().unwrap());
+    let (ready, lines) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = ready.send(stdout.lines().take(3).collect::<Result<Vec<_>, _>>());
+    });
+    lines
+        .recv_timeout(TIMEOUT)
+        .expect("headless startup timed out")
+        .expect("read headless startup lines")
 }
 
 fn bind(address: impl Into<std::net::IpAddr>) -> TcpListener {
@@ -231,29 +247,25 @@ fn assert_direct_routes(proxy: SocketAddr, v4: &TcpListener, v6: &TcpListener, d
 fn assert_proxy_route(proxy: SocketAddr, upstream: &TcpListener, ip: Ipv4Addr) {
     let target = SocketAddr::new(ip.into(), 8443);
     thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut request = BufReader::new(accept(upstream));
-            let mut line = String::new();
-            request.read_line(&mut line).unwrap();
-            assert_eq!(line, format!("CONNECT {target} HTTP/1.1\r\n"));
-            loop {
-                line.clear();
-                assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            request
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .unwrap();
-            let mut payload = [0; PAYLOAD.len()];
-            request.read_exact(&mut payload).unwrap();
-            assert_eq!(payload, PAYLOAD);
-            request.get_mut().write_all(b"via-upstream").unwrap();
-        });
+        scope.spawn(|| handle_upstream(upstream, target));
         assert_echo(proxy, SocksTarget::Ip(target), b"via-upstream");
     });
+}
+
+fn handle_upstream(upstream: &TcpListener, target: SocketAddr) {
+    let mut request = BufReader::new(accept(upstream));
+    let mut line = String::new();
+    request.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("CONNECT {target} HTTP/1.1\r\n"));
+    super::read_headers(&mut request);
+    request
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .unwrap();
+    let mut payload = [0; PAYLOAD.len()];
+    request.read_exact(&mut payload).unwrap();
+    assert_eq!(payload, PAYLOAD);
+    request.get_mut().write_all(b"via-upstream").unwrap();
 }
 
 fn serve_echo(listener: &TcpListener, reply: &[u8]) {
@@ -294,6 +306,11 @@ fn socks_connect(proxy: SocketAddr, target: SocksTarget<'_>) -> TcpStream {
     let mut socket = with_timeout(TcpStream::connect_timeout(&proxy, TIMEOUT).unwrap());
     socket.write_all(&[5, 1, 0]).unwrap();
     assert_eq!(read::<2>(&mut socket), [5, 0]);
+    socket.write_all(&socks_request(target)).unwrap();
+    socket
+}
+
+fn socks_request(target: SocksTarget<'_>) -> Vec<u8> {
     let mut request = vec![5, 1, 0];
     match target {
         SocksTarget::Ip(SocketAddr::V4(address)) => {
@@ -312,8 +329,7 @@ fn socks_connect(proxy: SocketAddr, target: SocksTarget<'_>) -> TcpStream {
             request.extend(port.to_be_bytes());
         }
     }
-    socket.write_all(&request).unwrap();
-    socket
+    request
 }
 
 fn assert_echo(proxy: SocketAddr, target: SocksTarget<'_>, expected: &[u8]) {

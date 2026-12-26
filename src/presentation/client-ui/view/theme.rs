@@ -78,13 +78,7 @@ impl StyleProvider<ButtonStyle> for AccentButtons {
         if classes.has_class(&DESTRUCTIVE_BUTTON) && args.state != WidgetState::Noninteractive {
             return destructive_style(button, args);
         }
-        if classes.has_class(&SECONDARY_BUTTON)
-            || button.atom_layout.frame.fill == Color32::TRANSPARENT
-            || classes.has_class(&Button::CLASS_HIDE_FRAME_WHEN_INACTIVE)
-            || classes.has_class(&Button::CLASS_SELECTED)
-            || classes.has_class(&DISABLED_BUTTON)
-            || args.state == WidgetState::Noninteractive
-        {
+        if uses_default_style(&button, args) {
             return button;
         }
         let fill = match args.state {
@@ -97,6 +91,16 @@ impl StyleProvider<ButtonStyle> for AccentButtons {
         button.atom_layout.text_style.color = BUTTON_TEXT;
         button
     }
+}
+
+fn uses_default_style(button: &ButtonStyle, args: &StyleArgs<'_>) -> bool {
+    let classes = args.classes;
+    classes.has_class(&SECONDARY_BUTTON)
+        || button.atom_layout.frame.fill == Color32::TRANSPARENT
+        || classes.has_class(&Button::CLASS_HIDE_FRAME_WHEN_INACTIVE)
+        || classes.has_class(&Button::CLASS_SELECTED)
+        || classes.has_class(&DISABLED_BUTTON)
+        || args.state == WidgetState::Noninteractive
 }
 
 fn destructive_style(mut button: ButtonStyle, args: &StyleArgs<'_>) -> ButtonStyle {
@@ -144,6 +148,15 @@ impl Palette {
         visuals.faint_bg_color = self.surface;
         visuals.extreme_bg_color = self.inset;
         visuals.code_bg_color = self.inset;
+        self.style_widgets(&mut visuals);
+        visuals.selection.bg_fill = self.selected;
+        visuals.selection.stroke.color = self.accent;
+        visuals.hyperlink_color = self.accent;
+        visuals.weak_text_color = Some(self.muted);
+        visuals
+    }
+
+    fn style_widgets(&self, visuals: &mut Visuals) {
         visuals.widgets.noninteractive.bg_fill = self.surface;
         visuals.widgets.noninteractive.weak_bg_fill = self.surface;
         visuals.widgets.noninteractive.bg_stroke.color = self.border;
@@ -160,11 +173,6 @@ impl Palette {
         visuals.widgets.hovered.bg_stroke.color = self.border;
         visuals.widgets.open.bg_stroke.color = self.border;
         visuals.widgets.active.bg_stroke.color = self.accent;
-        visuals.selection.bg_fill = self.selected;
-        visuals.selection.stroke.color = self.accent;
-        visuals.hyperlink_color = self.accent;
-        visuals.weak_text_color = Some(self.muted);
-        visuals
     }
 }
 

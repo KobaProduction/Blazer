@@ -136,20 +136,21 @@ struct PackageRef<'a> {
 }
 
 impl Packages {
+    fn android_package(&self) -> Option<PackageRef<'_>> {
+        let apk = self.android.as_ref()?;
+        Some(PackageRef {
+            name: &apk.name,
+            size: apk.size,
+            sha256: &apk.sha256,
+            version_code: Some(apk.version_code),
+        })
+    }
     fn get(&self, platform: Platform) -> Option<PackageRef<'_>> {
         let desktop = match platform {
             Platform::WindowsX86_64 => &self.windows,
             Platform::LinuxX86_64 => &self.linux,
             Platform::LinuxX86_64Rpm => &self.linux_rpm,
-            Platform::Android => {
-                let apk = self.android.as_ref()?;
-                return Some(PackageRef {
-                    name: &apk.name,
-                    size: apk.size,
-                    sha256: &apk.sha256,
-                    version_code: Some(apk.version_code),
-                });
-            }
+            Platform::Android => return self.android_package(),
         };
         let package = desktop.as_ref()?;
         Some(PackageRef {
@@ -238,6 +239,12 @@ impl ReleaseListing {
         self.verify_manifest(manifest, platform)
     }
 
+    fn release_label(identity: &ReleaseIdentity, revision: Option<u32>) -> String {
+        revision.map_or_else(
+            || format!("{} · Stable", identity.version),
+            |number| nightly_version_label(&identity.version.to_string(), number),
+        )
+    }
     fn verify_manifest(
         &self,
         manifest: Manifest,
@@ -249,10 +256,7 @@ impl ReleaseListing {
             return Ok(None);
         };
         let asset = matching_package(self, &package)?;
-        let display = revision.map_or_else(
-            || format!("{} · Stable", identity.version),
-            |number| nightly_version_label(&identity.version.to_string(), number),
-        );
+        let display = Self::release_label(&identity, revision);
         let notes = notes_for_build(self, &display, &identity.build.commit, revision);
         Ok(Some(VerifiedRelease {
             identity,

@@ -184,39 +184,14 @@ pub(crate) fn endpoint_host(host: &str) -> Result<String, ClientError> {
 
 fn make_profile(
     name: &str,
-    host: &str,
-    port: u16,
+    (host, port): (&str, u16),
     protocol: ProxyProtocol,
     mut transport: ProxyTransport,
     security: ProxySecurity,
 ) -> Result<ProxyProfile, ClientError> {
-    if name.len() > 256 || name.chars().any(char::is_control) {
-        return Err(ClientError::InvalidSubscription);
-    }
     let host = endpoint_host(host)?;
-    if matches!(transport, ProxyTransport::Quic { .. }) && security.fingerprint().is_some() {
-        return Err(ClientError::UnsupportedFeature);
-    }
-    if let ProxyTransport::WebSocket {
-        host: authority,
-        early_data: Some(_),
-        ..
-    } = &mut transport
-        && authority.is_none()
-    {
-        let ws_host = match &security {
-            ProxySecurity::Tls { server_name, .. } | ProxySecurity::Reality { server_name, .. } => {
-                server_name
-            }
-            ProxySecurity::None => &host,
-        };
-        *authority = Some(bracket_host(ws_host));
-    }
-    let name = if name.is_empty() {
-        format!("{} {}", protocol.name(), host)
-    } else {
-        name.to_owned()
-    };
+    let name = profile_name(name, &protocol, &host)?;
+    configure_transport(&mut transport, &security, &host)?;
     Ok(ProxyProfile {
         profile_uuid: String::new(),
         name,
@@ -229,6 +204,44 @@ fn make_profile(
     })
 }
 
+fn profile_name(name: &str, protocol: &ProxyProtocol, host: &str) -> Result<String, ClientError> {
+    if name.len() > 256 || name.chars().any(char::is_control) {
+        return Err(ClientError::InvalidSubscription);
+    }
+    let name = if name.is_empty() {
+        format!("{} {}", protocol.name(), host)
+    } else {
+        name.to_owned()
+    };
+    Ok(name)
+}
+
+fn configure_transport(
+    transport: &mut ProxyTransport,
+    security: &ProxySecurity,
+    host: &str,
+) -> Result<(), ClientError> {
+    if matches!(transport, ProxyTransport::Quic { .. }) && security.fingerprint().is_some() {
+        return Err(ClientError::UnsupportedFeature);
+    }
+    if let ProxyTransport::WebSocket {
+        host: authority,
+        early_data: Some(_),
+        ..
+    } = transport
+        && authority.is_none()
+    {
+        let ws_host = match security {
+            ProxySecurity::Tls { server_name, .. } | ProxySecurity::Reality { server_name, .. } => {
+                server_name
+            }
+            ProxySecurity::None => host,
+        };
+        *authority = Some(bracket_host(ws_host));
+    }
+    Ok(())
+}
+
 fn proxy_auth(
     kind: &str,
     username: Option<&str>,
@@ -238,13 +251,8 @@ fn proxy_auth(
     let (username, password) = match (username, password) {
         (None | Some(""), None | Some("")) => (None, None),
         (Some(user), Some(password)) if !user.is_empty() && (http || !password.is_empty()) => {
-            if http
-                && (user.contains(':')
-                    || [user, password]
-                        .iter()
-                        .any(|text| text.bytes().any(|value| value.is_ascii_control())))
-            {
-                return Err(ClientError::InvalidSubscription);
+            if http {
+                validate_http_credentials(user, password)?;
             }
             (Some(Secret::new(user)), Some(Secret::new(password)))
         }
@@ -255,6 +263,17 @@ fn proxy_auth(
     } else {
         ProxyProtocol::Socks5 { username, password }
     })
+}
+
+fn validate_http_credentials(user: &str, password: &str) -> Result<(), ClientError> {
+    if user.contains(':')
+        || [user, password]
+            .iter()
+            .any(|text| text.bytes().any(|byte| byte.is_ascii_control()))
+    {
+        return Err(ClientError::InvalidSubscription);
+    }
+    Ok(())
 }
 
 fn vless(id: &str, flow: &str, encryption: &str) -> Result<ProxyProtocol, ClientError> {
@@ -310,6 +329,14 @@ fn shadowsocks(cipher: &str, password: &str) -> Result<ProxyProtocol, ClientErro
         | "2022-blake3-chacha20-poly1305" => cipher,
         _ => return Err(ClientError::UnsupportedFeature),
     };
+    validate_shadowsocks_key(cipher, password)?;
+    Ok(ProxyProtocol::Shadowsocks {
+        cipher: cipher.to_owned(),
+        password: Secret::new(password),
+    })
+}
+
+fn validate_shadowsocks_key(cipher: &str, password: &str) -> Result<(), ClientError> {
     if let Some(key_bytes) = match cipher {
         "2022-blake3-aes-128-gcm" => Some(16),
         "2022-blake3-chacha20-poly1305" if password.contains(':') => {
@@ -327,10 +354,7 @@ fn shadowsocks(cipher: &str, password: &str) -> Result<ProxyProtocol, ClientErro
             }
         }
     }
-    Ok(ProxyProtocol::Shadowsocks {
-        cipher: cipher.to_owned(),
-        password: Secret::new(password),
-    })
+    Ok(())
 }
 
 fn verified_tls(
@@ -421,6 +445,24 @@ fn xray_websocket(path: &str, host: Option<&str>) -> Result<ProxyTransport, Clie
     if path.len() > 4096 || path.contains('#') {
         return Err(ClientError::InvalidSubscription);
     }
+    let (max, forwarded) = websocket_query(query)?;
+    let Some(max) = max else {
+        return websocket(path, host, None);
+    };
+    let path = if forwarded.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}?{}", forwarded.join("&"))
+    };
+    let early_data = NonZeroU16::new(max).map(|max_bytes| WebSocketEarlyData {
+        max_bytes,
+        header_name: Some("sec-websocket-protocol".into()),
+    });
+    websocket(&path, host, early_data)
+}
+
+type WebSocketQuery<'a> = (Option<u16>, Vec<&'a str>);
+fn websocket_query(query: &str) -> Result<WebSocketQuery<'_>, ClientError> {
     let mut max = None;
     let mut forwarded = Vec::new();
     for part in query.split('&') {
@@ -436,19 +478,7 @@ fn xray_websocket(path: &str, host: Option<&str>) -> Result<ProxyTransport, Clie
             _ => forwarded.push(part),
         }
     }
-    let Some(max) = max else {
-        return websocket(path, host, None);
-    };
-    let path = if forwarded.is_empty() {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}?{}", forwarded.join("&"))
-    };
-    let early_data = NonZeroU16::new(max).map(|max_bytes| WebSocketEarlyData {
-        max_bytes,
-        header_name: Some("sec-websocket-protocol".into()),
-    });
-    websocket(&path, host, early_data)
+    Ok((max, forwarded))
 }
 
 fn http_authority(host: Option<&str>) -> Result<Option<String>, ClientError> {

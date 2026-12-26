@@ -22,13 +22,7 @@ impl<'a> ViewFrame<'a> {
         let catalog = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
         let pane = egui::Rect::from_min_max(egui::pos2(split, bounds.top()), bounds.max);
         ui.allocate_rect(bounds, egui::Sense::hover());
-        ui.painter()
-            .rect_filled(pane, 0, ui.visuals().extreme_bg_color);
-        ui.painter().vline(
-            split,
-            pane.y_range(),
-            ui.visuals().widgets.noninteractive.bg_stroke,
-        );
+        paint_pane(ui, pane, split);
         let inset = f32::from(self.layout.content_inset());
         let mut list_ui = pane_ui(ui, "catalog", catalog);
         self.home_catalog(&mut list_ui);
@@ -134,17 +128,7 @@ impl<'a> ViewFrame<'a> {
                 "connection-server",
                 CONNECTION_CONTROL_WIDTH,
                 self.tr(Key::SelectProfile),
-                |ui| {
-                    for profile in profiles {
-                        if ui
-                            .add(selector_option(ui, false, server_name(&profile.name)))
-                            .clicked()
-                        {
-                            selection = Some(profile.profile_uuid.clone());
-                            ui.close();
-                        }
-                    }
-                },
+                |ui| selection = server_options(ui, profiles),
             );
         });
         if let Some(uuid) = selection {
@@ -168,13 +152,7 @@ impl<'a> ViewFrame<'a> {
         let (key, command) = viewmodel::primary_action(self.snapshot, self.saving_mode);
         let enabled = command.is_some();
         let action = self.tr(key);
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .frame(false)
-                .min_size(egui::Vec2::splat(diameter)),
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, action));
+        let response = power_button(ui, diameter, enabled, action);
         draw_power(
             ui,
             &response,
@@ -219,6 +197,41 @@ fn pane_ui(ui: &mut egui::Ui, id: &'static str, bounds: egui::Rect) -> egui::Ui 
     child
 }
 
+fn paint_pane(ui: &egui::Ui, pane: egui::Rect, split: f32) {
+    ui.painter()
+        .rect_filled(pane, 0, ui.visuals().extreme_bg_color);
+    ui.painter().vline(
+        split,
+        pane.y_range(),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+}
+
+fn server_options(ui: &mut egui::Ui, profiles: &[ProfileSummary]) -> Option<String> {
+    let mut selection = None;
+    for profile in profiles {
+        if ui
+            .add(selector_option(ui, false, server_name(&profile.name)))
+            .clicked()
+        {
+            selection = Some(profile.profile_uuid.clone());
+            ui.close();
+        }
+    }
+    selection
+}
+
+fn power_button(ui: &mut egui::Ui, diameter: f32, enabled: bool, action: &str) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new("")
+            .frame(false)
+            .min_size(egui::Vec2::splat(diameter)),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, action));
+    response
+}
+
 fn draw_power(
     ui: &egui::Ui,
     button: &egui::Response,
@@ -228,6 +241,28 @@ fn draw_power(
 ) {
     let painter = ui.painter();
     let center = button.rect.center();
+    let (accent, outer, inner, ring) = power_colors(ui, button, status);
+    let scale = diameter / 146.0;
+    painter.circle_stroke(center, 72.0 * scale, egui::Stroke::new(1.0, ring));
+    painter.circle_filled(center, 58.0 * scale, outer);
+    painter.circle_filled(center, 49.0 * scale, inner);
+    if saving_mode
+        || matches!(
+            status,
+            ConnectionStatus::Connecting | ConnectionStatus::Disconnecting
+        )
+    {
+        paint_spinner(ui, center, (diameter * 0.23).clamp(14.0, 34.0));
+        return;
+    }
+    paint_power_symbol(painter, center, scale, accent);
+}
+
+fn power_colors(
+    ui: &egui::Ui,
+    button: &egui::Response,
+    status: ConnectionStatus,
+) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
     let visuals = ui.visuals();
     let active = matches!(
         status,
@@ -245,26 +280,31 @@ fn draw_power(
     } else {
         inner.lerp_to_gamma(idle_color, 0.25)
     };
+    let ring = power_ring(button, active, accent, idle_color);
+    (accent, outer, inner, ring)
+}
+
+fn power_ring(
+    button: &egui::Response,
+    active: bool,
+    accent: egui::Color32,
+    idle_color: egui::Color32,
+) -> egui::Color32 {
     let highlighted = button.has_focus() || button.hovered();
     let ring_accent = if active { accent } else { idle_color };
-    let ring = if highlighted {
+    if highlighted {
         accent
     } else {
         ring_accent.gamma_multiply(0.55)
-    };
-    let scale = diameter / 146.0;
-    painter.circle_stroke(center, 72.0 * scale, egui::Stroke::new(1.0, ring));
-    painter.circle_filled(center, 58.0 * scale, outer);
-    painter.circle_filled(center, 49.0 * scale, inner);
-    if saving_mode
-        || matches!(
-            status,
-            ConnectionStatus::Connecting | ConnectionStatus::Disconnecting
-        )
-    {
-        paint_spinner(ui, center, (diameter * 0.23).clamp(14.0, 34.0));
-        return;
     }
+}
+
+fn paint_power_symbol(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    scale: f32,
+    accent: egui::Color32,
+) {
     let symbol_scale = scale.clamp(0.74, 1.25);
     let stroke = egui::Stroke::new(3.5 * symbol_scale, accent);
     let arc = (0..=24)

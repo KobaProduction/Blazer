@@ -13,16 +13,36 @@ use vpn_application::client::{
 
 const LIMIT: usize = vpn_application::client::MAX_CONCURRENT_PROFILE_PROBES;
 
-struct Queued {
-    token: u64,
-    prepared: PreparedProfileProbe,
-}
-struct Running {
+struct Probe {
     token: u64,
     uuid: String,
     method: super::ProbeMethod,
     exclusive: bool,
     revision: ProbeRevision,
+}
+
+struct Queued {
+    probe: Probe,
+    task: Result<vpn_application::client::OwnedProbeTask, ClientError>,
+}
+
+impl Queued {
+    fn new(token: u64, prepared: PreparedProfileProbe) -> Self {
+        Self {
+            probe: Probe {
+                token,
+                uuid: prepared.profile_uuid,
+                method: prepared.method,
+                exclusive: prepared.exclusive,
+                revision: prepared.revision,
+            },
+            task: prepared.task,
+        }
+    }
+}
+
+struct Running {
+    probe: Probe,
     signal: Arc<CancellationSignal>,
     cancelled: bool,
     thread: JoinHandle<Result<Duration, ClientError>>,
@@ -101,16 +121,20 @@ impl ProbeQueue {
         });
     }
 
-    fn enqueue(&mut self, prepared: PreparedProfileProbe, request: RequestId) -> u64 {
-        if let Some(token) = self.equivalent(&prepared) {
-            return token;
-        }
+    fn cancel_running(&mut self, uuid: &str) {
         for job in &mut self.running {
-            if job.uuid == prepared.profile_uuid {
+            if job.probe.uuid == uuid {
                 job.signal.cancel(1);
                 job.cancelled = true;
             }
         }
+    }
+
+    fn enqueue(&mut self, prepared: PreparedProfileProbe, request: RequestId) -> u64 {
+        if let Some(token) = self.equivalent(&prepared) {
+            return token;
+        }
+        self.cancel_running(&prepared.profile_uuid);
         self.next += 1;
         let token = self.next;
         self.latest.insert(prepared.profile_uuid.clone(), token);
@@ -123,28 +147,23 @@ impl ProbeQueue {
                 error: None,
             },
         );
-        self.queued.push_back(Queued { token, prepared });
+        self.queued.push_back(Queued::new(token, prepared));
         token
     }
 
     fn equivalent(&self, prepared: &PreparedProfileProbe) -> Option<u64> {
-        self.queued
+        let queued = self.queued.iter().map(|job| &job.probe);
+        let running = self
+            .running
             .iter()
-            .find(|job| {
-                job.prepared.profile_uuid == prepared.profile_uuid
-                    && job.prepared.revision == prepared.revision
+            .filter(|job| !job.cancelled)
+            .map(|job| &job.probe);
+        queued
+            .chain(running)
+            .find(|probe| {
+                probe.uuid == prepared.profile_uuid && probe.revision == prepared.revision
             })
-            .map(|job| job.token)
-            .or_else(|| {
-                self.running
-                    .iter()
-                    .find(|job| {
-                        !job.cancelled
-                            && job.uuid == prepared.profile_uuid
-                            && job.revision == prepared.revision
-                    })
-                    .map(|job| job.token)
-            })
+            .map(|probe| probe.token)
     }
 
     pub(super) fn poll(&mut self, application: &mut ClientApplication, context: &WorkerContext) {
@@ -160,26 +179,20 @@ impl ProbeQueue {
 
     fn cancel_stale(&mut self, application: &mut ClientApplication) {
         for job in &mut self.running {
-            if !job.cancelled && !application.profile_probe_revision_is_current(&job.revision) {
+            if !job.cancelled && !application.profile_probe_revision_is_current(&job.probe.revision)
+            {
                 job.signal.cancel(1);
                 job.cancelled = true;
             }
         }
         let mut index = 0;
         while index < self.queued.len() {
-            let prepared = &self.queued[index].prepared;
+            let prepared = &self.queued[index].probe;
             if application.profile_probe_revision_is_current(&prepared.revision) {
                 index += 1;
             } else {
-                let Queued { token, prepared } = self.queued.remove(index).expect("queued probe");
-                self.finish(
-                    application,
-                    token,
-                    &prepared.profile_uuid,
-                    prepared.method,
-                    &prepared.revision,
-                    Err(ClientError::Cancelled),
-                );
+                let job = self.queued.remove(index).expect("queued probe");
+                self.finish(application, job.probe, Err(ClientError::Cancelled));
             }
         }
     }
@@ -198,122 +211,104 @@ impl ProbeQueue {
             } else {
                 result
             };
-            self.finish(
-                application,
-                job.token,
-                &job.uuid,
-                job.method,
-                &job.revision,
-                result,
-            );
+            self.finish(application, job.probe, result);
         }
     }
 
     fn start(&mut self, application: &mut ClientApplication) {
         while self.running.len() < LIMIT {
-            let exclusive = self.running.iter().any(|job| job.exclusive);
+            let exclusive = self.running.iter().any(|job| job.probe.exclusive);
             let Some(index) = self
                 .queued
                 .iter()
-                .position(|job| !job.prepared.exclusive || !exclusive)
+                .position(|job| !job.probe.exclusive || !exclusive)
             else {
                 break;
             };
-            let Queued { token, prepared } =
-                self.queued.remove(index).expect("selected queue item");
-            self.start_one(application, token, prepared);
+            let job = self.queued.remove(index).expect("selected queue item");
+            self.start_one(application, job);
         }
     }
 
-    fn start_one(
-        &mut self,
-        application: &mut ClientApplication,
-        token: u64,
-        prepared: PreparedProfileProbe,
-    ) {
-        let PreparedProfileProbe {
-            profile_uuid,
-            method,
-            exclusive,
-            revision,
-            task,
-        } = prepared;
+    fn start_one(&mut self, application: &mut ClientApplication, job: Queued) {
+        let Queued { probe, task } = job;
         let task = match task {
-            Ok(task) if application.profile_probe_revision_is_current(&revision) => task,
+            Ok(task) if application.profile_probe_revision_is_current(&probe.revision) => task,
             other => {
                 let error = other.err().unwrap_or(ClientError::Cancelled);
-                self.finish(
-                    application,
-                    token,
-                    &profile_uuid,
-                    method,
-                    &revision,
-                    Err(error),
-                );
+                self.finish(application, probe, Err(error));
                 return;
             }
         };
+        self.spawn_probe(application, probe, task);
+    }
+
+    fn spawn_probe(
+        &mut self,
+        application: &mut ClientApplication,
+        probe: Probe,
+        task: vpn_application::client::OwnedProbeTask,
+    ) {
         let signal = Arc::new(CancellationSignal::default());
         let cancel = Cancellation::new(signal.clone(), 1);
         let spawned = std::thread::Builder::new()
             .name("blazer-profile-probe".into())
             .spawn(move || task(&cancel));
         match spawned {
-            Ok(thread) => {
-                if self.latest.get(&profile_uuid) == Some(&token)
-                    && let Some(status) = self.statuses.get_mut(&profile_uuid)
-                {
-                    status.state = ProfileProbeState::Running;
-                }
-                self.running.push(Running {
-                    token,
-                    uuid: profile_uuid,
-                    method,
-                    exclusive,
-                    revision,
-                    signal,
-                    cancelled: false,
-                    thread,
-                });
-            }
-            Err(_) => self.finish(
-                application,
-                token,
-                &profile_uuid,
-                method,
-                &revision,
-                Err(ClientError::StorageUnavailable),
-            ),
+            Ok(thread) => self.started(Running {
+                probe,
+                signal,
+                cancelled: false,
+                thread,
+            }),
+            Err(_) => self.finish(application, probe, Err(ClientError::StorageUnavailable)),
         }
+    }
+
+    fn started(&mut self, job: Running) {
+        if self.latest.get(&job.probe.uuid) == Some(&job.probe.token)
+            && let Some(status) = self.statuses.get_mut(&job.probe.uuid)
+        {
+            status.state = ProfileProbeState::Running;
+        }
+        self.running.push(job);
     }
 
     fn finish(
         &mut self,
         application: &mut ClientApplication,
-        token: u64,
-        uuid: &str,
-        method: super::ProbeMethod,
-        revision: &ProbeRevision,
+        probe: Probe,
         result: Result<Duration, ClientError>,
     ) {
-        let cancelled = result == Err(ClientError::Cancelled);
-        if self.latest.get(uuid) == Some(&token) {
-            if !cancelled
-                && application
-                    .accept_profile_probe(revision, result, method)
-                    .is_some()
-            {
-                if let Some(status) = self.statuses.get_mut(uuid) {
-                    status.state = ProfileProbeState::Finished;
-                    status.error = result.err();
-                }
-            } else {
-                self.statuses.remove(uuid);
-            }
-            self.latest.remove(uuid);
+        if self.latest.get(&probe.uuid) == Some(&probe.token) {
+            self.update_status(application, &probe, result);
+            self.latest.remove(&probe.uuid);
         }
         for batch in &mut self.batches {
-            batch.complete(token, result.err());
+            batch.complete(probe.token, result.err());
+        }
+    }
+
+    fn update_status(
+        &mut self,
+        application: &mut ClientApplication,
+        probe: &Probe,
+        result: Result<Duration, ClientError>,
+    ) {
+        let uuid = &probe.uuid;
+        let cancelled = result == Err(ClientError::Cancelled);
+
+        if !cancelled
+            && application
+                .accept_profile_probe(&probe.revision, result, probe.method)
+                .is_some()
+        {
+            if let Some(status) = self.statuses.get_mut(uuid) {
+                status.state = ProfileProbeState::Finished;
+                status.error = result.err();
+            }
+        } else {
+            self.statuses.remove(uuid);
         }
     }
 
@@ -347,20 +342,7 @@ impl ProbeQueue {
         application: &mut ClientApplication,
         context: &WorkerContext,
     ) -> Result<(), ClientError> {
-        for job in &mut self.running {
-            job.signal.cancel(1);
-            job.cancelled = true;
-        }
-        while let Some(Queued { token, prepared }) = self.queued.pop_front() {
-            self.finish(
-                application,
-                token,
-                &prepared.profile_uuid,
-                prepared.method,
-                &prepared.revision,
-                Err(ClientError::Cancelled),
-            );
-        }
+        self.cancel_all(application);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !self.running.is_empty() {
             self.collect(application);
@@ -378,23 +360,34 @@ impl ProbeQueue {
         Ok(())
     }
 
+    fn cancel_all(&mut self, application: &mut ClientApplication) {
+        for job in &mut self.running {
+            job.signal.cancel(1);
+            job.cancelled = true;
+        }
+        while let Some(job) = self.queued.pop_front() {
+            self.finish(application, job.probe, Err(ClientError::Cancelled));
+        }
+    }
+
+    fn bulk_progress(&self) -> impl Iterator<Item = &ProbeBatchProgress> {
+        self.batches
+            .iter()
+            .filter(|batch| batch.bulk)
+            .map(|batch| &batch.progress)
+    }
+
     fn publish(&self, application: &ClientApplication, context: &WorkerContext) {
-        let bulk_progress = || {
-            self.batches
-                .iter()
-                .filter(|batch| batch.bulk)
-                .map(|batch| &batch.progress)
-        };
         context.publish_if(|snapshot| {
             if snapshot.profile_probes == self.statuses
                 && snapshot.profile_latencies == *application.profile_latencies()
-                && snapshot.probe_batches.iter().eq(bulk_progress())
+                && snapshot.probe_batches.iter().eq(self.bulk_progress())
                 && snapshot.probe_completions.iter().eq(&self.completions)
             {
                 return false;
             }
             snapshot.profile_probes.clone_from(&self.statuses);
-            snapshot.probe_batches = bulk_progress().cloned().collect();
+            snapshot.probe_batches = self.bulk_progress().cloned().collect();
             snapshot.probe_completions = self.completions.iter().copied().collect();
             snapshot
                 .profile_latencies

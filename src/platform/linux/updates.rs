@@ -59,14 +59,7 @@ pub(super) fn controls(context: &egui::Context) -> Option<AppUpdates> {
         check: Arc::new(move || updater.check()),
         download: None,
         install: Arc::new(|| {}),
-        status: Arc::new(move || {
-            status.status.lock().map_or_else(
-                |_| AppUpdateStatus::Failed {
-                    details: "UpdateState: lock unavailable".into(),
-                },
-                |status| status.clone(),
-            )
-        }),
+        status: Arc::new(move || status.current_status()),
     })
 }
 
@@ -77,6 +70,14 @@ struct Updater {
 }
 
 impl Updater {
+    fn current_status(&self) -> AppUpdateStatus {
+        self.status.lock().map_or_else(
+            |_| AppUpdateStatus::Failed {
+                details: "UpdateState: lock unavailable".into(),
+            },
+            |status| status.clone(),
+        )
+    }
     fn check(self: &Arc<Self>) {
         {
             let Ok(mut status) = self.status.lock() else {

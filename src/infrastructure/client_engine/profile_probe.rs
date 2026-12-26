@@ -11,6 +11,8 @@ use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "android"))]
 use super::BlazeCoreProcess;
+#[cfg(not(target_os = "android"))]
+use vpn_application::client::{ProbeContext, RoutedProfile};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -20,15 +22,13 @@ impl BlazeCoreProcess {
     pub(super) fn probe_tunnel_at(
         &self,
         profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        reuse_active_proxy: bool,
+        context: ProbeContext<'_>,
         cancel: &Cancellation,
         url: &str,
     ) -> Result<Duration, ClientError> {
         self.probe_tunnel_with_settings(
-            profile,
-            active,
-            reuse_active_proxy,
+            RoutedProfile::new(profile, None),
+            context,
             &ProbeSettings {
                 url: url.to_owned(),
                 http_method: ProbeHttpMethod::Get,
@@ -36,23 +36,21 @@ impl BlazeCoreProcess {
                 warmup: false,
                 ..ProbeSettings::default()
             },
-            None,
             cancel,
         )
     }
 
     pub(super) fn probe_tunnel_with_settings(
         &self,
-        profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        reuse_active_proxy: bool,
+        entry: RoutedProfile<'_>,
+        context: ProbeContext<'_>,
         settings: &ProbeSettings,
-        routing: Option<&vpn_domain::routing::RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
         settings.validate()?;
         cancel.check()?;
-        let _ = reuse_active_proxy;
+        let profile = entry.profile;
+        let active = context.active;
         if self.connection.is_some() && active.is_none() {
             return Err(ClientError::DisconnectFirst);
         }
@@ -65,7 +63,7 @@ impl BlazeCoreProcess {
             return Err(ClientError::DisconnectFirst);
         }
         #[cfg(any(windows, target_os = "linux"))]
-        return self.measure_route(profile, settings, routing, cancel);
+        return self.measure_route(profile, settings, entry.routing, cancel);
         #[cfg(not(any(windows, target_os = "linux")))]
         Err(ClientError::UnsupportedMode)
     }
@@ -75,7 +73,8 @@ impl BlazeCoreProcess {
         settings: &ProbeSettings,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
-        self.probe_endpoint
+        self.probes
+            .endpoint
             .as_ref()
             .ok_or(ClientError::UnsupportedFeature)?
             .measure(settings, cancel)
@@ -176,32 +175,45 @@ async fn collect_samples(
     settings: &ProbeSettings,
     cancel: &Cancellation,
 ) -> Result<Duration, ClientError> {
-    let warmed = settings.http_warmup_required();
-    let mut anchor = if warmed {
-        Some(connection_identity(
-            measure_request(client, settings, cancel).await?,
-        )?)
-    } else {
-        None
-    };
+    let mut anchor = warmup(client, settings, cancel).await?;
     let mut samples = Vec::with_capacity(usize::from(settings.attempts));
     let mut cold = 0u8;
     while samples.len() < usize::from(settings.attempts) {
         let response = measure_request(client, settings, cancel).await?;
-        if warmed {
-            let connection = connection_identity_ref(&response)?;
-            if Some(connection) != anchor {
-                anchor = Some(connection);
-                cold += 1;
-                if cold > settings.attempts {
-                    return Err(ClientError::ProbeConnectionNotReusable);
-                }
-                continue;
+        if reused_connection(&mut anchor, &response)? {
+            samples.push(response.elapsed);
+        } else {
+            cold += 1;
+            if cold > settings.attempts {
+                return Err(ClientError::ProbeConnectionNotReusable);
             }
         }
-        samples.push(response.elapsed);
     }
     settings.aggregate(&samples)
+}
+
+async fn warmup(
+    client: &reqwest::Client,
+    settings: &ProbeSettings,
+    cancel: &Cancellation,
+) -> Result<Option<ConnectionIdentity>, ClientError> {
+    if !settings.http_warmup_required() {
+        return Ok(None);
+    }
+    connection_identity(measure_request(client, settings, cancel).await?).map(Some)
+}
+
+fn reused_connection(
+    anchor: &mut Option<ConnectionIdentity>,
+    response: &ProbeResponse,
+) -> Result<bool, ClientError> {
+    let Some(previous) = anchor else {
+        return Ok(true);
+    };
+    let current = connection_identity_ref(response)?;
+    let reused = *previous == current;
+    *previous = current;
+    Ok(reused)
 }
 
 fn connection_identity(response: ProbeResponse) -> Result<ConnectionIdentity, ClientError> {
@@ -220,44 +232,59 @@ async fn measure_request(
     cancel: &Cancellation,
 ) -> Result<ProbeResponse, ClientError> {
     cancel.check()?;
-    let start = Instant::now();
-    let result = async {
-        let method = match settings.http_method {
-            ProbeHttpMethod::Get => reqwest::Method::GET,
-            ProbeHttpMethod::Head => reqwest::Method::HEAD,
-        };
-        let mut response = client
-            .request(method, &settings.url)
-            .send()
-            .await
-            .map_err(network_error)?;
-        if !response.status().is_success() {
-            return Err(ClientError::Network);
-        }
-        let connection = response
-            .extensions()
-            .get::<HttpInfo>()
-            .map(|info| ConnectionIdentity {
-                local: info.local_addr(),
-                remote: info.remote_addr(),
-            });
-        let mut read = 0usize;
-        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-            read = read.checked_add(chunk.len()).ok_or(ClientError::Network)?;
-            if read > MAX_RESPONSE_BYTES {
-                return Err(ClientError::Network);
-            }
-        }
-        Ok(ProbeResponse {
-            elapsed: start.elapsed(),
-            connection,
-        })
-    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(ClientError::Cancelled),
-        result = result => result,
+        result = timed_request(client, settings) => result,
     }
+}
+
+async fn timed_request(
+    client: &reqwest::Client,
+    settings: &ProbeSettings,
+) -> Result<ProbeResponse, ClientError> {
+    let start = Instant::now();
+    let method = request_method(settings.http_method);
+    let mut response = client
+        .request(method, &settings.url)
+        .send()
+        .await
+        .map_err(network_error)?;
+    if !response.status().is_success() {
+        return Err(ClientError::Network);
+    }
+    let connection = response_connection(&response);
+    drain_response(&mut response).await?;
+    Ok(ProbeResponse {
+        elapsed: start.elapsed(),
+        connection,
+    })
+}
+fn request_method(method: ProbeHttpMethod) -> reqwest::Method {
+    match method {
+        ProbeHttpMethod::Get => reqwest::Method::GET,
+        ProbeHttpMethod::Head => reqwest::Method::HEAD,
+    }
+}
+fn response_connection(response: &reqwest::Response) -> Option<ConnectionIdentity> {
+    response
+        .extensions()
+        .get::<HttpInfo>()
+        .map(|info| ConnectionIdentity {
+            local: info.local_addr(),
+            remote: info.remote_addr(),
+        })
+}
+
+async fn drain_response(response: &mut reqwest::Response) -> Result<(), ClientError> {
+    let mut read = 0usize;
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        read = read.checked_add(chunk.len()).ok_or(ClientError::Network)?;
+        if read > MAX_RESPONSE_BYTES {
+            return Err(ClientError::Network);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(target_os = "android")))]

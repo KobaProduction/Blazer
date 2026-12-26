@@ -36,15 +36,7 @@ impl ViewFrame<'_> {
             SettingsPage::Routing => self.routing_settings(ui),
             SettingsPage::RoutingProfile => self.routing_profile(ui),
             SettingsPage::SubscriptionRouting => self.subscription_routing(ui),
-            SettingsPage::Subscriptions => self.subscription_settings(ui),
-            SettingsPage::Subscription => self.provider_settings(ui),
-            SettingsPage::Ping => self.ping_settings(ui),
-            SettingsPage::Inbounds => self.inbounds(ui),
-            SettingsPage::PerAppProxy => self.per_app_proxy(ui),
-            SettingsPage::UrlSchemes => self.url_schemes(ui),
-            SettingsPage::Logs => self.logs(ui),
-            SettingsPage::Telemetry => self.telemetry_settings(ui),
-            SettingsPage::About => self.about(ui),
+            other => self.preference_page(ui, other),
         }
         if matches!(
             page,
@@ -56,7 +48,37 @@ impl ViewFrame<'_> {
         }
     }
 
+    fn preference_page(&mut self, ui: &mut egui::Ui, page: SettingsPage) {
+        match page {
+            SettingsPage::Subscriptions => self.subscription_settings(ui),
+            SettingsPage::Subscription => self.provider_settings(ui),
+            SettingsPage::Ping => self.ping_settings(ui),
+            SettingsPage::Inbounds => self.inbounds(ui),
+            SettingsPage::PerAppProxy => self.per_app_proxy(ui),
+            SettingsPage::UrlSchemes => self.url_schemes(ui),
+            SettingsPage::Logs => self.logs(ui),
+            SettingsPage::Telemetry => self.telemetry_settings(ui),
+            SettingsPage::About => self.about(ui),
+            SettingsPage::Index
+            | SettingsPage::Advanced
+            | SettingsPage::ExcludedRoutes
+            | SettingsPage::AntiDpi
+            | SettingsPage::Routing
+            | SettingsPage::RoutingProfile
+            | SettingsPage::SubscriptionRouting => unreachable!("handled by settings"),
+        }
+    }
+
     fn settings_index(&mut self, ui: &mut egui::Ui) {
+        self.interface_settings(ui);
+        self.switch_settings(ui);
+        self.tunnel_settings(ui);
+        self.proxy_core_selection(ui);
+        self.advanced_links(ui);
+        self.other_settings(ui);
+    }
+
+    fn interface_settings(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         group(ui, Some(self.tr(Key::InterfaceSettings)), |ui| {
             setting_row(ui, self.tr(Key::Language), |ui| self.language_picker(ui));
@@ -75,13 +97,12 @@ impl ViewFrame<'_> {
             divider(ui);
             self.interface_rows(ui);
         });
+    }
+
+    fn switch_settings(&mut self, ui: &mut egui::Ui) {
         group(ui, None, |ui| {
             self.page_link(ui, Key::AntiDpi, SettingsPage::AntiDpi);
         });
-        self.tunnel_settings(ui);
-        self.proxy_core_selection(ui);
-        self.advanced_links(ui);
-        self.other_settings(ui);
     }
 
     fn tunnel_settings(&mut self, ui: &mut egui::Ui) {
@@ -97,26 +118,30 @@ impl ViewFrame<'_> {
 
             toggle_row(ui, locale, Key::Multiplex, &mut settings.multiplex);
             divider(ui);
-            setting_row(ui, self.tr(Key::PreferredIp), |ui| {
-                choice(
-                    ui,
-                    Key::PreferredIp.id(),
-                    &mut self.view.settings.tunnel.preferred_ip,
-                    &[
-                        (
-                            PreferredIp::Automatic,
-                            localization::text(locale, Key::Automatic),
-                        ),
-                        (PreferredIp::V4, "IPv4"),
-                        (PreferredIp::V6, "IPv6"),
-                    ],
-                );
-            });
+            self.preferred_ip(ui, locale);
             divider(ui);
             self.page_link(ui, Key::Inbounds, SettingsPage::Inbounds);
         });
         ui.weak(self.tr(Key::SettingsPreviewOnly));
         ui.add_space(GROUP_GAP);
+    }
+
+    fn preferred_ip(&mut self, ui: &mut egui::Ui, locale: Locale) {
+        setting_row(ui, self.tr(Key::PreferredIp), |ui| {
+            choice(
+                ui,
+                Key::PreferredIp.id(),
+                &mut self.view.settings.tunnel.preferred_ip,
+                &[
+                    (
+                        PreferredIp::Automatic,
+                        localization::text(locale, Key::Automatic),
+                    ),
+                    (PreferredIp::V4, "IPv4"),
+                    (PreferredIp::V6, "IPv6"),
+                ],
+            );
+        });
     }
 
     fn advanced_links(&mut self, ui: &mut egui::Ui) {
@@ -147,6 +172,11 @@ impl ViewFrame<'_> {
                 self.view.settings.confirm_reset = true;
             }
         });
+        self.about_links(ui);
+        self.reset_settings_dialog(ui);
+    }
+
+    fn about_links(&mut self, ui: &mut egui::Ui) {
         group(ui, None, |ui| {
             self.page_link(ui, Key::About, SettingsPage::About);
             divider(ui);
@@ -160,41 +190,36 @@ impl ViewFrame<'_> {
             divider(ui);
             self.page_link(ui, Key::UrlSchemes, SettingsPage::UrlSchemes);
         });
-        self.reset_settings_dialog(ui);
     }
 
     fn reset_settings_dialog(&mut self, ui: &mut egui::Ui) {
         if !self.view.settings.confirm_reset {
             return;
         }
-        let mut reset = false;
-        let mut cancel = false;
-        let modal =
-            egui::Modal::new(ui.make_persistent_id("reset-settings")).show(ui.ctx(), |ui| {
-                ui.set_width(modal_content_width(ui, 380.0, 32.0));
-                ui.heading(self.tr(Key::ResetSettings));
-                ui.label(self.tr(Key::ResetSettingsConfirm));
-                ui.horizontal_wrapped(|ui| {
-                    cancel = ui
-                        .add(crate::view::widgets::controls::secondary_action(
-                            ui,
-                            self.tr(Key::Cancel),
-                        ))
-                        .clicked();
-                    reset = ui
-                        .add(crate::view::widgets::controls::primary_action(
-                            ui,
-                            self.tr(Key::ResetSettings),
-                        ))
-                        .clicked();
-                });
-            });
+        let modal = egui::Modal::new(ui.make_persistent_id("reset-settings"))
+            .show(ui.ctx(), |ui| self.reset_actions(ui));
+        let (cancel, reset) = modal.inner;
         if reset {
             self.view.settings = ViewSettings::default();
             self.view.subscription_routing_uuid = None;
         } else if cancel || modal.should_close() {
             self.view.settings.confirm_reset = false;
         }
+    }
+
+    fn reset_actions(&self, ui: &mut egui::Ui) -> (bool, bool) {
+        use crate::view::widgets::controls::{primary_action, secondary_action};
+        ui.set_width(modal_content_width(ui, 380.0, 32.0));
+        ui.heading(self.tr(Key::ResetSettings));
+        ui.label(self.tr(Key::ResetSettingsConfirm));
+        ui.horizontal_wrapped(|ui| {
+            let cancel = ui.add(secondary_action(ui, self.tr(Key::Cancel))).clicked();
+            let reset = ui
+                .add(primary_action(ui, self.tr(Key::ResetSettings)))
+                .clicked();
+            (cancel, reset)
+        })
+        .inner
     }
 
     fn language_picker(&mut self, ui: &mut egui::Ui) {
@@ -225,19 +250,7 @@ impl ViewFrame<'_> {
 
     fn mode_toggle(&mut self, ui: &mut egui::Ui, key: Key, mode: ConnectionMode) {
         let is_selected = self.snapshot.selected_mode == mode;
-        let available = model::mode_available(mode, self.snapshot.mode_capabilities);
-        let idle = !(self.snapshot.busy || self.saving_mode || self.snapshot.cleanup_required)
-            && self.snapshot.active_mode.is_none();
-        let other_mode =
-            model::mode_available(ConnectionMode::LocalProxy, self.snapshot.mode_capabilities);
-        let enabled = available && idle && (!is_selected || other_mode);
-        let reason = if !available || (is_selected && !other_mode) {
-            Key::ModeUnavailable
-        } else if self.snapshot.busy || self.saving_mode {
-            Key::Working
-        } else {
-            Key::ModeFinishFirst
-        };
+        let (enabled, reason) = self.mode_availability(mode);
         let mut next = is_selected;
         let locale = self.view.locale;
         setting_row(ui, self.tr(key), |ui| {
@@ -253,259 +266,30 @@ impl ViewFrame<'_> {
             }));
         }
     }
-}
-
-pub(super) fn group(ui: &mut egui::Ui, title: Option<&str>, rows: impl FnOnce(&mut egui::Ui)) {
-    if let Some(title) = title {
-        ui.strong(title);
-        ui.add_space(4.0);
+    fn mode_availability(&self, mode: ConnectionMode) -> (bool, Key) {
+        let is_selected = self.snapshot.selected_mode == mode;
+        let available = model::mode_available(mode, self.snapshot.mode_capabilities);
+        let idle = !(self.snapshot.busy || self.saving_mode || self.snapshot.cleanup_required)
+            && self.snapshot.active_mode.is_none();
+        let other_mode =
+            model::mode_available(ConnectionMode::LocalProxy, self.snapshot.mode_capabilities);
+        let selectable = available && (!is_selected || other_mode);
+        let enabled = idle && selectable;
+        let reason = if !selectable {
+            Key::ModeUnavailable
+        } else if self.snapshot.busy || self.saving_mode {
+            Key::Working
+        } else {
+            Key::ModeFinishFirst
+        };
+        (enabled, reason)
     }
-    egui::Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(GROUP_MARGIN, 3))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            rows(ui);
-        });
-    ui.add_space(GROUP_GAP);
 }
 
-pub(super) fn divider(ui: &mut egui::Ui) {
-    ui.add(egui::Separator::default().spacing(0.0));
-}
-
-fn row_note(ui: &mut egui::Ui, text: &str) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(ROW_INSET, 4))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
-        });
-}
-
-fn link_row(ui: &mut egui::Ui, label: &str) -> bool {
-    const HIGHLIGHT_INSET: i8 = 2;
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(0, HIGHLIGHT_INSET))
-        .show(ui, |ui| {
-            ui.spacing_mut().button_padding = egui::vec2(f32::from(ROW_INSET), 4.0);
-            let visuals = ui.visuals_mut();
-            for state in [&mut visuals.widgets.hovered, &mut visuals.widgets.active] {
-                state.expansion = 0.0;
-            }
-            let title = egui::RichText::new(label).color(ui.visuals().strong_text_color());
-            let chevron = egui::Atom::paint(egui::vec2(8.0, 12.0), |ui, args| {
-                let center = args.rect.center();
-                ui.painter().add(egui::Shape::line(
-                    vec![
-                        center + egui::vec2(-2.0, -4.0),
-                        center + egui::vec2(2.0, 0.0),
-                        center + egui::vec2(-2.0, 4.0),
-                    ],
-                    egui::Stroke::new(1.5, args.fallback_text_color),
-                ));
-            });
-            ui.add_sized(
-                [
-                    ui.available_width(),
-                    ROW_HEIGHT - f32::from(2 * HIGHLIGHT_INSET),
-                ],
-                egui::Button::new(title)
-                    .right_text(chevron)
-                    .gap(ROW_CONTENT_GAP)
-                    .corner_radius(5)
-                    .frame_when_inactive(false)
-                    .truncate(),
-            )
-            .on_hover_text(label)
-            .clicked()
-        })
-        .inner
-}
-
-pub(super) fn setting_row(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(ROW_INSET, 0))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            let label = egui::RichText::new(label).color(ui.visuals().strong_text_color());
-            let value_layout = egui::Layout::right_to_left(egui::Align::Center);
-            if width < COMPACT_ROW_WIDTH {
-                ui.set_min_width(width);
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(label).wrap());
-                ui.add_space(4.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, SELECTOR_HEIGHT),
-                    value_layout.with_main_wrap(true),
-                    value,
-                );
-                ui.add_space(4.0);
-                return;
-            }
-            let label_width = (width - ENTRY_WIDTH - ROW_CONTENT_GAP).min(width * 0.63);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, ROW_HEIGHT),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = ROW_CONTENT_GAP;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(label_width, ROW_HEIGHT),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| ui.add(egui::Label::new(label).wrap()),
-                    );
-                    ui.with_layout(value_layout, value);
-                },
-            );
-        });
-}
-
-fn toggle_row(ui: &mut egui::Ui, locale: Locale, key: Key, value: &mut bool) {
-    setting_row(ui, localization::text(locale, key), |ui| {
-        toggle(ui, locale, key, value);
-    });
-}
-
-pub(in crate::view::widgets) fn toggle(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    key: Key,
-    value: &mut bool,
-) -> egui::Response {
-    let (rect, mut response) =
-        ui.allocate_exact_size(egui::vec2(TOGGLE_WIDTH, 19.0), egui::Sense::click());
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Switch,
-            ui.is_enabled(),
-            *value,
-            localization::text(locale, key),
-        )
-    });
-    let visuals = ui.visuals();
-    let (fill, thumb) = if *value {
-        (visuals.hyperlink_color, visuals.extreme_bg_color)
-    } else {
-        (visuals.widgets.inactive.bg_fill, visuals.text_color())
-    };
-    let thumb_x = if *value {
-        rect.right() - 9.5
-    } else {
-        rect.left() + 9.5
-    };
-    let stroke = ui.style().interact(&response).bg_stroke;
-    ui.painter()
-        .rect(rect, 10, fill, stroke, egui::StrokeKind::Inside);
-    ui.painter()
-        .circle_filled(egui::pos2(thumb_x, rect.center().y), 6.5, thumb);
-    ui.label(toggle_state(locale, *value));
-    response
-}
-
-pub(in crate::view::widgets) fn toggle_width(ui: &egui::Ui, locale: Locale, value: bool) -> f32 {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let text = ui.fonts_mut(|fonts| {
-        fonts.layout_no_wrap(
-            toggle_state(locale, value).to_owned(),
-            font,
-            egui::Color32::WHITE,
-        )
-    });
-    TOGGLE_WIDTH + ui.spacing().item_spacing.x + text.size().x.ceil()
-}
-
-fn toggle_state(locale: Locale, value: bool) -> &'static str {
-    let state = if value {
-        Key::SettingEnabled
-    } else {
-        Key::SettingDisabled
-    };
-    localization::text(locale, state)
-}
-
-fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, id: &str, value: &mut T, options: &[(T, &str)]) {
-    let label = options
-        .iter()
-        .find(|(option, _)| *option == *value)
-        .map_or("", |(_, label)| *label);
-    selector(ui, id, CONTROL_WIDTH, label, |ui| {
-        for &(option, label) in options {
-            select_value(ui, value, option, label);
-        }
-    });
-}
-
-fn choice_row<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    key: Key,
-    value: &mut T,
-    options: &[(T, Key)],
-) {
-    let label = options
-        .iter()
-        .find(|(option, _)| *option == *value)
-        .map_or("", |(_, key)| localization::text(locale, *key));
-    setting_row(ui, localization::text(locale, key), |ui| {
-        selector(ui, key.id(), CONTROL_WIDTH, label, |ui| {
-            for &(option, key) in options {
-                select_value(ui, value, option, localization::text(locale, key));
-            }
-        });
-    });
-}
-
-fn text_row(ui: &mut egui::Ui, locale: Locale, key: Key, value: &mut String) {
-    let label = localization::text(locale, key);
-    setting_row(ui, label, |ui| {
-        TextActions::Private.show(
-            ui,
-            locale,
-            roomy_input(value, ENTRY_WIDTH.min(ui.available_width()))
-                .id_salt(key.id())
-                .hint_text(label),
-        );
-    });
-}
+mod rows;
+use rows::{choice, choice_row, link_row, row_note, text_row, toggle_row};
+pub(super) use rows::{divider, group, setting_row};
+pub(in crate::view::widgets) use rows::{toggle, toggle_width};
 
 #[cfg(test)]
-mod layout_tests {
-    use super::*;
-
-    #[test]
-    fn compact_setting_row_does_not_expand_with_viewport_height() {
-        let render = |height| {
-            let context = egui::Context::default();
-            let mut rows_height = 0.0;
-            let mut output = context.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(310.0, height),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    let start = ui.cursor().top();
-                    setting_row(ui, "Язык", |ui| {
-                        selector(ui, "language", CONTROL_WIDTH, "Русский", |_| {});
-                    });
-                    setting_row(ui, "Параметр", |ui| {
-                        ui.label("Значение");
-                    });
-                    rows_height = ui.cursor().top() - start;
-                },
-            );
-            output.textures_delta.clear();
-            rows_height
-        };
-        let short = render(260.0);
-        assert_eq!(short, render(800.0));
-        assert!(short < 180.0);
-    }
-}
+mod layout_tests;

@@ -145,6 +145,10 @@ impl XhttpMetadata {
         });
         validate_key(self.session_id_placement, session)?;
         validate_key(self.seq_placement, sequence)?;
+        self.validate_distinct_keys(session, sequence)
+    }
+
+    fn validate_distinct_keys(&self, session: &str, sequence: &str) -> Result<(), ClientError> {
         if self.session_id_placement == self.seq_placement {
             let same_key = match self.seq_placement {
                 XhttpPlacement::Path => false,
@@ -159,6 +163,24 @@ impl XhttpMetadata {
     }
 }
 
+fn reserved_header(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "host"
+            | "keep-alive"
+            | "proxy-connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "referer"
+            | "cookie"
+            | "content-type"
+    )
+}
+
 fn validate_key(placement: XhttpPlacement, key: &str) -> Result<(), ClientError> {
     if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
         return Err(ClientError::InvalidInput);
@@ -170,23 +192,7 @@ fn validate_key(placement: XhttpPlacement, key: &str) -> Result<(), ClientError>
     {
         return Err(ClientError::InvalidInput);
     }
-    if placement == XhttpPlacement::Header
-        && matches!(
-            key.to_ascii_lowercase().as_str(),
-            "host"
-                | "keep-alive"
-                | "proxy-connection"
-                | "content-length"
-                | "transfer-encoding"
-                | "connection"
-                | "upgrade"
-                | "te"
-                | "trailer"
-                | "referer"
-                | "cookie"
-                | "content-type"
-        )
-    {
+    if placement == XhttpPlacement::Header && reserved_header(key) {
         return Err(ClientError::UnsupportedFeature);
     }
     Ok(())

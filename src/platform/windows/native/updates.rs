@@ -37,9 +37,7 @@ impl State {
             Self::Checking => AppUpdateStatus::Checking,
             Self::Current => AppUpdateStatus::Current,
             Self::Unpublished => AppUpdateStatus::Unpublished,
-            Self::Failed(details) => AppUpdateStatus::Failed {
-                details: details.clone(),
-            },
+            Self::Failed(details) => failed_status(details),
             Self::Cancelled(code) => AppUpdateStatus::Cancelled { code: *code },
             Self::Available(asset) => AppUpdateStatus::Available {
                 release: feed::release_summary(asset),
@@ -63,6 +61,12 @@ impl State {
     }
 }
 
+fn failed_status(details: &str) -> AppUpdateStatus {
+    AppUpdateStatus::Failed {
+        details: details.to_owned(),
+    }
+}
+
 struct Updater {
     state: Mutex<State>,
     context: egui::Context,
@@ -76,6 +80,10 @@ pub(super) fn controls(context: &egui::Context) -> AppUpdates {
         state: Mutex::new(State::Idle),
         context: context.clone(),
     });
+    update_controls(updater)
+}
+
+fn update_controls(updater: Arc<Updater>) -> AppUpdates {
     let for_check = Arc::clone(&updater);
     let for_install = Arc::clone(&updater);
     let for_status = Arc::clone(&updater);
@@ -88,18 +96,18 @@ pub(super) fn controls(context: &egui::Context) -> AppUpdates {
         check: Arc::new(move || for_check.check()),
         download,
         install: Arc::new(move || for_install.install()),
-        status: Arc::new(move || {
-            for_status.state.lock().map_or_else(
-                |_| AppUpdateStatus::Failed {
-                    details: "UpdateState: lock unavailable".into(),
-                },
-                |state| state.status(),
-            )
-        }),
+        status: Arc::new(move || for_status.status()),
     }
 }
 
 impl Updater {
+    fn status(&self) -> AppUpdateStatus {
+        self.state.lock().map_or_else(
+            |_| failed_status("UpdateState: lock unavailable"),
+            |state| state.status(),
+        )
+    }
+
     fn check(self: &Arc<Self>) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -129,26 +137,28 @@ impl Updater {
             fraction: 0.0,
         };
         drop(state);
-        self.run_job(move |updater| {
-            let mut last_repaint = Instant::now();
-            if !installation::managed_installation() {
-                return Err(
-                    "ManagedInstallationRequired: install Blazer using the setup wizard".into(),
-                );
+        self.run_job(move |updater| updater.stage_download(asset));
+    }
+
+    fn stage_download(&self, asset: ReleaseAsset) -> Result<State, String> {
+        let mut last_repaint = Instant::now();
+        if !installation::managed_installation() {
+            return Err(
+                "ManagedInstallationRequired: install Blazer using the setup wizard".into(),
+            );
+        }
+        let response = feed::download_response(&asset)?;
+        let size = asset.size;
+        setup::stage(asset, response, |received| {
+            if received <= size
+                && (received == size || last_repaint.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL)
+            {
+                self.publish_progress(received as f32 / size as f32);
+                last_repaint = Instant::now();
             }
-            let response = feed::download_response(&asset)?;
-            let size = asset.size;
-            setup::stage(asset, response, |received| {
-                if received <= size
-                    && (received == size || last_repaint.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL)
-                {
-                    updater.publish_progress(received as f32 / size as f32);
-                    last_repaint = Instant::now();
-                }
-            })
-            .map(State::Ready)
-            .map_err(|error| format!("SetupDownload: {error}"))
-        });
+        })
+        .map(State::Ready)
+        .map_err(|error| format!("SetupDownload: {error}"))
     }
 
     fn install(self: &Arc<Self>) {

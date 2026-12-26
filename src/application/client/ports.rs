@@ -88,12 +88,29 @@ impl RunningConnection {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProbeContext<'a> {
+    pub active: Option<&'a ProxyProfile>,
+    pub reuse_active_proxy: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct RoutedProfile<'a> {
+    pub profile: &'a ProxyProfile,
+    pub routing: Option<&'a RoutingProfile>,
+}
+
+impl<'a> RoutedProfile<'a> {
+    pub fn new(profile: &'a ProxyProfile, routing: Option<&'a RoutingProfile>) -> Self {
+        Self { profile, routing }
+    }
+}
+
 pub trait ClientEnginePort: Send {
     fn prepare_profile_probe(
         &self,
         _profile: &ProxyProfile,
-        _active: Option<&ProxyProfile>,
-        _reuse_active_proxy: bool,
+        _context: ProbeContext<'_>,
         _settings: &ProbeSettings,
         _routing: Option<RoutingProfile>,
     ) -> Result<OwnedProbeTask, ClientError> {
@@ -131,8 +148,7 @@ pub trait ClientEnginePort: Send {
     fn probe_tunnel(
         &self,
         _profile: &ProxyProfile,
-        _active: Option<&ProxyProfile>,
-        _reuse_active_proxy: bool,
+        _context: ProbeContext<'_>,
         _settings: &ProbeSettings,
         _cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
@@ -148,10 +164,8 @@ pub trait ClientEnginePort: Send {
     /// Only acknowledge an edit after the engine confirms a new generation.
     fn try_update(
         &mut self,
-        _old: &ProxyProfile,
-        _new: &ProxyProfile,
-        _current: Option<&RoutingProfile>,
-        _next: Option<&RoutingProfile>,
+        _old: RoutedProfile<'_>,
+        _new: RoutedProfile<'_>,
         _policy: vpn_domain::routing::FlowPolicy,
     ) -> Result<(), crate::session::RuntimeUpdateError> {
         Err(crate::session::RuntimeUpdateError::Unsupported)
@@ -162,9 +176,8 @@ pub trait ClientEnginePort: Send {
     fn start_with_routing(
         &mut self,
         mode: ConnectionMode,
-        profile: &ProxyProfile,
+        RoutedProfile { profile, routing }: RoutedProfile<'_>,
         local_port: u16,
-        routing: Option<&RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         if routing.is_some() {

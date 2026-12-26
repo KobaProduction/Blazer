@@ -53,37 +53,9 @@ pub(super) fn require_no_external_vpn(cancel: &Cancellation) -> Result<(), Clien
 fn query(cancel: &Cancellation) -> Result<Snapshot, ClientError> {
     let unavailable = ClientError::TunPreflightUnavailable;
     cancel.check()?;
-    let root = std::env::var_os("SystemRoot").ok_or(unavailable)?;
-    let system = std::path::Path::new(&root).join("System32");
-    let executable = system.join("WindowsPowerShell/v1.0/powershell.exe");
-    let mut child = Command::new(executable)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            QUERY,
-        ])
-        .env_clear()
-        .env("SystemRoot", &root)
-        .env("WINDIR", root)
-        .env("PATH", &system)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|_| unavailable)?;
+    let mut child = spawn_query()?;
     let stdout = child.stdout.take().ok_or(unavailable)?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
+    let reader = std::thread::spawn(move || read_snapshot(stdout));
     let result = wait_query(&mut child, cancel);
     if result.is_err() {
         let _ = child.kill();
@@ -99,7 +71,40 @@ fn query(cancel: &Cancellation) -> Result<Snapshot, ClientError> {
     }
     serde_json::from_slice(&bytes).map_err(|_| unavailable)
 }
-
+const QUERY_ARGS: &[&str] = &[
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    QUERY,
+];
+fn spawn_query() -> Result<std::process::Child, ClientError> {
+    let unavailable = ClientError::TunPreflightUnavailable;
+    let root = std::env::var_os("SystemRoot").ok_or(unavailable)?;
+    let system = std::path::Path::new(&root).join("System32");
+    let executable = system.join("WindowsPowerShell/v1.0/powershell.exe");
+    Command::new(executable)
+        .args(QUERY_ARGS)
+        .env_clear()
+        .env("SystemRoot", &root)
+        .env("WINDIR", root)
+        .env("PATH", &system)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|_| unavailable)
+}
+fn read_snapshot(stdout: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stdout
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map(|_| bytes)
+}
 fn wait_query(child: &mut std::process::Child, cancel: &Cancellation) -> Result<(), ClientError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -134,18 +139,21 @@ fn conflict(snapshot: &Snapshot) -> Result<Option<TunConflict>, ClientError> {
             TunAdapterKind::WindowsVpn,
         )));
     }
-    Ok(snapshot.adapters.iter().find_map(|adapter| {
-        if !adapter.connected || adapter.hardware {
-            return None;
-        }
-        let kind = vpn_kind(adapter)?;
-        routes
-            .iter()
-            .any(|(index, forwarding)| *index == adapter.index && *forwarding)
-            .then(|| TunConflict::new(&adapter.name, &adapter.description, kind))
-    }))
+    Ok(snapshot
+        .adapters
+        .iter()
+        .find_map(|adapter| adapter_conflict(adapter, &routes)))
 }
-
+fn adapter_conflict(adapter: &Adapter, routes: &[(u32, bool)]) -> Option<TunConflict> {
+    if !adapter.connected || adapter.hardware {
+        return None;
+    }
+    let kind = vpn_kind(adapter)?;
+    routes
+        .iter()
+        .any(|(index, forwarding)| *index == adapter.index && *forwarding)
+        .then(|| TunConflict::new(&adapter.name, &adapter.description, kind))
+}
 fn vpn_kind(adapter: &Adapter) -> Option<TunAdapterKind> {
     let driver = adapter
         .driver
@@ -157,28 +165,30 @@ fn vpn_kind(adapter: &Adapter) -> Option<TunAdapterKind> {
     if driver == "wireguard.sys" || component == "wireguard" {
         return Some(TunAdapterKind::WireGuard);
     }
-    if matches!(
-        driver.as_str(),
-        "tap0901.sys" | "tap0801.sys" | "ovpn-dco.sys" | "ovpn-dco-win.sys"
-    ) || component.starts_with("tap0901")
-        || component.starts_with("ovpn-dco")
-    {
+    if openvpn_driver(&driver, &component) {
         return Some(TunAdapterKind::OpenVpn);
     }
     if driver == "wintun.sys" || component == "wintun" {
         return Some(TunAdapterKind::Tunnel);
     }
-    if adapter.interface_type == 23
-        && matches!(
-            component.as_str(),
-            "ms_agilevpnminiport" | "ms_l2tpminiport" | "ms_pptpminiport" | "ms_sstpminiport"
-        )
-    {
+    if adapter.interface_type == 23 && windows_vpn_component(&component) {
         return Some(TunAdapterKind::WindowsVpn);
     }
     None
 }
-
+fn openvpn_driver(driver: &str, component: &str) -> bool {
+    matches!(
+        driver,
+        "tap0901.sys" | "tap0801.sys" | "ovpn-dco.sys" | "ovpn-dco-win.sys"
+    ) || component.starts_with("tap0901")
+        || component.starts_with("ovpn-dco")
+}
+fn windows_vpn_component(component: &str) -> bool {
+    matches!(
+        component,
+        "ms_agilevpnminiport" | "ms_l2tpminiport" | "ms_pptpminiport" | "ms_sstpminiport"
+    )
+}
 fn forwarding(prefix: &str) -> Result<bool, ClientError> {
     let invalid = ClientError::TunPreflightUnavailable;
     let (address, length) = prefix.split_once('/').ok_or(invalid)?;
@@ -188,13 +198,7 @@ fn forwarding(prefix: &str) -> Result<bool, ClientError> {
         return Err(invalid);
     }
     Ok(match address {
-        IpAddr::V4(address) => {
-            !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_multicast()
-                && !address.is_broadcast()
-                && (!address.is_unspecified() || length == 0)
-        }
+        IpAddr::V4(address) => forwards_ipv4(address, length),
         IpAddr::V6(address) => {
             !address.is_loopback()
                 && !address.is_unicast_link_local()
@@ -202,6 +206,14 @@ fn forwarding(prefix: &str) -> Result<bool, ClientError> {
                 && (!address.is_unspecified() || length == 0)
         }
     })
+}
+
+fn forwards_ipv4(address: std::net::Ipv4Addr, length: u8) -> bool {
+    !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_multicast()
+        && !address.is_broadcast()
+        && (!address.is_unspecified() || length == 0)
 }
 
 #[cfg(test)]

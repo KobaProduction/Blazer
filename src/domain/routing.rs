@@ -130,9 +130,8 @@ impl RoutingCatalog {
         }
     }
 
-    pub fn resolved(&self, source: Option<&str>) -> Option<RoutingProfile> {
-        let overlay = self.overlay(source);
-        let fallback = RoutingProfile {
+    fn fallback() -> RoutingProfile {
+        RoutingProfile {
             uuid: "effective".into(),
             revision: 1,
             input: RoutingInput {
@@ -140,7 +139,11 @@ impl RoutingCatalog {
                 ..Default::default()
             },
             overlay: None,
-        };
+        }
+    }
+    pub fn resolved(&self, source: Option<&str>) -> Option<RoutingProfile> {
+        let overlay = self.overlay(source);
+        let fallback = Self::fallback();
         let routes = self
             .effective(source)
             .or_else(|| overlay.as_ref().map(|_| &fallback))?;
@@ -190,8 +193,14 @@ impl RoutingCatalog {
         if self.profiles.len() > MAX_ROUTING_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
+        self.validate_providers(subscriptions)?;
+        let uuids = self.validate_profiles()?;
+        self.validate_assignments(subscriptions, &uuids)
+    }
+
+    fn validate_providers(&self, subscriptions: &[Subscription]) -> Result<(), ClientError> {
         for (id, policy) in &self.providers {
-            if !subscriptions.iter().any(|s| s.subscription_uuid == *id)
+            if !has_subscription(subscriptions, id)
                 || policy.uuid != format!("provider:{id}")
                 || policy.revision == 0
             {
@@ -199,6 +208,9 @@ impl RoutingCatalog {
             }
             policy.input.validate()?;
         }
+        Ok(())
+    }
+    fn validate_profiles(&self) -> Result<HashSet<&str>, ClientError> {
         let mut uuids = HashSet::with_capacity(self.profiles.len());
         for profile in &self.profiles {
             if profile.uuid.is_empty()
@@ -210,14 +222,19 @@ impl RoutingCatalog {
             }
             profile.input.validate()?;
         }
+        Ok(uuids)
+    }
+    fn validate_assignments(
+        &self,
+        subscriptions: &[Subscription],
+        uuids: &HashSet<&str>,
+    ) -> Result<(), ClientError> {
         if self
             .default_profile_uuid
             .as_deref()
             .is_some_and(|uuid| !uuids.contains(uuid))
             || self.assignments.iter().any(|(source, assignment)| {
-                !subscriptions
-                    .iter()
-                    .any(|subscription| &subscription.subscription_uuid == source)
+                !has_subscription(subscriptions, source)
                     || assignment
                         .anti_dpi_source
                         .as_deref()
@@ -232,6 +249,12 @@ impl RoutingCatalog {
         }
         Ok(())
     }
+}
+
+fn has_subscription(subscriptions: &[Subscription], source: &str) -> bool {
+    subscriptions
+        .iter()
+        .any(|entry| entry.subscription_uuid == source)
 }
 
 impl std::fmt::Debug for RoutingInput {
@@ -346,153 +369,4 @@ fn valid_cidr(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cidrs_require_canonical_network_addresses_and_family_prefixes() {
-        for valid in [
-            "0.0.0.0/0",
-            "192.0.2.0/24",
-            "192.0.2.1/32",
-            "::/0",
-            "2001:db8::/32",
-            "::1/128",
-        ] {
-            assert!(valid_cidr(valid), "{valid}");
-        }
-        for invalid in [
-            "192.0.2.1/24",
-            "::1/0",
-            "127.0.0.1/33",
-            "2001:db8::/129",
-            "192.0.2.0/+24",
-        ] {
-            assert!(!valid_cidr(invalid), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn anti_dpi_overrides_survive_provider_refresh() {
-        let input = |name: &str| RoutingInput {
-            title: name.into(),
-            anti_dpi: name.into(),
-            ..Default::default()
-        };
-        let mut catalog = RoutingCatalog::default();
-        catalog.profiles.push(RoutingProfile {
-            overlay: None,
-            uuid: "mine".into(),
-            revision: 1,
-            input: input("local"),
-        });
-        catalog.set_provider("a", Some(input("remote")));
-        assert_eq!(catalog.resolved(Some("a")).unwrap().input, input("remote"));
-        assert!(catalog.resolved(Some("b")).is_none());
-        let assignment = RoutingAssignment {
-            anti_dpi_source: Some("mine".into()),
-            ..Default::default()
-        };
-        catalog.assignments.insert("a".into(), assignment);
-        catalog.set_provider("a", Some(input("changed")));
-        let selected = catalog.resolved(Some("a")).unwrap();
-        assert_eq!(selected.input.title, "changed");
-        assert_eq!(selected.input.anti_dpi, "local");
-        assert_eq!(selected.revision, 2);
-        catalog.assignments.get_mut("a").unwrap().anti_dpi_source = Some("off".into());
-        assert!(
-            catalog
-                .resolved(Some("a"))
-                .unwrap()
-                .input
-                .anti_dpi
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn routing_sources_are_independent_and_debug_hides_provider_data() {
-        let mut catalog = RoutingCatalog::default();
-        let input = |value: &str| RoutingInput {
-            title: value.into(),
-            anti_dpi: value.into(),
-            ..Default::default()
-        };
-        catalog.profiles.push(RoutingProfile {
-            overlay: None,
-            uuid: "home".into(),
-            revision: 1,
-            input: input("local"),
-        });
-        catalog.default_profile_uuid = Some("home".into());
-        catalog.set_provider("a", Some(input("sensitive-url")));
-        assert!(!format!("{catalog:?}").contains("sensitive-url"));
-        let mut choice = RoutingAssignment {
-            ignore_provider: true,
-            ..Default::default()
-        };
-        catalog.assignments.insert("a".into(), choice.clone());
-        let resolved = catalog.resolved(Some("a")).unwrap();
-        assert_eq!(resolved.input.title, "local");
-        assert_eq!(resolved.input.anti_dpi, "sensitive-url");
-        choice.enabled = true;
-        catalog.assignments.insert("a".into(), choice);
-        assert!(catalog.resolved(Some("a")).is_none());
-        catalog.assignments.insert(
-            "a".into(),
-            RoutingAssignment {
-                anti_dpi_source: Some("global".into()),
-                ..Default::default()
-            },
-        );
-        let resolved = catalog.resolved(Some("a")).unwrap();
-        assert_eq!(resolved.input.title, "sensitive-url");
-        assert_eq!(resolved.input.anti_dpi, "local");
-        catalog.set_provider("a", None);
-        assert_eq!(catalog.resolved(Some("a")).unwrap().input, input("local"));
-    }
-
-    #[test]
-    fn effective_policy_prefers_enabled_subscription_assignment() {
-        let profile = |uuid: &str| RoutingProfile {
-            overlay: None,
-            uuid: uuid.into(),
-            revision: 1,
-            input: RoutingInput {
-                title: uuid.into(),
-                ..RoutingInput::default()
-            },
-        };
-        let mut routing = RoutingCatalog {
-            options: Default::default(),
-            providers: BTreeMap::new(),
-            profiles: vec![profile("global"), profile("assigned")],
-            default_profile_uuid: Some("global".into()),
-            assignments: BTreeMap::from([(
-                "subscription".into(),
-                RoutingAssignment {
-                    enabled: true,
-                    profile_uuid: Some("assigned".into()),
-                    ignore_provider: false,
-                    anti_dpi_source: None,
-                },
-            )]),
-        };
-        assert_eq!(
-            routing.effective(Some("subscription")).unwrap().uuid,
-            "assigned"
-        );
-        assert_eq!(routing.effective(None).unwrap().uuid, "global");
-        routing.assignments.get_mut("subscription").unwrap().enabled = false;
-        assert_eq!(
-            routing.effective(Some("subscription")).unwrap().uuid,
-            "global"
-        );
-        routing.default_profile_uuid = None;
-        assert!(routing.effective(Some("subscription")).is_none());
-        assert!(
-            routing.is_assigned("assigned"),
-            "disabled assignments still refer to this profile"
-        );
-    }
-}
+mod tests;

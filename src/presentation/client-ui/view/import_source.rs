@@ -291,13 +291,8 @@ mod tests {
         );
         assert!(screen_capture_in_progress(&context));
         release.send(()).unwrap();
-        source
-            .image
-            .as_ref()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
+        let image = source.image.as_ref().unwrap();
+        image.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert!(!screen_capture_in_progress(&context));
     }
 }

@@ -111,6 +111,49 @@ fn java_release<'local>(
     env: &mut Env<'local>,
     release: VerifiedRelease,
 ) -> jni::errors::Result<JavaRelease<'local>> {
+    let strings = release_strings(env, &release)?;
+    let result = env.new_object(
+        jni_str!("com/kobaproduction/blazer/ReleaseNative$Verified"),
+        jni_sig!("(Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V"),
+&strings.arguments(&release),
+    )?;
+    JavaRelease::cast_local(env, result)
+}
+
+struct ReleaseStrings<'local> {
+    version: JString<'local>,
+    channel: JString<'local>,
+    commit: JString<'local>,
+    display: JString<'local>,
+    url: JString<'local>,
+    name: JString<'local>,
+    download_url: JString<'local>,
+    digest: JString<'local>,
+}
+
+impl<'local> ReleaseStrings<'local> {
+    fn arguments(&self, release: &VerifiedRelease) -> [JValue<'_>; 12] {
+        [
+            JValue::Object(&self.version),
+            JValue::Object(&self.channel),
+            JValue::Int(release.identity.build.sequence as jint),
+            JValue::Int(release.revision.unwrap_or_default() as jint),
+            JValue::Object(&self.commit),
+            JValue::Int(release.version_code.unwrap_or_default() as jint),
+            JValue::Object(&self.display),
+            JValue::Object(&self.url),
+            JValue::Object(&self.name),
+            JValue::Object(&self.download_url),
+            JValue::Long(release.size as jlong),
+            JValue::Object(&self.digest),
+        ]
+    }
+}
+
+fn release_strings<'local>(
+    env: &mut Env<'local>,
+    release: &VerifiedRelease,
+) -> jni::errors::Result<ReleaseStrings<'local>> {
     let version = env.new_string(release.identity.version.to_string())?;
     let channel = env.new_string(release.identity.channel.name())?;
     let commit = env.new_string(&release.identity.build.commit)?;
@@ -119,25 +162,16 @@ fn java_release<'local>(
     let name = env.new_string(&release.name)?;
     let download_url = env.new_string(&release.download_url)?;
     let digest = env.new_string(&release.sha256)?;
-    let result = env.new_object(
-        jni_str!("com/kobaproduction/blazer/ReleaseNative$Verified"),
-        jni_sig!("(Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V"),
-        &[
-            JValue::Object(&version),
-            JValue::Object(&channel),
-            JValue::Int(release.identity.build.sequence as jint),
-            JValue::Int(release.revision.unwrap_or_default() as jint),
-            JValue::Object(&commit),
-            JValue::Int(release.version_code.unwrap_or_default() as jint),
-            JValue::Object(&display),
-            JValue::Object(&url),
-            JValue::Object(&name),
-            JValue::Object(&download_url),
-            JValue::Long(release.size as jlong),
-            JValue::Object(&digest),
-        ],
-    )?;
-    JavaRelease::cast_local(env, result)
+    Ok(ReleaseStrings {
+        version,
+        channel,
+        commit,
+        display,
+        url,
+        name,
+        download_url,
+        digest,
+    })
 }
 
 fn is_newer<'local>(

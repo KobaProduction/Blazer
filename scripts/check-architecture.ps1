@@ -7,6 +7,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
     $metadata = ($metadataJson -join "`n") | ConvertFrom-Json
     $allowed = @{
+        'blazer-metrics' = @()
         'vpn-domain' = @()
         'vpn-application' = @('vpn-domain')
         'vpn-infrastructure' = @('vpn-domain', 'vpn-application')
@@ -23,6 +24,7 @@ try {
         'client-cli' = @('client-core')
     }
     $manifestLocations = @{
+        'blazer-metrics' = 'scripts/metrics/Cargo.toml'
         'vpn-domain' = 'src/domain/Cargo.toml'
         'vpn-application' = 'src/application/Cargo.toml'
         'vpn-infrastructure' = 'src/infrastructure/Cargo.toml'

@@ -118,15 +118,7 @@ redacted_debug!(
 
 impl ProxyGraph {
     pub fn validate(&self) -> Result<(), ClientError> {
-        if self.outbounds.is_empty() {
-            return Err(ClientError::InvalidInput);
-        }
-        if self.outbounds.len() > MAX_PROFILES
-            || self.groups.len() > MAX_PROFILES
-            || self.rules.len() > MAX_PROFILES
-        {
-            return Err(ClientError::PayloadTooLarge);
-        }
+        self.validate_size()?;
         let outbound_tags = unique_tags(self.outbounds.iter().map(|item| item.tag.as_str()))?;
         let group_tags = unique_tags(self.groups.iter().map(|item| item.tag.as_str()))?;
         if !outbound_tags.is_disjoint(&group_tags) {
@@ -145,6 +137,19 @@ impl ProxyGraph {
             validate_match(&rule.condition, 1, &mut remaining)?;
         }
         self.dns.validate()
+    }
+
+    fn validate_size(&self) -> Result<(), ClientError> {
+        if self.outbounds.is_empty() {
+            return Err(ClientError::InvalidInput);
+        }
+        if self.outbounds.len() > MAX_PROFILES
+            || self.groups.len() > MAX_PROFILES
+            || self.rules.len() > MAX_PROFILES
+        {
+            return Err(ClientError::PayloadTooLarge);
+        }
+        Ok(())
     }
 
     fn validate_outbounds(&self) -> Result<(), ClientError> {
@@ -259,22 +264,23 @@ fn validate_match(value: &GraphMatch, depth: u8, remaining: &mut usize) -> Resul
             validate_values(values, super::valid_dns_probe_host)
         }
         GraphMatch::Cidr(values) => validate_values(values, valid_cidr),
-        GraphMatch::Network(values) => {
-            let unique = values.len() <= 2 && (values.len() < 2 || values[0] != values[1]);
-            (unique && !values.is_empty())
-                .then_some(())
-                .ok_or(ClientError::InvalidInput)
-        }
+        GraphMatch::Network(values) => validate_networks(values),
         GraphMatch::Any(values) | GraphMatch::All(values) => {
             if values.is_empty() {
                 return Err(ClientError::InvalidInput);
             }
-            for value in values {
-                validate_match(value, depth + 1, remaining)?;
-            }
-            Ok(())
+            values
+                .iter()
+                .try_for_each(|value| validate_match(value, depth + 1, remaining))
         }
     }
+}
+
+fn validate_networks(values: &[GraphNetwork]) -> Result<(), ClientError> {
+    let unique = values.len() <= 2 && (values.len() < 2 || values[0] != values[1]);
+    (unique && !values.is_empty())
+        .then_some(())
+        .ok_or(ClientError::InvalidInput)
 }
 
 fn validate_values(values: &[String], valid: impl Fn(&str) -> bool) -> Result<(), ClientError> {
@@ -309,34 +315,40 @@ mod tests {
     use super::*;
     use crate::client::{ProxySecurity, ProxyTransport, Secret};
 
+    fn outbounds() -> Vec<GraphOutbound> {
+        vec![
+            GraphOutbound {
+                tag: "first".into(),
+                kind: GraphOutboundKind::Direct,
+            },
+            GraphOutbound {
+                tag: "second".into(),
+                kind: GraphOutboundKind::Block,
+            },
+        ]
+    }
+    fn rule() -> GraphRule {
+        GraphRule {
+            condition: GraphMatch::All(vec![
+                GraphMatch::Any(vec![
+                    GraphMatch::Domain(vec!["one.invalid".into()]),
+                    GraphMatch::DomainSuffix(vec!["two.invalid".into()]),
+                ]),
+                GraphMatch::Cidr(vec!["192.0.2.0/24".into(), "2001:db8::/32".into()]),
+                GraphMatch::Network(vec![GraphNetwork::Tcp, GraphNetwork::Udp]),
+            ]),
+            target: GraphTarget::Outbound("first".into()),
+        }
+    }
     fn fixture() -> ProxyGraph {
         ProxyGraph {
-            outbounds: vec![
-                GraphOutbound {
-                    tag: "first".into(),
-                    kind: GraphOutboundKind::Direct,
-                },
-                GraphOutbound {
-                    tag: "second".into(),
-                    kind: GraphOutboundKind::Block,
-                },
-            ],
+            outbounds: outbounds(),
             groups: vec![GraphGroup {
                 tag: "balanced".into(),
                 members: vec!["first".into(), "second".into()],
                 strategy: GraphStrategy::RoundRobin,
             }],
-            rules: vec![GraphRule {
-                condition: GraphMatch::All(vec![
-                    GraphMatch::Any(vec![
-                        GraphMatch::Domain(vec!["one.invalid".into()]),
-                        GraphMatch::DomainSuffix(vec!["two.invalid".into()]),
-                    ]),
-                    GraphMatch::Cidr(vec!["192.0.2.0/24".into(), "2001:db8::/32".into()]),
-                    GraphMatch::Network(vec![GraphNetwork::Tcp, GraphNetwork::Udp]),
-                ]),
-                target: GraphTarget::Outbound("first".into()),
-            }],
+            rules: vec![rule()],
             default_target: GraphTarget::Group("balanced".into()),
             dns: DnsPolicy::System,
             observatory: None,
@@ -380,6 +392,10 @@ mod tests {
             enable_concurrency: false,
         });
         graph.validate().unwrap();
+        check_missing_references(graph.clone());
+        check_empty_observer(graph);
+    }
+    fn check_missing_references(mut graph: ProxyGraph) {
         let original = graph.clone();
         graph.groups[0].strategy = GraphStrategy::LeastPing {
             fallback: Some("missing".into()),
@@ -393,7 +409,8 @@ mod tests {
             .members
             .push("missing".into());
         assert_eq!(graph.validate(), Err(ClientError::InvalidInput));
-        graph = original;
+    }
+    fn check_empty_observer(mut graph: ProxyGraph) {
         graph.observatory.as_mut().unwrap().members.clear();
         graph.validate().unwrap();
         assert!(!format!("{:?}", graph.observatory).contains("private-token"));
@@ -440,10 +457,8 @@ mod tests {
         assert_eq!(graph.validate(), Err(ClientError::InvalidInput));
     }
 
-    #[test]
-    fn graph_debug_redacts_tags_profiles_addresses_and_credentials_and_rejects_nested_graphs() {
-        let mut graph = fixture();
-        let endpoint = ProxyProfile {
+    fn private_endpoint() -> ProxyProfile {
+        ProxyProfile {
             profile_uuid: "private-uuid".into(),
             name: "private-name".into(),
             source: Some(Secret::new("private-source")),
@@ -455,7 +470,12 @@ mod tests {
             },
             transport: ProxyTransport::Tcp,
             security: ProxySecurity::None,
-        };
+        }
+    }
+    #[test]
+    fn graph_debug_redacts_tags_profiles_addresses_and_credentials_and_rejects_nested_graphs() {
+        let mut graph = fixture();
+        let endpoint = private_endpoint();
         graph.outbounds[0].tag = "private-tag".into();
         graph.outbounds[0].kind = GraphOutboundKind::Proxy(Box::new(endpoint.clone()));
         let debug = format!(

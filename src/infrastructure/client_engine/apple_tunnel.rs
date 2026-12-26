@@ -32,31 +32,30 @@ pub fn render_apple_tunnel(
         "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": dns_chain}]}
     });
     let configuration = config::configure_profile_ingress(listener, profile, rules)?;
-    let observatory_profile = if super::graph::needs_observer(profile) {
-        Some(
-            profile
-                .source
-                .as_ref()
-                .ok_or(ClientError::InvalidInput)?
-                .expose(),
-        )
-    } else {
-        None
-    };
+    let observatory_profile = observer_source(profile)?;
     let request = ProviderRequest {
         endpoint: &profile.host,
         mtu: MTU,
         configuration,
         observatory_profile,
     };
+    encode_request(&request)
+}
+fn encode_request(request: &ProviderRequest<'_>) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     let bytes =
-        Zeroizing::new(serde_json::to_vec(&request).map_err(|_| ClientError::EngineInvalid)?);
+        Zeroizing::new(serde_json::to_vec(request).map_err(|_| ClientError::EngineInvalid)?);
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(ClientError::PayloadTooLarge);
     }
     Ok(bytes)
 }
-
+fn observer_source(profile: &ProxyProfile) -> Result<Option<&str>, ClientError> {
+    if !super::graph::needs_observer(profile) {
+        return Ok(None);
+    }
+    let source = profile.source.as_ref().ok_or(ClientError::InvalidInput)?;
+    Ok(Some(source.expose()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,7 +93,32 @@ mod tests {
             .normalize(b"socks5://192.0.2.20:1080#Fixture")
             .unwrap()
             .remove(0);
-        let rules = RoutingProfile {
+        let rules = fixture_rules();
+        let bytes = render_apple_tunnel(&profile, Some(&rules)).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        let listener = &request["configuration"]["inbounds"]["blazer-ingress"];
+        let policy = &request["configuration"]["routing"]["blazer-ingress"];
+        assert_eq!(policy["rules"][0]["action"]["type"], "reject");
+        assert_eq!(policy["default"]["target"], "blazer-outbound");
+        assert_eq!(listener["dns"]["servers"][0], "tcp://192.0.2.53:53");
+    }
+
+    #[test]
+    fn apple_request_preserves_full_graph_and_embedded_observer_source() {
+        let source = graph_document();
+        let profile = SubscriptionNormalizer
+            .normalize(source.to_string().as_bytes())
+            .unwrap()
+            .remove(0);
+        let bytes = render_apple_tunnel(&profile, None).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        check_document(&request["configuration"]);
+        let restored: Value =
+            serde_json::from_str(request["observatoryProfile"].as_str().unwrap()).unwrap();
+        assert_eq!(restored, source);
+    }
+    fn fixture_rules() -> RoutingProfile {
+        RoutingProfile {
             overlay: None,
             uuid: "fixture".into(),
             revision: 1,
@@ -109,19 +133,10 @@ mod tests {
                     endpoint: "192.0.2.53:53".parse().unwrap(),
                 },
             },
-        };
-        let bytes = render_apple_tunnel(&profile, Some(&rules)).unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let listener = &request["configuration"]["inbounds"]["blazer-ingress"];
-        let policy = &request["configuration"]["routing"]["blazer-ingress"];
-        assert_eq!(policy["rules"][0]["action"]["type"], "reject");
-        assert_eq!(policy["default"]["target"], "blazer-outbound");
-        assert_eq!(listener["dns"]["servers"][0], "tcp://192.0.2.53:53");
+        }
     }
-
-    #[test]
-    fn apple_request_preserves_full_graph_and_embedded_observer_source() {
-        let source = serde_json::json!({
+    fn graph_document() -> Value {
+        serde_json::json!({
             "outbounds": [
                 {"tag":"fallback","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}},
                 {"tag":"candidate","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]}}
@@ -129,14 +144,9 @@ mod tests {
             "routing":{"domainStrategy":"AsIs","balancers":[{"tag":"fastest","selector":["candidate"],"strategy":{"type":"leastPing"},"fallbackTag":"fallback"}],
                 "rules":[{"type":"field","network":"tcp","balancerTag":"fastest"}]},
             "observatory":{"subjectSelector":["candidate"],"probeURL":"http://probe.invalid/","probeInterval":"1s"}
-        });
-        let profile = SubscriptionNormalizer
-            .normalize(source.to_string().as_bytes())
-            .unwrap()
-            .remove(0);
-        let bytes = render_apple_tunnel(&profile, None).unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let document = &request["configuration"];
+        })
+    }
+    fn check_document(document: &Value) {
         assert_eq!(document["version"], 1);
         assert_eq!(document["outbounds"].as_object().unwrap().len(), 2);
         assert_eq!(
@@ -148,8 +158,5 @@ mod tests {
             "Blazer"
         );
         assert!(document.get("management").is_none());
-        let restored: Value =
-            serde_json::from_str(request["observatoryProfile"].as_str().unwrap()).unwrap();
-        assert_eq!(restored, source);
     }
 }

@@ -8,7 +8,7 @@ use vpn_application::client::{
     Cancellation, ClientEnginePort, EngineRuntime, ProxyProfile, RunningConnection,
 };
 use vpn_infrastructure::client_engine::{render_apple_tunnel, validate_profile};
-use vpn_presentation::session::{ClientError, ConnectionMode, ModeCapabilities, RoutingProfile};
+use vpn_presentation::session::{ClientError, ConnectionMode, ModeCapabilities};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -22,13 +22,7 @@ enum TunnelState {
 }
 
 fn control(operation: u8, payload: &[u8]) -> Result<TunnelState, ClientError> {
-    let name = format!("bz-ne.{}", std::process::id());
-    let path = std::env::temp_dir().join(name);
-    let mut socket = UnixStream::connect(path).map_err(|_| ClientError::EngineStopped)?;
-    let peer = getsockopt(&socket, LocalPeerPid).map_err(|_| ClientError::EngineStopped)?;
-    if u32::try_from(peer) != Ok(std::process::id()) {
-        return Err(ClientError::EngineStopped);
-    }
+    let mut socket = connect_control()?;
     socket
         .set_read_timeout(Some(CONTROL_TIMEOUT))
         .and_then(|()| socket.set_write_timeout(Some(CONTROL_TIMEOUT)))
@@ -36,6 +30,19 @@ fn control(operation: u8, payload: &[u8]) -> Result<TunnelState, ClientError> {
         .and_then(|()| socket.write_all(payload))
         .and_then(|()| socket.shutdown(Shutdown::Write))
         .map_err(|_| ClientError::EngineStopped)?;
+    read_status(socket)
+}
+fn connect_control() -> Result<UnixStream, ClientError> {
+    let name = format!("bz-ne.{}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let socket = UnixStream::connect(path).map_err(|_| ClientError::EngineStopped)?;
+    let peer = getsockopt(&socket, LocalPeerPid).map_err(|_| ClientError::EngineStopped)?;
+    if u32::try_from(peer) != Ok(std::process::id()) {
+        return Err(ClientError::EngineStopped);
+    }
+    Ok(socket)
+}
+fn read_status(mut socket: UnixStream) -> Result<TunnelState, ClientError> {
     let mut status = [0];
     socket
         .read_exact(&mut status)
@@ -74,7 +81,12 @@ impl ClientEnginePort for AppleTunnel {
         port: u16,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
-        self.start_with_routing(mode, profile, port, None, cancel)
+        self.start_with_routing(
+            mode,
+            vpn_application::client::RoutedProfile::new(profile, None),
+            port,
+            cancel,
+        )
     }
 
     fn supports_routing(&self, mode: ConnectionMode) -> bool {
@@ -84,9 +96,8 @@ impl ClientEnginePort for AppleTunnel {
     fn start_with_routing(
         &mut self,
         mode: ConnectionMode,
-        profile: &ProxyProfile,
+        vpn_application::client::RoutedProfile {profile, routing}: vpn_application::client::RoutedProfile<'_>,
         _port: u16,
-        routing: Option<&RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         if mode != ConnectionMode::Tun {

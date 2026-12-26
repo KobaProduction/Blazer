@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use vpn_domain::client::{
-    ClientError, GraphMatch, GraphNetwork, GraphOutboundKind, GraphStrategy, GraphTarget,
-    ProxyGraph, ProxyProtocol, select_least_ping,
+    ClientError, GraphGroup, GraphMatch, GraphNetwork, GraphOutboundKind, GraphStrategy,
+    GraphTarget, ProxyGraph, ProxyProtocol, select_least_ping,
 };
 use vpn_domain::routing::{DnsPolicy, RouteAction, RoutingProfile};
 
@@ -72,14 +72,7 @@ impl<'a> Names<'a> {
 
 pub(super) fn validate(graph: &ProxyGraph) -> Result<(), ClientError> {
     graph.validate()?;
-    for outbound in &graph.outbounds {
-        if let GraphOutboundKind::Proxy(profile) = &outbound.kind {
-            if matches!(profile.protocol, ProxyProtocol::Graph(_)) {
-                return Err(ClientError::UnsupportedFeature);
-            }
-            config::validate(profile)?;
-        }
-    }
+    validate_outbounds(graph)?;
     let names = Names::new(graph);
     for group in &graph.groups {
         for member in &group.members {
@@ -93,7 +86,17 @@ pub(super) fn validate(graph: &ProxyGraph) -> Result<(), ClientError> {
     }
     Ok(())
 }
-
+fn validate_outbounds(graph: &ProxyGraph) -> Result<(), ClientError> {
+    for outbound in &graph.outbounds {
+        if let GraphOutboundKind::Proxy(profile) = &outbound.kind {
+            if matches!(profile.protocol, ProxyProtocol::Graph(_)) {
+                return Err(ClientError::UnsupportedFeature);
+            }
+            config::validate(profile)?;
+        }
+    }
+    Ok(())
+}
 pub(super) fn entry_chain(graph: &ProxyGraph) -> Result<Value, ClientError> {
     Names::new(graph)
         .target(&graph.default_target)?
@@ -101,11 +104,13 @@ pub(super) fn entry_chain(graph: &ProxyGraph) -> Result<Value, ClientError> {
         .ok_or(ClientError::UnsupportedFeature)
 }
 
-pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
-    let first = match &graph.default_target {
+fn target_tag(target: &GraphTarget) -> &str {
+    match target {
         GraphTarget::Outbound(tag) | GraphTarget::Group(tag) => tag.as_str(),
-    };
-    let mut pending = vec![first];
+    }
+}
+pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
+    let mut pending = vec![target_tag(&graph.default_target)];
     let mut visited = std::collections::HashSet::new();
     let mut has_proxy = false;
     while let Some(tag) = pending.pop() {
@@ -119,21 +124,23 @@ pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
                 GraphOutboundKind::Direct => return false,
             }
         } else if let Some(group) = graph.groups.iter().find(|group| group.tag == tag) {
-            pending.extend(group.members.iter().map(String::as_str));
-            if let GraphStrategy::LeastPing {
-                fallback: Some(fallback),
-                ..
-            } = &group.strategy
-            {
-                pending.push(fallback);
-            }
+            queue_members(group, &mut pending);
         } else {
             return false;
         }
     }
     has_proxy
 }
-
+fn queue_members<'a>(group: &'a GraphGroup, pending: &mut Vec<&'a str>) {
+    pending.extend(group.members.iter().map(String::as_str));
+    if let GraphStrategy::LeastPing {
+        fallback: Some(fallback),
+        ..
+    } = &group.strategy
+    {
+        pending.push(fallback);
+    }
+}
 pub(super) fn configure(
     mut listener: Value,
     graph: &ProxyGraph,
@@ -186,30 +193,34 @@ fn render_groups(graph: &ProxyGraph, names: &Names<'_>) -> Result<Map<String, Va
     graph
         .groups
         .iter()
-        .map(|group| {
-            let mut tags = group.members.clone();
-            let initial = selector_default(graph, group, names, &mut tags)?;
-            let strategy = match &group.strategy {
-                GraphStrategy::RoundRobin => "round-robin",
-                GraphStrategy::LeastPing { .. } => "selector",
-            };
-            let members = tags
-                .iter()
-                .map(|member| names.member(member).map(|name| json!({"chain": [name]})))
-                .collect::<Result<Vec<_>, _>>()?;
-            let name = names
-                .groups
-                .get(group.tag.as_str())
-                .ok_or(ClientError::InvalidInput)?;
-            let mut group = json!({"type": strategy, "client_chains": members});
-            if let Some(initial) = initial {
-                group["default"] = json!(initial);
-            }
-            Ok((name.clone(), group))
-        })
+        .map(|group| render_group(graph, names, group))
         .collect()
 }
-
+fn render_group(
+    graph: &ProxyGraph,
+    names: &Names<'_>,
+    group: &GraphGroup,
+) -> Result<(String, Value), ClientError> {
+    let mut tags = group.members.clone();
+    let initial = selector_default(graph, group, names, &mut tags)?;
+    let strategy = match &group.strategy {
+        GraphStrategy::RoundRobin => "round-robin",
+        GraphStrategy::LeastPing { .. } => "selector",
+    };
+    let members = tags
+        .iter()
+        .map(|member| names.member(member).map(|name| json!({"chain": [name]})))
+        .collect::<Result<Vec<_>, _>>()?;
+    let name = names
+        .groups
+        .get(group.tag.as_str())
+        .ok_or(ClientError::InvalidInput)?;
+    let mut group = json!({"type": strategy, "client_chains": members});
+    if let Some(initial) = initial {
+        group["default"] = json!(initial);
+    }
+    Ok((name.clone(), group))
+}
 fn selector_default(
     graph: &ProxyGraph,
     group: &vpn_domain::client::GraphGroup,

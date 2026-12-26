@@ -1,0 +1,41 @@
+Usage: blazer --cli <command>
+  status | profiles | subscriptions | settings | diagnostics
+  import
+  profile select|remove|test <uuid>
+  profiles test [manual] | subscription test <uuid>
+  subscription add <title> | edit|rename <uuid> <title>
+  subscription refresh|remove|fallback|clear-fallback <uuid>
+  subscription approve|reject <uuid> <nonce>
+  language en|ru
+  mode proxy|system-proxy|tun
+  local-proxy-port <0-65535>
+  ping-settings
+  ping-settings tun <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>
+  ping-settings <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>
+Ping settings updates read the HTTP(S) check URL from stdin until EOF.
+HTTPS probes always warm the connection before recording samples, including when cold is selected.
+  runtime select <uuid> | runtime profile <active-uuid> < profile.json
+  runtime status | runtime save | runtime rollback | runtime revert
+  runtime anti-dpi <routing-uuid> < policy.json | runtime wireguard <active-uuid> < profile.json
+  wireguard import < profile.conf | wireguard edit <uuid> < profile.json
+  wireguard export <uuid> > profile.json (includes private keys)
+  anti-dpi export <profile-uuid> > policy.json
+  routing source <subscription-uuid> <auto|global|off>
+  anti-dpi show <profile-uuid> | anti-dpi set <profile-uuid> < policy.json
+  anti-dpi source <subscription-uuid> <auto|off|global|profile-uuid>
+  routing | routing show <profile-uuid>
+  routing add <title> | routing edit <profile-uuid> <title>
+  routing copy <profile-uuid> <title>
+  routing remove <profile-uuid>
+  routing assign <global|subscription-uuid> <profile-uuid|none> <enabled|disabled>
+  routing dns <profile-uuid> <automatic|system|tcp|tls|https> [parameters]
+  proxy | system-proxy | tun
+Import, subscription add, edit and fallback read their input from stdin until EOF.
+Connection commands serve the selected profile until Enter or EOF on stdin.
+Routing add and edit read ordered lines from stdin until EOF.
+  <proxy|direct|block> <domain|suffix|cidr> <target>
+  dns <policy> [parameters] (optional, defaults to automatic)
+DNS parameters
+  tcp <ip:port>
+  tls <ip:port> <server-name>
+  https <ip:port> <server-name> <path>

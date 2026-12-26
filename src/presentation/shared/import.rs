@@ -45,6 +45,10 @@ pub fn import_link(text: &str) -> Option<Cow<'_, str>> {
     if !scheme.eq_ignore_ascii_case("blazer") || !action.eq_ignore_ascii_case("add") {
         return None;
     }
+    import_target(value)
+}
+
+fn import_target(value: &str) -> Option<Cow<'_, str>> {
     let value = if value
         .split_once("://")
         .is_some_and(|(scheme, _)| valid_scheme(scheme))

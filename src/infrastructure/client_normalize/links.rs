@@ -85,6 +85,15 @@ fn parse_socks_link(text: &str, scheme: &str, body: &str) -> Result<ProxyProfile
     let Ok(decoded) = decode_base64_text(authority) else {
         return parse_url(text);
     };
+    parse_decoded_socks(text, scheme, &decoded, suffix)
+}
+
+fn parse_decoded_socks(
+    text: &str,
+    scheme: &str,
+    decoded: &str,
+    suffix: &str,
+) -> Result<ProxyProfile, ClientError> {
     if let Some((inner_scheme, _)) = decoded.split_once("://").filter(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
@@ -92,7 +101,7 @@ fn parse_socks_link(text: &str, scheme: &str, body: &str) -> Result<ProxyProfile
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
     }) {
         if is_socks_scheme(inner_scheme) {
-            return parse_encoded_socks_url(&decoded, suffix);
+            return parse_encoded_socks_url(decoded, suffix);
         }
         return Err(ClientError::UnsupportedFormat);
     }
@@ -150,48 +159,51 @@ fn parse_url(text: &str) -> Result<ProxyProfile, ClientError> {
     }
     let options = Options::parse(url.query().unwrap_or(""))?;
     let host = url.host_str().ok_or(ClientError::InvalidSubscription)?;
-    let port = url
-        .port_or_known_default()
-        .or_else(|| match url.scheme() {
-            "trojan" => Some(443),
-            "socks" | "socks5" => Some(1080),
-            _ => None,
-        })
-        .ok_or(ClientError::InvalidSubscription)?;
+    let port = link_port(&url)?;
     make_profile(
         &decode_component(url.fragment().unwrap_or(""))?,
-        host,
-        port,
+        (host, port),
         parse_protocol(&url, &options)?,
         parse_transport(&options)?,
         parse_security(&url, &options, host)?,
     )
 }
 
+fn link_port(url: &Url) -> Result<u16, ClientError> {
+    url.port_or_known_default()
+        .or_else(|| match url.scheme() {
+            "trojan" => Some(443),
+            "socks" | "socks5" => Some(1080),
+            _ => None,
+        })
+        .ok_or(ClientError::InvalidSubscription)
+}
+
 pub(super) struct Options(HashMap<String, String>);
 
 impl Options {
+    const ALLOWED: &[&str] = &[
+        "type",
+        "security",
+        "sni",
+        "fp",
+        "peer",
+        "pbk",
+        "sid",
+        "flow",
+        "encryption",
+        "path",
+        "host",
+        "allowInsecure",
+        "alpn",
+        "headerType",
+        "mode",
+        "extra",
+    ];
+
     fn parse(query: &str) -> Result<Self, ClientError> {
-        let allowed = [
-            "type",
-            "security",
-            "sni",
-            "fp",
-            "peer",
-            "pbk",
-            "sid",
-            "flow",
-            "encryption",
-            "path",
-            "host",
-            "allowInsecure",
-            "alpn",
-            "headerType",
-            "mode",
-            "extra",
-        ];
         Self::parse_fields(query, |key| {
-            allowed.contains(&key) || xhttp::is_xhttp_option(key)
+            Self::ALLOWED.contains(&key) || xhttp::is_xhttp_option(key)
         })
     }
 
@@ -252,24 +264,30 @@ fn parse_protocol(url: &Url, options: &Options) -> Result<ProxyProtocol, ClientE
     if url.scheme() != "vless" && !flow.is_empty() {
         return Err(ClientError::UnsupportedFeature);
     }
-    match url.scheme() {
+    protocol_credentials(url.scheme(), options, &username, password.as_deref(), flow)
+}
+
+fn protocol_credentials(
+    kind: &str,
+    options: &Options,
+    username: &str,
+    password: Option<&str>,
+    flow: &str,
+) -> Result<ProxyProtocol, ClientError> {
+    match kind {
         "vless" if password.is_none() => {
-            vless(&username, flow, options.get("encryption").unwrap_or(""))
+            vless(username, flow, options.get("encryption").unwrap_or(""))
         }
         "vmess" if password.is_none() => {
-            vmess(&username, options.get("encryption").unwrap_or("auto"))
+            vmess(username, options.get("encryption").unwrap_or("auto"))
         }
         "trojan" if password.is_none() => {
             options.check("encryption", &["none", ""])?;
-            trojan(&username)
+            trojan(username)
         }
         kind @ ("socks" | "socks5" | "http" | "https") => {
             options.check("encryption", &[])?;
-            proxy_auth(
-                kind,
-                (!username.is_empty()).then_some(&username),
-                password.as_deref(),
-            )
+            proxy_auth(kind, (!username.is_empty()).then_some(username), password)
         }
         "vless" | "vmess" | "trojan" => Err(ClientError::InvalidSubscription),
         _ => Err(ClientError::UnsupportedFormat),
@@ -280,27 +298,9 @@ fn parse_transport(options: &Options) -> Result<ProxyTransport, ClientError> {
     options.check("headerType", &["none", ""])?;
     let kind = options.get("type").unwrap_or("tcp");
     if matches!(kind, "xhttp" | "splithttp") {
-        let extra = options
-            .get("extra")
-            .filter(|value| !value.is_empty())
-            .map(|value| parse_value(value).map_err(|_| ClientError::UnsupportedFeature))
-            .transpose()?;
-        let transport_options = xhttp::options(
-            |key| options.get(key).map(xhttp::ValueRef::Text),
-            extra.as_ref(),
-        )?;
-        return xhttp::transport(
-            options.get("path").unwrap_or("/"),
-            options.get("host"),
-            options.get("mode"),
-            transport_options,
-        );
+        return xhttp_transport(options);
     }
-    options.check("mode", &[""])?;
-    options.check("extra", &[])?;
-    if options.0.keys().any(|key| xhttp::is_xhttp_option(key)) {
-        return Err(ClientError::UnsupportedFeature);
-    }
+    reject_xhttp_options(options)?;
     match kind {
         "tcp" | "raw" | "" => {
             options.check("path", &[""])?;
@@ -312,6 +312,31 @@ fn parse_transport(options: &Options) -> Result<ProxyTransport, ClientError> {
         }
         _ => Err(ClientError::UnsupportedFeature),
     }
+}
+fn reject_xhttp_options(options: &Options) -> Result<(), ClientError> {
+    options.check("mode", &[""])?;
+    options.check("extra", &[])?;
+    if options.0.keys().any(|key| xhttp::is_xhttp_option(key)) {
+        return Err(ClientError::UnsupportedFeature);
+    }
+    Ok(())
+}
+fn xhttp_transport(options: &Options) -> Result<ProxyTransport, ClientError> {
+    let extra = options
+        .get("extra")
+        .filter(|value| !value.is_empty())
+        .map(|value| parse_value(value).map_err(|_| ClientError::UnsupportedFeature))
+        .transpose()?;
+    let transport_options = xhttp::options(
+        |key| options.get(key).map(xhttp::ValueRef::Text),
+        extra.as_ref(),
+    )?;
+    xhttp::transport(
+        options.get("path").unwrap_or("/"),
+        options.get("host"),
+        options.get("mode"),
+        transport_options,
+    )
 }
 
 fn parse_security(url: &Url, options: &Options, host: &str) -> Result<ProxySecurity, ClientError> {
@@ -330,6 +355,12 @@ fn parse_security(url: &Url, options: &Options, host: &str) -> Result<ProxySecur
         return Err(ClientError::InvalidSubscription);
     }
     let server_name = sni.or(peer).unwrap_or(host);
+    let alpn = security_options(protection, options)?;
+    let security = security_mode(protection, options, server_name, alpn)?;
+    with_tls_fingerprint(security, options.get("fp"))
+}
+
+fn security_options(protection: &str, options: &Options) -> Result<AlpnProtocols, ClientError> {
     if protection != "reality" {
         options.check("pbk", &[])?;
         options.check("sid", &[])?;
@@ -338,7 +369,16 @@ fn parse_security(url: &Url, options: &Options, host: &str) -> Result<ProxySecur
     if protection != "tls" && !alpn.is_empty() {
         return Err(ClientError::UnsupportedFeature);
     }
-    let security = match protection {
+    Ok(alpn)
+}
+
+fn security_mode(
+    protection: &str,
+    options: &Options,
+    server_name: &str,
+    alpn: AlpnProtocols,
+) -> Result<ProxySecurity, ClientError> {
+    match protection {
         "none" | "" => {
             options.check("sni", &[])?;
             options.check("peer", &[])?;
@@ -355,8 +395,7 @@ fn parse_security(url: &Url, options: &Options, host: &str) -> Result<ProxySecur
             )
         }
         _ => Err(ClientError::UnsupportedFeature),
-    }?;
-    with_tls_fingerprint(security, options.get("fp"))
+    }
 }
 
 fn link_alpn(value: Option<&str>) -> Result<AlpnProtocols, ClientError> {
@@ -375,103 +414,18 @@ pub(super) fn insecure(value: Option<&str>) -> Result<bool, ClientError> {
     }
 }
 
-fn parse_v2rayn(encoded: &str) -> Result<ProxyProfile, ClientError> {
-    let bytes = decode_base64(encoded)?;
-    let value = parse_value(super::document_text(&bytes)?)?;
-    xhttp::fields_with_options(
-        &value,
-        &[
-            "v",
-            "ps",
-            "add",
-            "port",
-            "id",
-            "aid",
-            "scy",
-            "net",
-            "type",
-            "host",
-            "path",
-            "tls",
-            "sni",
-            "alpn",
-            "fp",
-            "allowInsecure",
-            "mode",
-            "extra",
-        ],
-    )?;
-    check_empty(&value, "v", |field| {
-        field.as_u64() == Some(2) || field.as_str() == Some("2")
-    })?;
-    check_empty(&value, "aid", |field| {
-        zero(field) || field.as_str() == Some("")
-    })?;
-    check_empty(&value, "type", |value| {
-        matches!(value.as_str(), Some("" | "none"))
-    })?;
-    let host = string(&value, "add")?;
-    make_profile(
-        optional_str(&value, "ps")?.unwrap_or(""),
-        host,
-        port(&value, "port")?,
-        vmess(
-            string(&value, "id")?,
-            optional_str(&value, "scy")?.unwrap_or("auto"),
-        )?,
-        v2rayn_transport(&value)?,
-        with_tls_fingerprint(v2rayn_security(&value, host)?, optional_str(&value, "fp")?)?,
-    )
-}
-
-fn v2rayn_transport(value: &Value) -> Result<ProxyTransport, ClientError> {
-    let host = optional_str(value, "host")?.filter(|field| !field.is_empty());
-    let path = optional_str(value, "path")?.filter(|field| !field.is_empty());
-    let kind = optional_str(value, "net")?.unwrap_or("tcp");
-    let mode = optional_str(value, "mode")?.filter(|field| !field.is_empty());
-    if matches!(kind, "xhttp" | "splithttp") {
-        return xhttp::transport(path.unwrap_or("/"), host, mode, xhttp::json_options(value)?);
-    }
-    if mode.is_some()
-        || value.get("extra").is_some()
-        || value
-            .as_object()
-            .is_some_and(|object| object.keys().any(|key| xhttp::is_xhttp_option(key)))
-    {
-        return Err(ClientError::UnsupportedFeature);
-    }
-    match kind {
-        "tcp" | "raw" | "" if host.is_none() && path.is_none() => Ok(ProxyTransport::Tcp),
-        "ws" | "websocket" => xray_websocket(path.unwrap_or("/"), host),
-        _ => Err(ClientError::UnsupportedFeature),
-    }
-}
-
-fn v2rayn_security(value: &Value, host: &str) -> Result<ProxySecurity, ClientError> {
-    let sni = optional_str(value, "sni")?.filter(|field| !field.is_empty());
-    let alpn = link_alpn(optional_str(value, "alpn")?)?;
-    let insecure = match value.get("allowInsecure") {
-        Some(Value::Bool(value)) => *value,
-        Some(Value::Number(value)) if matches!(value.as_u64(), Some(0 | 1)) => {
-            value.as_u64() == Some(1)
-        }
-        Some(Value::String(value)) if value.is_empty() => false,
-        Some(Value::String(value)) => insecure(Some(value))?,
-        None => false,
-        _ => return Err(ClientError::InvalidSubscription),
-    };
-    match optional_str(value, "tls")?.unwrap_or("") {
-        "none" | "" if sni.is_none() && !insecure && alpn.is_empty() => Ok(ProxySecurity::None),
-        "tls" => verified_tls(sni.unwrap_or(host), insecure, alpn),
-        _ => Err(ClientError::UnsupportedFeature),
-    }
-}
-
+mod v2rayn;
+use v2rayn::*;
 fn parse_shadowsocks(encoded: &str) -> Result<ProxyProfile, ClientError> {
     let (body, label) = encoded.split_once('#').unwrap_or((encoded, ""));
     if body.contains('?') {
         return Err(ClientError::UnsupportedFeature);
     }
+    let (credentials, endpoint) = shadowsocks_endpoint(body)?;
+    shadowsocks_profile(&credentials, &endpoint, label)
+}
+
+fn shadowsocks_endpoint(body: &str) -> Result<(String, String), ClientError> {
     let legacy = !body.contains('@');
     let decoded;
     let body = if !legacy {
@@ -489,6 +443,14 @@ fn parse_shadowsocks(encoded: &str) -> Result<ProxyProfile, ClientError> {
     } else {
         decode_sip002_credentials(credentials)?
     };
+    Ok((credentials, endpoint.to_owned()))
+}
+
+fn shadowsocks_profile(
+    credentials: &str,
+    endpoint: &str,
+    label: &str,
+) -> Result<ProxyProfile, ClientError> {
     let (cipher, password) = credentials
         .split_once(':')
         .ok_or(ClientError::InvalidSubscription)?;
@@ -499,8 +461,10 @@ fn parse_shadowsocks(encoded: &str) -> Result<ProxyProfile, ClientError> {
     }
     make_profile(
         &decode_component(label)?,
-        url.host_str().ok_or(ClientError::InvalidSubscription)?,
-        url.port().ok_or(ClientError::InvalidSubscription)?,
+        (
+            url.host_str().ok_or(ClientError::InvalidSubscription)?,
+            url.port().ok_or(ClientError::InvalidSubscription)?,
+        ),
         shadowsocks(cipher, password)?,
         ProxyTransport::Tcp,
         ProxySecurity::None,

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{
     LogExporter, MetricExporter, Protocol, RetryPolicy, SpanExporter, WithExportConfig,
@@ -92,53 +91,19 @@ pub(super) fn configure(
     if endpoints.iter().all(Option::is_none) {
         return None;
     }
-    let client = http_client()?;
+    build_providers(resource, endpoints, http_client()?)
+}
+
+fn build_providers(
+    resource: &Resource,
+    endpoints: [Option<Endpoint>; 3],
+    client: Client,
+) -> Option<ExportProviders> {
     let revoked = Arc::new(AtomicBool::new(false));
-    let transport = |headers| ExportTransport {
-        client: client.clone(),
-        headers,
-        revoked: revoked.clone(),
-    };
     let [traces, metrics, logs] = endpoints;
-    let traces = traces.and_then(|endpoint| {
-        SpanExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(endpoint.url)
-            .with_timeout(REQUEST_TIMEOUT)
-            .with_headers(export_headers())
-            .with_http_client(transport(endpoint.headers))
-            .with_retry_policy(RetryPolicy::disabled())
-            .with_max_request_body_size(MAX_REQUEST_BYTES)
-            .build()
-            .ok()
-    });
-    let metrics = metrics.and_then(|endpoint| {
-        MetricExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(endpoint.url)
-            .with_timeout(REQUEST_TIMEOUT)
-            .with_headers(export_headers())
-            .with_http_client(transport(endpoint.headers))
-            .with_retry_policy(RetryPolicy::disabled())
-            .with_max_request_body_size(MAX_REQUEST_BYTES)
-            .build()
-            .ok()
-    });
-    let logs = logs.and_then(|endpoint| {
-        LogExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .with_endpoint(endpoint.url)
-            .with_timeout(REQUEST_TIMEOUT)
-            .with_headers(export_headers())
-            .with_http_client(transport(endpoint.headers))
-            .with_retry_policy(RetryPolicy::disabled())
-            .with_max_request_body_size(MAX_REQUEST_BYTES)
-            .build()
-            .ok()
-    });
+    let traces = traces.and_then(|e| trace_exporter(e, &client, &revoked));
+    let metrics = metrics.and_then(|e| metric_exporter(e, &client, &revoked));
+    let logs = logs.and_then(|e| log_exporter(e, &client, &revoked));
     if traces.is_none() && metrics.is_none() && logs.is_none() {
         return None;
     }
@@ -148,6 +113,75 @@ pub(super) fn configure(
         logger: logger_provider(resource, logs),
         revoked,
     })
+}
+
+fn trace_exporter(
+    endpoint: Endpoint,
+    client: &Client,
+    revoked: &Arc<AtomicBool>,
+) -> Option<SpanExporter> {
+    let transport = ExportTransport {
+        client: client.clone(),
+        headers: endpoint.headers,
+        revoked: revoked.clone(),
+    };
+    SpanExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(endpoint.url)
+        .with_timeout(REQUEST_TIMEOUT)
+        .with_headers(export_headers())
+        .with_http_client(transport)
+        .with_retry_policy(RetryPolicy::disabled())
+        .with_max_request_body_size(MAX_REQUEST_BYTES)
+        .build()
+        .ok()
+}
+
+fn metric_exporter(
+    endpoint: Endpoint,
+    client: &Client,
+    revoked: &Arc<AtomicBool>,
+) -> Option<MetricExporter> {
+    let transport = ExportTransport {
+        client: client.clone(),
+        headers: endpoint.headers,
+        revoked: revoked.clone(),
+    };
+    MetricExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(endpoint.url)
+        .with_timeout(REQUEST_TIMEOUT)
+        .with_headers(export_headers())
+        .with_http_client(transport)
+        .with_retry_policy(RetryPolicy::disabled())
+        .with_max_request_body_size(MAX_REQUEST_BYTES)
+        .build()
+        .ok()
+}
+
+fn log_exporter(
+    endpoint: Endpoint,
+    client: &Client,
+    revoked: &Arc<AtomicBool>,
+) -> Option<LogExporter> {
+    let transport = ExportTransport {
+        client: client.clone(),
+        headers: endpoint.headers,
+        revoked: revoked.clone(),
+    };
+    LogExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_endpoint(endpoint.url)
+        .with_timeout(REQUEST_TIMEOUT)
+        .with_headers(export_headers())
+        .with_http_client(transport)
+        .with_retry_policy(RetryPolicy::disabled())
+        .with_max_request_body_size(MAX_REQUEST_BYTES)
+        .build()
+        .ok()
 }
 
 struct Endpoint {
@@ -190,10 +224,25 @@ impl fmt::Debug for ExportTransport {
     }
 }
 
-#[async_trait]
+type ExportResponse<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Response<Bytes>, HttpError>> + Send + 'a>>;
+
 impl HttpClient for ExportTransport {
-    async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        self.headers.apply(request.headers_mut());
+    fn send_bytes<'a, 'future>(&'a self, mut request: Request<Bytes>) -> ExportResponse<'future>
+    where
+        'a: 'future,
+        Self: 'future,
+    {
+        Box::pin(async move {
+            self.headers.apply(request.headers_mut());
+            self.check_request(&request)?;
+            self.client.send_bytes(request).await
+        })
+    }
+}
+
+impl ExportTransport {
+    fn check_request(&self, request: &Request<Bytes>) -> Result<(), HttpError> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "telemetry export disabled").into(),
@@ -209,7 +258,7 @@ impl HttpClient for ExportTransport {
                 "unsafe telemetry transport",
             )
         })?;
-        self.client.send_bytes(request).await
+        Ok(())
     }
 }
 
@@ -390,155 +439,25 @@ fn http_client() -> Option<Client> {
     #[cfg(not(target_os = "android"))]
     let builder = builder.tls_backend_native();
     #[cfg(target_os = "android")]
-    let builder = {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .ok()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        builder.tls_backend_preconfigured(config)
-    };
+    let builder = builder.tls_backend_preconfigured(android_tls()?);
     builder.build().ok()
 }
 
-fn trace_provider(resource: &Resource, exporter: Option<SpanExporter>) -> SdkTracerProvider {
-    let builder = SdkTracerProvider::builder().with_resource(resource.clone());
-    let Some(exporter) = exporter else {
-        return builder.with_sampler(Sampler::AlwaysOff).build();
-    };
-    let batch = SpanBatchConfig::default()
-        .with_max_queue_size(MAX_QUEUE)
-        .with_max_export_batch_size(MAX_BATCH)
-        .with_scheduled_delay(BATCH_DELAY)
-        .build();
-    builder
-        .with_sampler(Sampler::AlwaysOn)
-        .with_span_processor(
-            BatchSpanProcessor::builder(exporter)
-                .with_batch_config(batch)
-                .build(),
-        )
-        .build()
+#[cfg(target_os = "android")]
+fn android_tls() -> Option<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Some(config)
 }
 
-fn meter_provider(resource: &Resource, exporter: Option<MetricExporter>) -> SdkMeterProvider {
-    let builder = SdkMeterProvider::builder().with_resource(resource.clone());
-    match exporter {
-        Some(exporter) => builder.with_reader(
-            PeriodicReader::builder(exporter)
-                .with_interval(METRIC_INTERVAL)
-                .build(),
-        ),
-        None => builder,
-    }
-    .build()
-}
-
-fn logger_provider(resource: &Resource, exporter: Option<LogExporter>) -> SdkLoggerProvider {
-    let builder = SdkLoggerProvider::builder().with_resource(resource.clone());
-    let Some(exporter) = exporter else {
-        return builder.build();
-    };
-    let batch = LogBatchConfig::default()
-        .with_max_queue_size(MAX_QUEUE)
-        .with_max_export_batch_size(MAX_BATCH)
-        .with_scheduled_delay(BATCH_DELAY)
-        .build();
-    builder
-        .with_log_processor(
-            BatchLogProcessor::builder(exporter)
-                .with_batch_config(batch)
-                .build(),
-        )
-        .build()
-}
+mod providers;
+use providers::{logger_provider, meter_provider, trace_provider};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn isolated_transport_replaces_inherited_headers() {
-        let mut request = Request::new(Bytes::new());
-        let headers = request.headers_mut();
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer inherited"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-        headers.insert("x-provider-key", HeaderValue::from_static("inherited"));
-        HeaderPolicy::Isolated(Some(HeaderValue::from_static("Bearer manual")))
-            .apply(request.headers_mut());
-        assert_eq!(request.headers().len(), 2);
-        assert_eq!(request.headers()[AUTHORIZATION], "Bearer manual");
-        assert_eq!(request.headers()[CONTENT_TYPE], "application/x-protobuf");
-
-        HeaderPolicy::Isolated(None).apply(request.headers_mut());
-        assert_eq!(request.headers().len(), 1);
-        assert!(!request.headers().contains_key(AUTHORIZATION));
-    }
-
-    #[test]
-    fn general_endpoint_appends_a_signal_path_without_changing_custom_endpoints() {
-        assert_eq!(
-            endpoint_url("http://127.0.0.1:4318/gateway/", Some("traces")).as_deref(),
-            Some("http://127.0.0.1:4318/gateway/v1/traces")
-        );
-        assert_eq!(
-            endpoint_url("https://collector.invalid/custom-metrics", None).as_deref(),
-            Some("https://collector.invalid/custom-metrics")
-        );
-        assert_eq!(
-            endpoint_url("http://[::1]:4318", Some("logs")).as_deref(),
-            Some("http://[::1]:4318/v1/logs")
-        );
-    }
-
-    #[test]
-    fn rejects_endpoints_with_extra_url_components_or_non_http_transports() {
-        for endpoint in [
-            "file:///tmp/collector",
-            "127.0.0.1:4318",
-            "http://",
-            "http:///127.0.0.1:4318",
-            "http://@127.0.0.1:4318",
-            "http://user:token@127.0.0.1:4318",
-            "http://127.0.0.1:4318/?token=fixture",
-            "https://collector.invalid/#fragment",
-        ] {
-            assert!(endpoint_url(endpoint, Some("traces")).is_none());
-        }
-    }
-
-    #[test]
-    fn operator_and_manual_bearers_require_https_or_literal_loopback() {
-        let bearer = || bearer_header("fixture-bearer");
-        for endpoint in [
-            "https://collector.invalid",
-            "http://127.0.0.1:4318",
-            "http://[::1]:4318",
-        ] {
-            assert!(isolated_endpoint(endpoint, "LOGS", bearer()).is_some());
-        }
-        let remote_http = "http://192.0.2.1:4318";
-        assert!(isolated_endpoint(remote_http, "LOGS", bearer()).is_none());
-        assert!(isolated_endpoint(remote_http, "LOGS", None).is_some());
-    }
-
-    #[test]
-    fn headers_on_built_requests_are_checked_for_credentials() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
-        );
-        headers.insert(USER_AGENT, HeaderValue::from_static(EXPORT_USER_AGENT));
-        assert!(!has_credentials(&headers));
-        headers.insert("x-provider-key", HeaderValue::from_static("fixture"));
-        assert!(has_credentials(&headers));
-        headers.remove("x-provider-key");
-        headers.insert(USER_AGENT, HeaderValue::from_static("fixture"));
-        assert!(has_credentials(&headers));
-    }
-}
+mod tests;

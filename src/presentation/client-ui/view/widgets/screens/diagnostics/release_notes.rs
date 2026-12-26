@@ -23,17 +23,21 @@ impl ViewFrame<'_> {
                 ui.add(egui::Label::new(egui::RichText::new(title).heading()).wrap());
                 self.release_notes_content(ui, &release.notes);
                 ui.separator();
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
-                        if ui.add(primary_action(ui, self.tr(Key::Close))).clicked() {
-                            ui.close();
-                        }
-                        ui.hyperlink_to(self.tr(Key::AboutUpdateOpenRelease), &release.release_url);
-                    },
-                );
+                self.notes_actions(ui, release);
             })
             .should_close()
+    }
+
+    fn notes_actions(&self, ui: &mut egui::Ui, release: &UpdateRelease) {
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                if ui.add(primary_action(ui, self.tr(Key::Close))).clicked() {
+                    ui.close();
+                }
+                ui.hyperlink_to(self.tr(Key::AboutUpdateOpenRelease), &release.release_url);
+            },
+        );
     }
 
     fn release_notes_content(&self, ui: &mut egui::Ui, notes: &str) {
@@ -49,21 +53,24 @@ impl ViewFrame<'_> {
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                let mut lines = text.lines();
-                for line in lines.by_ref().take(MAX_NOTES_LINES) {
-                    notes_line(ui, line.trim());
-                }
-                if end < notes.len() || lines.next().is_some() {
-                    ui.add_space(5.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(self.tr(Key::AboutUpdateNotesTruncated)).weak(),
-                        )
-                        .wrap(),
-                    );
-                }
+                self.notes_lines(ui, text, end < notes.len());
             });
+    }
+    fn notes_lines(&self, ui: &mut egui::Ui, text: &str, truncated: bool) {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let mut lines = text.lines();
+        for line in lines.by_ref().take(MAX_NOTES_LINES) {
+            notes_line(ui, line.trim());
+        }
+        if truncated || lines.next().is_some() {
+            ui.add_space(5.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.tr(Key::AboutUpdateNotesTruncated)).weak(),
+                )
+                .wrap(),
+            );
+        }
     }
 }
 

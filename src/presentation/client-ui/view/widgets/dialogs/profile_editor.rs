@@ -1,5 +1,5 @@
-use super::{DIALOG_WIDTH, FIELD_HEIGHT, FormAction, ViewFrame, dialog_frame};
-use crate::view::theme;
+use super::{DIALOG_WIDTH, FormAction, ViewFrame, dialog_frame};
+mod ping;
 use crate::view::view_model::ProfileEditor;
 use crate::view::widgets::controls::{primary_action, roomy_input, secondary_action};
 use crate::view::widgets::layout::modal_content_width;
@@ -7,19 +7,14 @@ use crate::view::widgets::text_edit::TextActions;
 use vpn_presentation::import;
 use vpn_presentation::localization::Key;
 use vpn_presentation::model::{ErrorNotice, Intent, Removal, profile_details_hidden};
-use vpn_presentation::session::{ProfileLatency, ProfileProbeState, ProfileSummary, Secret};
+use vpn_presentation::session::{ProfileSummary, Secret};
 
-impl ViewFrame<'_> {
+impl<'a> ViewFrame<'a> {
     pub(in crate::view::widgets) fn profile_editor_dialog(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.view.profile_editor.take() else {
             return;
         };
-        let Some(profile) = self
-            .snapshot
-            .profiles
-            .iter()
-            .find(|row| row.profile_uuid == draft.uuid)
-        else {
+        let Some(profile) = self.edited_profile(&draft) else {
             return;
         };
         let pending = draft.pending.is_some();
@@ -32,12 +27,23 @@ impl ViewFrame<'_> {
             self.view.dismissed_error = draft.feedback.or(draft.probe_feedback);
             return;
         }
-        if modal.inner == FormAction::Submit
+        self.finish_edit(profile, draft, modal.inner);
+    }
+
+    fn finish_edit(&mut self, profile: &ProfileSummary, draft: ProfileEditor, action: FormAction) {
+        if action == FormAction::Submit
             && let Some(intent) = editor_save_intent(profile, &draft)
         {
             self.emit(intent);
         }
         self.view.profile_editor = Some(draft);
+    }
+
+    fn edited_profile(&self, draft: &ProfileEditor) -> Option<&'a ProfileSummary> {
+        self.snapshot
+            .profiles
+            .iter()
+            .find(|row| row.profile_uuid == draft.uuid)
     }
 
     fn profile_editor_contents(
@@ -47,8 +53,26 @@ impl ViewFrame<'_> {
         draft: &mut ProfileEditor,
     ) -> FormAction {
         let available = ui.ctx().content_rect().size();
+        self.editor_heading(ui, draft, available.x);
+        ui.add_space(6.0);
+        let height =
+            (available.y - 148.0)
+                .max(1.0)
+                .min(if draft.expanded { available.y } else { 560.0 });
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.profile_editor_fields(ui, profile, draft, height);
+            });
+        ui.add_space(8.0);
+        self.profile_editor_footer(ui, profile, draft)
+    }
+
+    fn editor_heading(&self, ui: &mut egui::Ui, draft: &mut ProfileEditor, available_width: f32) {
         let width = if draft.expanded {
-            available.x
+            available_width
         } else {
             DIALOG_WIDTH.max(480.0)
         };
@@ -67,20 +91,6 @@ impl ViewFrame<'_> {
                     .truncate(),
             );
         });
-        ui.add_space(6.0);
-        let height =
-            (available.y - 148.0)
-                .max(1.0)
-                .min(if draft.expanded { available.y } else { 560.0 });
-        egui::ScrollArea::vertical()
-            .max_height(height)
-            .min_scrolled_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.profile_editor_fields(ui, profile, draft, height);
-            });
-        ui.add_space(8.0);
-        self.profile_editor_footer(ui, profile, draft)
     }
 
     fn profile_editor_fields(
@@ -92,6 +102,21 @@ impl ViewFrame<'_> {
     ) {
         let writable =
             profile.subscription_uuid.is_none() && !profile_details_hidden(self.snapshot, profile);
+        self.profile_title(ui, draft, writable);
+        if !writable {
+            ui.add(egui::Label::new(self.tr(Key::ProfileSubscriptionReadOnly)).wrap());
+        }
+        ui.add_space(8.0);
+        self.editor_source(ui, profile, draft, height);
+        ui.add_space(8.0);
+        self.profile_editor_ping(ui, profile, draft, writable);
+        self.editor_actions(ui, profile, draft);
+        if let Some((_, error)) = draft.feedback {
+            ui.add(egui::Label::new(error.text_with_code(self.view.locale, error.key())).wrap());
+        }
+    }
+
+    fn profile_title(&self, ui: &mut egui::Ui, draft: &mut ProfileEditor, writable: bool) {
         ui.weak(self.tr(Key::ConfigurationName));
         let changed = ui
             .add_enabled_ui(writable && draft.pending.is_none(), |ui| {
@@ -109,10 +134,15 @@ impl ViewFrame<'_> {
         if changed {
             draft.feedback = None;
         }
-        if !writable {
-            ui.add(egui::Label::new(self.tr(Key::ProfileSubscriptionReadOnly)).wrap());
-        }
-        ui.add_space(8.0);
+    }
+
+    fn editor_source(
+        &self,
+        ui: &mut egui::Ui,
+        profile: &ProfileSummary,
+        draft: &mut ProfileEditor,
+        height: f32,
+    ) {
         if profile_details_hidden(self.snapshot, profile) {
             draft.text.clear();
             ui.label(self.tr(Key::ProfileHidden));
@@ -123,10 +153,16 @@ impl ViewFrame<'_> {
                 Key::ProfileSource
             };
             ui.weak(self.tr(label));
-            self.profile_source_field(ui, profile, draft, writable, (height - 155.0).max(72.0));
+            self.profile_source_field(ui, profile, draft, (height - 155.0).max(72.0));
         }
-        ui.add_space(8.0);
-        self.profile_editor_ping(ui, profile, draft, writable);
+    }
+
+    fn editor_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        profile: &ProfileSummary,
+        draft: &ProfileEditor,
+    ) {
         ui.horizontal_wrapped(|ui| {
             let idle = !self.snapshot.busy && draft.pending.is_none();
             let active = self.snapshot.active_profile_uuid.as_ref() == Some(&draft.uuid);
@@ -141,9 +177,6 @@ impl ViewFrame<'_> {
                 ui.close();
             }
         });
-        if let Some((_, error)) = draft.feedback {
-            ui.add(egui::Label::new(error.text_with_code(self.view.locale, error.key())).wrap());
-        }
     }
 
     fn profile_source_field(
@@ -151,16 +184,11 @@ impl ViewFrame<'_> {
         ui: &mut egui::Ui,
         profile: &ProfileSummary,
         draft: &mut ProfileEditor,
-        writable: bool,
+
         height: f32,
     ) {
-        let editable = writable && draft.pending.is_none();
-        if editable
-            && matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard")
-            && crate::view::widgets::network_forms::wireguard(ui, &mut draft.text, false)
-        {
-            draft.feedback = None;
-        }
+        let editable = profile.subscription_uuid.is_none() && draft.pending.is_none();
+        self.tunnel_form(ui, profile, draft, editable);
         egui::ScrollArea::both()
             .max_height(height)
             .min_scrolled_height(height)
@@ -178,127 +206,19 @@ impl ViewFrame<'_> {
             });
     }
 
-    fn profile_editor_ping(
-        &mut self,
+    fn tunnel_form(
+        &self,
         ui: &mut egui::Ui,
         profile: &ProfileSummary,
-        draft: &ProfileEditor,
-        writable: bool,
+        draft: &mut ProfileEditor,
+        editable: bool,
     ) {
-        let status = self.snapshot.profile_probes.get(&profile.profile_uuid);
-        let pending = status.is_some_and(|status| {
-            matches!(
-                status.state,
-                ProfileProbeState::Queued | ProfileProbeState::Running
-            )
-        });
-        let dirty = writable && editor_source_changed(profile, draft);
-        let blocked = if dirty {
-            Some(Key::ProfileSaveBeforeProbe)
-        } else if pending || draft.pending.is_some() {
-            Some(Key::Working)
-        } else {
-            self.probe_blocked()
-        };
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 70.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.horizontal(|ui| {
-                    let response = ui.add_enabled(
-                        blocked.is_none(),
-                        primary_action(ui, self.tr(Key::PingTest)),
-                    );
-                    let response = if let Some(reason) = blocked {
-                        response.on_disabled_hover_text(self.tr(reason))
-                    } else {
-                        response
-                    };
-                    if response.clicked() {
-                        self.emit(Intent::ProbeProfile(profile.profile_uuid.clone()));
-                    }
-                    let (slot, _) = ui
-                        .allocate_exact_size(egui::vec2(18.0, FIELD_HEIGHT), egui::Sense::hover());
-                    if pending {
-                        egui::Spinner::new().paint_at(ui, slot.shrink(2.0));
-                    }
-                    if let Some(status) = status {
-                        let key = match status.state {
-                            ProfileProbeState::Queued => Key::PingQueued,
-                            ProfileProbeState::Running => Key::PingRunning,
-                            ProfileProbeState::Finished => Key::PingFinished,
-                        };
-                        ui.weak(self.tr(key));
-                        use vpn_presentation::session::ProbeMethod;
-                        let method = match status.method {
-                            ProbeMethod::Automatic => Key::Automatic,
-                            ProbeMethod::Tcp => Key::PingTcp,
-                            ProbeMethod::Icmp => Key::PingIcmp,
-                            ProbeMethod::Proxy => Key::PingProxy,
-                        };
-                        ui.weak(self.tr(method));
-                    }
-                });
-                let rejected = self.editor_probe_error(draft);
-                let message = self.editor_ping_message(profile, dirty, pending, rejected);
-                let failed = rejected.is_some()
-                    || (!pending
-                        && self
-                            .snapshot
-                            .profile_latencies
-                            .get(&profile.profile_uuid)
-                            .is_some_and(|latency| {
-                                !matches!(latency, ProfileLatency::Reachable { .. })
-                            }));
-                let color = if failed {
-                    theme::ping_failure_color(ui.visuals())
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.add(egui::Label::new(egui::RichText::new(&message).color(color)).truncate())
-                    .on_hover_text(message);
-            },
-        );
-    }
-
-    fn editor_probe_error(&self, draft: &ProfileEditor) -> Option<ErrorNotice> {
-        if let Some((_, error)) = draft.probe_feedback {
-            return Some(error);
+        if editable
+            && matches!(profile.protocol.as_str(), "AmneziaWG" | "WireGuard")
+            && crate::view::widgets::network_forms::wireguard(ui, &mut draft.text, false)
+        {
+            draft.feedback = None;
         }
-        let request = draft.probe_request?;
-        self.snapshot
-            .probe_completions
-            .iter()
-            .find(|completion| completion.request_id == request)?
-            .error
-            .map(ErrorNotice::Client)
-    }
-
-    fn editor_ping_message(
-        &self,
-        profile: &ProfileSummary,
-        dirty: bool,
-        pending: bool,
-        rejected: Option<ErrorNotice>,
-    ) -> String {
-        if dirty {
-            return self.tr(Key::ProfileSaveBeforeProbe).to_owned();
-        }
-        if pending {
-            return self.tr(Key::ProfileProbeSettings).to_owned();
-        }
-        if let Some(notice) = rejected {
-            return notice
-                .text_with_code(self.view.locale, notice.key())
-                .into_owned();
-        }
-        self.snapshot
-            .profile_latencies
-            .get(&profile.profile_uuid)
-            .map_or_else(
-                || self.tr(Key::ProfileProbeSettings).to_owned(),
-                |latency| self.ping_status(*latency),
-            )
     }
 
     fn wireguard_actions(
@@ -319,6 +239,11 @@ impl ViewFrame<'_> {
         if !ui.button(self.tr(Key::RoutingCopyProfile)).clicked() {
             return false;
         }
+        self.copy_profile(draft);
+        true
+    }
+
+    fn copy_profile(&mut self, draft: &ProfileEditor) {
         let title = self
             .message(Key::RoutingCopyTitle, &[("title", &draft.title)])
             .to_string();
@@ -328,7 +253,6 @@ impl ViewFrame<'_> {
             copy.title = title;
             copy.input.clone_from(&draft.text);
         }
-        true
     }
 
     fn profile_editor_footer(
@@ -344,32 +268,35 @@ impl ViewFrame<'_> {
             && idle
             && !draft.title.trim().is_empty()
             && (editor_source_changed(profile, draft) || draft.title.trim() != profile.name);
+        let size = egui::vec2(
+            ui.available_width(),
+            crate::view::widgets::controls::SELECTOR_HEIGHT,
+        );
         ui.allocate_ui_with_layout(
-            egui::vec2(
-                ui.available_width(),
-                crate::view::widgets::controls::SELECTOR_HEIGHT,
-            ),
+            size,
             egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if ui
-                    .add_enabled(save, primary_action(ui, self.tr(Key::Save)))
-                    .clicked()
-                {
-                    return FormAction::Submit;
-                }
-                if ui
-                    .add_enabled(
-                        draft.pending.is_none(),
-                        secondary_action(ui, self.tr(Key::Close)),
-                    )
-                    .clicked()
-                {
-                    return FormAction::Close;
-                }
-                FormAction::None
-            },
+            |ui| self.editor_buttons(ui, save, draft),
         )
         .inner
+    }
+
+    fn editor_buttons(&self, ui: &mut egui::Ui, save: bool, draft: &ProfileEditor) -> FormAction {
+        if ui
+            .add_enabled(save, primary_action(ui, self.tr(Key::Save)))
+            .clicked()
+        {
+            return FormAction::Submit;
+        }
+        if ui
+            .add_enabled(
+                draft.pending.is_none(),
+                secondary_action(ui, self.tr(Key::Close)),
+            )
+            .clicked()
+        {
+            return FormAction::Close;
+        }
+        FormAction::None
     }
 }
 
@@ -426,83 +353,4 @@ fn editor_save_intent(profile: &ProfileSummary, draft: &ProfileEditor) -> Option
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::view::view_model::ViewState;
-    use vpn_presentation::session::ClientSnapshot;
-
-    #[test]
-    fn resized_editor_keeps_actions_in_view_and_edits_intact() {
-        let profile = ProfileSummary {
-            profile_uuid: "editor".into(),
-            name: "Server".into(),
-            protocol: "SOCKS5".into(),
-            server: "127.0.0.1:1080".into(),
-            subscription_uuid: None,
-            source: Some(Secret::new("x".repeat(4096))),
-        };
-        let snapshot = ClientSnapshot {
-            busy: false,
-            profiles: vec![profile],
-            ..Default::default()
-        };
-        let mut state = ViewState::default();
-        state.open_profile_editor(&snapshot.profiles[0]);
-        let edited = "unsaved".repeat(700);
-        state
-            .profile_editor
-            .as_mut()
-            .unwrap()
-            .text
-            .clone_from(&edited);
-        let context = egui::Context::default();
-        for (width, height, expanded) in [
-            (640., 530., false),
-            (970., 640., true),
-            (320., 260., true),
-            (360., 510., false),
-        ] {
-            state.profile_editor.as_mut().unwrap().expanded = expanded;
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
-            let mut view = ViewFrame::new(&mut state, &snapshot, false, None);
-            let mut render = || {
-                context.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ui| view.profile_editor_dialog(ui),
-                )
-            };
-            render().textures_delta.clear();
-            let mut output = render();
-            output.textures_delta.clear();
-            for key in [
-                Key::Save,
-                Key::Close,
-                if expanded {
-                    Key::EditorRestore
-                } else {
-                    Key::EditorExpand
-                },
-            ] {
-                let label = view.tr(key);
-                let bounds = output
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == label => {
-                            Some(t.visual_bounding_rect())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("missing {label} at {screen:?}"));
-                assert!(
-                    screen.contains_rect(bounds),
-                    "{label} {bounds:?} outside {screen:?}"
-                );
-            }
-            assert_eq!(state.profile_editor.as_ref().unwrap().text, edited);
-        }
-    }
-}
+mod tests;

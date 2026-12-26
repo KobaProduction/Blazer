@@ -30,6 +30,7 @@ try {
         Invoke-CargoGate @('fmt', '--all', '--check')
     }
     if ($Stage -in @('All', 'Lint')) {
+        Invoke-CargoGate @('run', '--locked', '--target', $buildTarget, '-p', 'blazer-metrics')
         Invoke-CargoGate (@('clippy', '--all-targets') + $workspaceChecks + @('--', '-D', 'warnings', '-F', 'clippy::cognitive_complexity'))
     }
     if ($Stage -in @('All', 'Check')) {

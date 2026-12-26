@@ -15,27 +15,32 @@ pub(crate) fn request(
         profile,
         routing,
     )?;
-    let method = match settings.method {
-        ProbeMethod::Icmp => "icmp",
-        ProbeMethod::Tcp => "tcp",
-        _ if settings.http_method == ProbeHttpMethod::Head => "head",
-        _ => "get",
-    };
-    let url = if settings.method == ProbeMethod::Icmp {
-        format!(
-            "http://{}/",
-            std::net::SocketAddr::new(settings.icmp_address()?, 80)
-        )
-    } else {
-        settings.url.clone()
-    };
+    let method = probe_method(settings);
+    let url = probe_url(settings)?;
     Ok(
         json!({"config":config,"method":method,"url":url,"timeout_ms":settings.timeout_ms,
         "attempts":settings.attempts,"warmup":settings.http_warmup_required() || (settings.method == ProbeMethod::Tcp && settings.warmup),
         "reuse":settings.http_warmup_required()}),
     )
 }
-
+fn probe_method(settings: &ProbeSettings) -> &'static str {
+    match settings.method {
+        ProbeMethod::Icmp => "icmp",
+        ProbeMethod::Tcp => "tcp",
+        _ if settings.http_method == ProbeHttpMethod::Head => "head",
+        _ => "get",
+    }
+}
+fn probe_url(settings: &ProbeSettings) -> Result<String, ClientError> {
+    Ok(if settings.method == ProbeMethod::Icmp {
+        format!(
+            "http://{}/",
+            std::net::SocketAddr::new(settings.icmp_address()?, 80)
+        )
+    } else {
+        settings.url.clone()
+    })
+}
 pub(crate) fn result(
     response: &Value,
     settings: &ProbeSettings,
@@ -118,26 +123,28 @@ mod desktop {
             let mut guard = host.lock().map_err(|_| ClientError::EngineStopped)?;
             cancel.check()?;
             if guard.is_none() {
-                let spec = self.proxy_spec();
-                if !spec.source_path.is_file() {
-                    return Err(ClientError::EngineNotFound);
-                }
-                let mut engine = Self::new(spec.clone(), self.data_directory.clone(), 0);
-                let mut document = json!({"version":1});
-                engine.live = Some(
-                    live::Session::attach(&mut document, &spec.expected_version)
-                        .ok_or(ClientError::UnsupportedFeature)?,
-                );
-                let directory = engine.check_probe_configuration(&spec, &document, cancel)?;
-                engine.start_config(directory, None, cancel)?;
-                *guard = Some(engine);
+                *guard = Some(self.start_offline_probe(cancel)?);
             }
             guard
                 .as_ref()
                 .and_then(|engine| engine.live.clone())
                 .ok_or(ClientError::EngineStart)
         }
-
+        fn start_offline_probe(&self, cancel: &Cancellation) -> Result<Self, ClientError> {
+            let spec = self.proxy_spec();
+            if !spec.source_path.is_file() {
+                return Err(ClientError::EngineNotFound);
+            }
+            let mut engine = Self::new(spec.clone(), self.data_directory.clone(), 0);
+            let mut document = json!({"version":1});
+            engine.live = Some(
+                live::Session::attach(&mut document, &spec.expected_version)
+                    .ok_or(ClientError::UnsupportedFeature)?,
+            );
+            let directory = engine.check_probe_configuration(&spec, &document, cancel)?;
+            engine.start_config(directory, None, cancel)?;
+            Ok(engine)
+        }
         pub(in crate::client_engine) fn share_probes(
             &self,
             context: &mut Self,

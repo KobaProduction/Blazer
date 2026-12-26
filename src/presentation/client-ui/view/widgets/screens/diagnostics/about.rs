@@ -15,6 +15,25 @@ const RELEASES_URL: &str = "https://github.com/KobaProduction/Blazer/releases";
 const CONTENT_INSET: i8 = 10;
 const CONTENT_GAP: f32 = 10.0;
 
+const LICENSES: [(&str, &str, &str); 4] = [
+    ("egui", "MIT OR Apache-2.0", "https://crates.io/crates/egui"),
+    (
+        "eframe",
+        "MIT OR Apache-2.0",
+        "https://crates.io/crates/eframe",
+    ),
+    (
+        "glow",
+        "MIT OR Apache-2.0 OR Zlib",
+        "https://crates.io/crates/glow",
+    ),
+    (
+        "image",
+        "MIT OR Apache-2.0",
+        "https://crates.io/crates/image",
+    ),
+];
+
 impl ViewFrame<'_> {
     pub(in crate::view::widgets) fn about(&self, ui: &mut egui::Ui) {
         let licenses_id = egui::Id::unique("diagnostics-licenses");
@@ -22,40 +41,52 @@ impl ViewFrame<'_> {
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(licenses_id))
             .unwrap_or_default();
-        let rows = [
-            (
-                "HWID",
-                self.snapshot
-                    .subscription_hwid
-                    .as_ref()
-                    .map(|secret| secret.expose()),
-            ),
-            (
-                self.tr(Key::AboutDevice),
-                self.view.host.device_info.as_deref(),
-            ),
-        ];
         group(ui, None, |ui| {
             self.about_version(ui);
-            for (label, value) in rows {
-                setting_row(ui, label, |ui| match value {
-                    Some(value) => {
-                        ui.add(egui::Label::new(value).truncate())
-                            .on_hover_text(value);
-                    }
-                    None => self.unreported_value(ui),
-                });
-                divider(ui);
-            }
-            setting_row(ui, self.tr(Key::AboutRepository), |ui| {
-                ui.hyperlink_to("KobaProduction/Blazer", REPOSITORY_URL);
-            });
-            divider(ui);
-            setting_row(ui, self.tr(Key::AboutInstallers), |ui| {
-                ui.hyperlink_to(self.tr(Key::AboutGithubReleases), RELEASES_URL);
-            });
+            self.device_rows(ui);
+            self.repository_links(ui);
         });
         self.application_update(ui);
+        licenses_open |= self.show_licenses(ui);
+
+        if licenses_open {
+            self.rendered_diagnostic_modal.set(true);
+            licenses_open = !self.licenses_dialog(ui, licenses_id);
+        }
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(licenses_id, licenses_open));
+    }
+
+    fn device_rows(&self, ui: &mut egui::Ui) {
+        let hwid = self
+            .snapshot
+            .subscription_hwid
+            .as_ref()
+            .map(|secret| secret.expose());
+        let device = self.view.host.device_info.as_deref();
+        let rows = [("HWID", hwid), (self.tr(Key::AboutDevice), device)];
+        for (label, value) in rows {
+            setting_row(ui, label, |ui| match value {
+                Some(value) => {
+                    ui.add(egui::Label::new(value).truncate())
+                        .on_hover_text(value);
+                }
+                None => self.unreported_value(ui),
+            });
+            divider(ui);
+        }
+    }
+    fn repository_links(&self, ui: &mut egui::Ui) {
+        setting_row(ui, self.tr(Key::AboutRepository), |ui| {
+            ui.hyperlink_to("KobaProduction/Blazer", REPOSITORY_URL);
+        });
+        divider(ui);
+        setting_row(ui, self.tr(Key::AboutInstallers), |ui| {
+            ui.hyperlink_to(self.tr(Key::AboutGithubReleases), RELEASES_URL);
+        });
+    }
+    fn show_licenses(&self, ui: &mut egui::Ui) -> bool {
+        let mut licenses_open = false;
         group(ui, None, |ui| {
             setting_row(ui, self.tr(Key::AboutLicenses), |ui| {
                 licenses_open |= ui
@@ -67,13 +98,7 @@ impl ViewFrame<'_> {
                     .clicked();
             });
         });
-
-        if licenses_open {
-            self.rendered_diagnostic_modal.set(true);
-            licenses_open = !self.licenses_dialog(ui, licenses_id);
-        }
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(licenses_id, licenses_open));
+        licenses_open
     }
 
     fn about_version(&self, ui: &mut egui::Ui) {
@@ -120,56 +145,43 @@ impl ViewFrame<'_> {
                 ui.set_width(modal_content_width(ui, 560.0, reserved));
                 ui.spacing_mut().item_spacing.y = CONTENT_GAP;
                 ui.heading(self.tr(Key::AboutLicenses));
-                egui::ScrollArea::vertical()
-                    .id_salt("diagnostics-license-content")
-                    .max_height((ui.ctx().content_rect().height() * 0.5).min(360.0))
-                    .min_scrolled_height(0.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = CONTENT_GAP;
-                        ui.add(egui::Label::new(self.tr(Key::AboutLicensesDesktop)).wrap());
-                        self.license_rows(ui);
-                    });
+                self.license_list(ui);
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(action_button(
-                            ui,
-                            self.tr(Key::Close),
-                            CONNECTION_CONTROL_WIDTH,
-                        ))
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                });
+                self.close_licenses(ui);
             })
             .should_close()
     }
 
+    fn close_licenses(&self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(action_button(
+                    ui,
+                    self.tr(Key::Close),
+                    CONNECTION_CONTROL_WIDTH,
+                ))
+                .clicked()
+            {
+                ui.close();
+            }
+        });
+    }
+    fn license_list(&self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics-license-content")
+            .max_height((ui.ctx().content_rect().height() * 0.5).min(360.0))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = CONTENT_GAP;
+                ui.add(egui::Label::new(self.tr(Key::AboutLicensesDesktop)).wrap());
+                self.license_rows(ui);
+            });
+    }
+
     fn license_rows(&self, ui: &mut egui::Ui) {
         group(ui, None, |ui| {
-            for (index, (component, license, source)) in [
-                ("egui", "MIT OR Apache-2.0", "https://crates.io/crates/egui"),
-                (
-                    "eframe",
-                    "MIT OR Apache-2.0",
-                    "https://crates.io/crates/eframe",
-                ),
-                (
-                    "glow",
-                    "MIT OR Apache-2.0 OR Zlib",
-                    "https://crates.io/crates/glow",
-                ),
-                (
-                    "image",
-                    "MIT OR Apache-2.0",
-                    "https://crates.io/crates/image",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (index, (component, license, source)) in LICENSES.into_iter().enumerate() {
                 if index != 0 {
                     divider(ui);
                 }
@@ -196,6 +208,10 @@ impl ViewFrame<'_> {
             }
             return;
         }
+        self.local_updates(ui);
+    }
+
+    fn local_updates(&self, ui: &mut egui::Ui) {
         let Some(updates) = &self.view.host.app_updates else {
             self.update_check_row(ui, false);
             divider(ui);
@@ -204,6 +220,10 @@ impl ViewFrame<'_> {
             });
             return;
         };
+        self.update_controls(ui, updates);
+    }
+
+    fn update_controls(&self, ui: &mut egui::Ui, updates: &AppUpdates) {
         let status = (updates.status)();
         let enabled = !matches!(
             status,
@@ -257,28 +277,32 @@ impl ViewFrame<'_> {
     }
 
     fn update_message(&self, ui: &mut egui::Ui, status: AppUpdateStatus) {
-        update_details(ui, |ui| match status {
-            AppUpdateStatus::Checking => {
+        update_details(ui, |ui| self.status_message(ui, status));
+    }
+
+    fn status_message(&self, ui: &mut egui::Ui, status: AppUpdateStatus) {
+        use AppUpdateStatus::*;
+        match status {
+            Checking => {
                 ui.spinner();
             }
-            AppUpdateStatus::Current => {
-                ui.label(self.tr(Key::AboutUpdateCurrent));
-            }
-            AppUpdateStatus::Unpublished => {
-                ui.label(self.tr(Key::AboutUpdateUnpublished));
-            }
-            AppUpdateStatus::Failed { details } => {
+            Current => self.status_label(ui, Key::AboutUpdateCurrent),
+            Unpublished => self.status_label(ui, Key::AboutUpdateUnpublished),
+            Failed { details } => {
                 ui.label(self.tr(Key::AboutUpdateFailed));
                 ui.add(egui::Label::new(details).wrap());
             }
-            AppUpdateStatus::Cancelled { code } => {
+            Cancelled { code } => {
                 ui.label(self.message(Key::AboutUpdateCancelled, &[("code", &code.to_string())]));
             }
-            AppUpdateStatus::Installing => {
+            Installing => {
                 ui.add(egui::Label::new(self.tr(Key::AboutUpdateInstalling)).wrap());
             }
             _ => {}
-        });
+        }
+    }
+    fn status_label(&self, ui: &mut egui::Ui, key: Key) {
+        ui.label(self.tr(key));
     }
 
     fn release_update(
@@ -295,12 +319,9 @@ impl ViewFrame<'_> {
             .data(|data| data.get_temp::<bool>(id))
             .unwrap_or(false);
         setting_row(ui, title, |ui| {
+            let label = self.tr(Key::AboutUpdateNotes);
             open |= ui
-                .add(action_button(
-                    ui,
-                    self.tr(Key::AboutUpdateNotes),
-                    CONNECTION_CONTROL_WIDTH,
-                ))
+                .add(action_button(ui, label, CONNECTION_CONTROL_WIDTH))
                 .clicked();
         });
         update_details(ui, action);
@@ -366,23 +387,7 @@ impl ViewFrame<'_> {
         } else {
             width
         };
-        let buttons = |ui: &mut egui::Ui| {
-            if ui
-                .add(action_button(
-                    ui,
-                    self.tr(Key::AboutUpdateSkip),
-                    button_width,
-                ))
-                .clicked()
-            {
-                ui.ctx().data_mut(|data| data.insert_temp(id, true));
-            }
-            ui.add_enabled(
-                false,
-                action_button(ui, self.tr(Key::AboutUpdateDownload), button_width),
-            )
-            .on_disabled_hover_text(self.tr(Key::Unsupported));
-        };
+        let buttons = |ui: &mut egui::Ui| self.preview_actions(ui, id, button_width);
         if horizontal {
             ui.allocate_ui_with_layout(
                 egui::vec2(width, SELECTOR_HEIGHT),
@@ -392,6 +397,24 @@ impl ViewFrame<'_> {
         } else {
             buttons(ui);
         }
+    }
+    #[cfg(all(debug_assertions, feature = "demo"))]
+    fn preview_actions(&self, ui: &mut egui::Ui, id: egui::Id, button_width: f32) {
+        if ui
+            .add(action_button(
+                ui,
+                self.tr(Key::AboutUpdateSkip),
+                button_width,
+            ))
+            .clicked()
+        {
+            ui.ctx().data_mut(|data| data.insert_temp(id, true));
+        }
+        ui.add_enabled(
+            false,
+            action_button(ui, self.tr(Key::AboutUpdateDownload), button_width),
+        )
+        .on_disabled_hover_text(self.tr(Key::Unsupported));
     }
 }
 

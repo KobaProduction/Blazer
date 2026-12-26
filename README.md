@@ -256,7 +256,8 @@ pwsh -NoProfile -File scripts/verify.ps1
 ```
 
 Gate проверяет границы слоёв и отсутствие GUI в headless-графе,
-формат, Clippy (сложность максимум 15), компиляцию, тесты и release-build.
+формат, [девять метрик Rust](docs/development.md#ограничения-rust-кода),
+Clippy, компиляцию, тесты и release-build.
 Результаты Cargo находятся в `x86_64-pc-windows-msvc/release` внутри
 [кэша Rust](docs/development.md#кэш-rust).
 Локальный pre-push обязателен.

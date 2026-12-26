@@ -6,12 +6,7 @@ const RAW_MANIFEST: &str = include_str!("fixtures/release-manifest.json");
 #[test]
 fn raw_registry_selects_one_version_across_desktop_and_android() {
     let listing = ReleaseListing::parse(RAW_LISTING).unwrap();
-    assert_eq!(
-        listing.manifest_url(ReleaseChannel::Nightly).unwrap(),
-        Some(
-            "https://github.com/KobaProduction/Blazer/releases/download/nightly/release-manifest.json"
-        )
-    );
+    check_manifest_url(&listing);
     for (platform, extension, version_code) in [
         (Platform::WindowsX86_64, "-setup.exe", None),
         (Platform::LinuxX86_64, ".deb", None),
@@ -50,20 +45,7 @@ fn raw_registry_has_the_same_missing_and_invalid_target_policy() {
         (Platform::WindowsX86_64, "windows-x86_64"),
         (Platform::Android, "android"),
     ] {
-        let mut manifest: serde_json::Value = serde_json::from_str(RAW_MANIFEST).unwrap();
-        manifest["packages"]
-            .as_object_mut()
-            .unwrap()
-            .remove(key)
-            .unwrap();
-        let manifest = serde_json::to_string(&manifest).unwrap();
-        let listing = listing_for_manifest(&manifest);
-        assert!(
-            listing
-                .verify(ReleaseChannel::Nightly, manifest.as_bytes(), platform)
-                .unwrap()
-                .is_none()
-        );
+        check_missing_target(platform, key);
     }
 
     for invalid in [
@@ -76,14 +58,7 @@ fn raw_registry_has_the_same_missing_and_invalid_target_policy() {
         RAW_MANIFEST.replace("\"android\":", "\"android\": null, \"android\":"),
         RAW_MANIFEST.replace("0.1.2-android", "0.1.3-android"),
     ] {
-        let listing = listing_for_manifest(&invalid);
-        for platform in [Platform::WindowsX86_64, Platform::Android] {
-            assert!(
-                listing
-                    .verify(ReleaseChannel::Nightly, invalid.as_bytes(), platform)
-                    .is_err()
-            );
-        }
+        check_invalid_manifest(&invalid);
     }
 }
 
@@ -101,6 +76,40 @@ fn raw_listing_rejects_duplicate_release_and_asset_fields() {
     }
 }
 
+fn check_manifest_url(listing: &ReleaseListing) {
+    assert_eq!(
+        listing.manifest_url(ReleaseChannel::Nightly).unwrap(),
+        Some(
+            "https://github.com/KobaProduction/Blazer/releases/download/nightly/release-manifest.json"
+        )
+    );
+}
+fn check_missing_target(platform: Platform, key: &str) {
+    let mut manifest: serde_json::Value = serde_json::from_str(RAW_MANIFEST).unwrap();
+    manifest["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove(key)
+        .unwrap();
+    let manifest = serde_json::to_string(&manifest).unwrap();
+    let listing = listing_for_manifest(&manifest);
+    assert!(
+        listing
+            .verify(ReleaseChannel::Nightly, manifest.as_bytes(), platform)
+            .unwrap()
+            .is_none()
+    );
+}
+fn check_invalid_manifest(invalid: &str) {
+    let listing = listing_for_manifest(invalid);
+    for platform in [Platform::WindowsX86_64, Platform::Android] {
+        assert!(
+            listing
+                .verify(ReleaseChannel::Nightly, invalid.as_bytes(), platform)
+                .is_err()
+        );
+    }
+}
 fn fixture(preview: bool) -> (ReleaseListing, Manifest, ReleaseIdentity) {
     let channel = if preview { "nightly" } else { "stable" };
     let stem = if preview {
@@ -112,7 +121,24 @@ fn fixture(preview: bool) -> (ReleaseListing, Manifest, ReleaseIdentity) {
     let name = format!("{stem}-setup.exe");
     let digest = "a".repeat(64);
     let commit = "b".repeat(40);
-    let release = ReleaseListing {
+    let release = fixture_listing(tag, preview, &commit, &name, &digest);
+    let manifest = fixture_manifest(channel, commit, name, digest);
+    let installed = ReleaseIdentity {
+        version: ReleaseVersion::parse("0.1").unwrap(),
+        channel: ReleaseChannel::Nightly,
+        build: BuildIdentity::parse(&"a".repeat(40), 10).unwrap(),
+    };
+    (release, manifest, installed)
+}
+
+fn fixture_listing(
+    tag: &str,
+    preview: bool,
+    commit: &str,
+    name: &str,
+    digest: &str,
+) -> ReleaseListing {
+    ReleaseListing {
         tag_name: tag.into(),
         draft: false,
         prerelease: preview,
@@ -122,11 +148,13 @@ fn fixture(preview: bool) -> (ReleaseListing, Manifest, ReleaseIdentity) {
             )
         }),
         assets: vec![
-            uploaded_asset(tag, name.clone(), &digest),
-            uploaded_asset(tag, "release-manifest.json".into(), &digest),
+            uploaded_asset(tag, name.into(), digest),
+            uploaded_asset(tag, "release-manifest.json".into(), digest),
         ],
-    };
-    let manifest = Manifest {
+    }
+}
+fn fixture_manifest(channel: &str, commit: String, name: String, digest: String) -> Manifest {
+    Manifest {
         schema: 3,
         version: "0.1".into(),
         channel: channel.into(),
@@ -140,13 +168,7 @@ fn fixture(preview: bool) -> (ReleaseListing, Manifest, ReleaseIdentity) {
             }),
             ..Packages::default()
         },
-    };
-    let installed = ReleaseIdentity {
-        version: ReleaseVersion::parse("0.1").unwrap(),
-        channel: ReleaseChannel::Nightly,
-        build: BuildIdentity::parse(&"a".repeat(40), 10).unwrap(),
-    };
-    (release, manifest, installed)
+    }
 }
 
 fn uploaded_asset(tag: &str, name: String, digest: &str) -> Asset {

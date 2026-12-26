@@ -17,13 +17,14 @@ fn linux_catalog_reopens_and_local_proxy_relays_bytes() {
     let directory = data_directory().unwrap();
     assert!(!directory.join("catalog.sealed").exists());
     let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let uri = format!(
-        "http://{}#{}",
-        upstream.local_addr().unwrap(),
-        PRIVATE_LABEL.replace(' ', "%20")
-    );
-
-    let mut session = open_session(directory.clone()).unwrap();
+    let selected = import_profile(&directory, &upstream);
+    check_sealed(&directory);
+    relay(&directory, selected, upstream);
+    check_shutdown(&directory);
+}
+fn import_profile(directory: &std::path::Path, upstream: &TcpListener) -> String {
+    let uri = upstream_uri(upstream);
+    let mut session = open_session(directory.to_owned()).unwrap();
     let imported = run(
         &session,
         ClientCommand::ImportText {
@@ -40,14 +41,25 @@ fn linux_catalog_reopens_and_local_proxy_relays_bytes() {
         },
     );
     session.shutdown().unwrap();
+    selected
+}
+fn upstream_uri(upstream: &TcpListener) -> String {
+    format!(
+        "http://{}#{}",
+        upstream.local_addr().unwrap(),
+        PRIVATE_LABEL.replace(' ', "%20")
+    )
+}
+fn check_sealed(directory: &std::path::Path) {
     assert!(
         !fs::read(directory.join("catalog.sealed"))
             .unwrap()
             .windows(PRIVATE_LABEL.len())
             .any(|window| window == PRIVATE_LABEL.as_bytes())
     );
-
-    let mut reopened = open_session(directory.clone()).unwrap();
+}
+fn relay(directory: &std::path::Path, selected: String, upstream: TcpListener) {
+    let mut reopened = open_session(directory.to_owned()).unwrap();
     let connected = run(
         &reopened,
         ClientCommand::Connect {
@@ -66,6 +78,8 @@ fn linux_catalog_reopens_and_local_proxy_relays_bytes() {
     reopened.shutdown().unwrap();
     let error = TcpStream::connect_timeout(&local, Duration::from_secs(2)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+fn check_shutdown(directory: &std::path::Path) {
     assert!(
         fs::read_dir(directory.join("runtime"))
             .unwrap()
@@ -98,6 +112,17 @@ fn serve_upstream(listener: TcpListener) {
     let (mut stream, _) = listener.accept().unwrap();
     configure_timeout(&stream);
     let mut reader = BufReader::new(&mut stream);
+    read_connect(&mut reader);
+    let mut request = [0; PAYLOAD.len()];
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .unwrap();
+    reader.read_exact(&mut request).unwrap();
+    assert_eq!(request, PAYLOAD);
+    reader.get_mut().write_all(&request).unwrap();
+}
+fn read_connect(reader: &mut impl BufRead) {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     assert!(line.starts_with("CONNECT 127.0.0.1:12345 "));
@@ -108,16 +133,7 @@ fn serve_upstream(listener: TcpListener) {
             break;
         }
     }
-    let mut request = [0; PAYLOAD.len()];
-    reader
-        .get_mut()
-        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
-        .unwrap();
-    reader.read_exact(&mut request).unwrap();
-    assert_eq!(request, PAYLOAD);
-    reader.get_mut().write_all(&request).unwrap();
 }
-
 fn check_relay(local: SocketAddr) {
     let mut stream = TcpStream::connect_timeout(&local, Duration::from_secs(2)).unwrap();
     configure_timeout(&stream);

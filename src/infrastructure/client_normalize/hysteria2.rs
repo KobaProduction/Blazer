@@ -14,53 +14,50 @@ pub(super) fn parse_link(url: &Url) -> Result<ProxyProfile, ClientError> {
         &["sni", "insecure", "pinSHA256", "obfs", "obfs-password"],
     )?;
     let host = url.host_str().ok_or(ClientError::InvalidSubscription)?;
+    let password = link_password(url)?;
+    let obfs = salamander(options.get("obfs"), options.get("obfs-password"))?;
+    let certificate_sha256 = options.get("pinSHA256").map(certificate_pin).transpose()?;
+    let security = link_security(&options, host)?;
+    make_profile(
+        &decode_component(url.fragment().unwrap_or(""))?,
+        (host, url.port().unwrap_or(443)),
+        protocol(&password, obfs, true)?,
+        ProxyTransport::Quic { certificate_sha256 },
+        security,
+    )
+}
+fn link_password(url: &Url) -> Result<String, ClientError> {
     let mut password = decode_component(url.username())?;
     if let Some(suffix) = url.password() {
         password.push(':');
         password.push_str(&decode_component(suffix)?);
     }
-    let obfs = salamander(options.get("obfs"), options.get("obfs-password"))?;
-    let certificate_sha256 = options.get("pinSHA256").map(certificate_pin).transpose()?;
-    let security = verified_tls(
+    Ok(password)
+}
+fn link_security(options: &Options, host: &str) -> Result<ProxySecurity, ClientError> {
+    verified_tls(
         options
             .get("sni")
             .filter(|name| !name.is_empty())
             .unwrap_or(host),
         insecure(options.get("insecure"))?,
         AlpnProtocols::default(),
-    )?;
-    make_profile(
-        &decode_component(url.fragment().unwrap_or(""))?,
-        host,
-        url.port().unwrap_or(443),
-        protocol(&password, obfs, true)?,
-        ProxyTransport::Quic { certificate_sha256 },
-        security,
     )
 }
-
+const SING_BOX_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "password",
+    "tls",
+    "obfs",
+    "network",
+];
 pub(super) fn parse_sing_box(value: &Value) -> Result<ProxyProfile, ClientError> {
-    fields(
-        value,
-        &[
-            "type",
-            "tag",
-            "server",
-            "server_port",
-            "password",
-            "tls",
-            "obfs",
-            "network",
-        ],
-    )?;
+    fields(value, SING_BOX_FIELDS)?;
     let host = string(value, "server")?;
-    let tls = super::sing_box::parse_tls(
-        value.get("tls").ok_or(ClientError::InvalidSubscription)?,
-        host,
-    )?;
-    if !matches!(tls, ProxySecurity::Tls { .. }) {
-        return Err(ClientError::UnsupportedFeature);
-    }
+    let tls = sing_box_tls(value, host)?;
     let udp_enabled = match optional_str(value, "network")? {
         None | Some("") => true,
         Some("tcp") => false,
@@ -69,8 +66,7 @@ pub(super) fn parse_sing_box(value: &Value) -> Result<ProxyProfile, ClientError>
     let obfs = value.get("obfs").map(parse_obfs).transpose()?.flatten();
     make_profile(
         optional_str(value, "tag")?.unwrap_or(""),
-        host,
-        port(value, "server_port")?,
+        (host, port(value, "server_port")?),
         protocol(string(value, "password")?, obfs, udp_enabled)?,
         ProxyTransport::Quic {
             certificate_sha256: None,
@@ -78,7 +74,16 @@ pub(super) fn parse_sing_box(value: &Value) -> Result<ProxyProfile, ClientError>
         tls,
     )
 }
-
+fn sing_box_tls(value: &Value, host: &str) -> Result<ProxySecurity, ClientError> {
+    let tls = super::sing_box::parse_tls(
+        value.get("tls").ok_or(ClientError::InvalidSubscription)?,
+        host,
+    )?;
+    if !matches!(tls, ProxySecurity::Tls { .. }) {
+        return Err(ClientError::UnsupportedFeature);
+    }
+    Ok(tls)
+}
 fn parse_obfs(value: &Value) -> Result<Option<Secret>, ClientError> {
     fields(value, &["type", "password"])?;
     salamander(

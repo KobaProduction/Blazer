@@ -80,6 +80,9 @@ fn inflate_qt(
         return Err(ClientError::PayloadTooLarge);
     }
     budget.charge(length)?;
+    inflate_exact(stream, length)
+}
+fn inflate_exact(stream: &[u8], length: usize) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     let mut output = Zeroizing::new(vec![0; length + 1]);
     let mut decoder = Decompress::new(true);
     let status = decoder
@@ -186,13 +189,7 @@ fn build_wireguard(
     client: &Value,
     awg: bool,
 ) -> Result<ProxyProfile, ClientError> {
-    let raw = json::optional_str(client, "config")?.filter(|text| !text.trim().is_empty());
-    let (mut interface, mut peer) = match raw {
-        Some(text) if wireguard::recognizes(text) => wireguard::sections(text)?,
-        Some(_) => return Err(ClientError::UnsupportedFormat),
-        None => Default::default(),
-    };
-    fill_config_fields(&mut interface, &mut peer, client)?;
+    let (mut interface, mut peer) = client_sections(client)?;
     let endpoint = (!peer.contains_key("endpoint"))
         .then(|| client_endpoint(bundle, protocol, client))
         .transpose()?;
@@ -212,7 +209,18 @@ fn build_wireguard(
     }
     wireguard::parse_sections(interface, peer, dns, awg)
 }
-
+fn client_sections(
+    client: &Value,
+) -> Result<(wireguard::Section<'_>, wireguard::Section<'_>), ClientError> {
+    let raw = json::optional_str(client, "config")?.filter(|text| !text.trim().is_empty());
+    let (mut interface, mut peer) = match raw {
+        Some(text) if wireguard::recognizes(text) => wireguard::sections(text)?,
+        Some(_) => return Err(ClientError::UnsupportedFormat),
+        None => Default::default(),
+    };
+    fill_config_fields(&mut interface, &mut peer, client)?;
+    Ok((interface, peer))
+}
 fn fill_config_fields<'a>(
     interface: &mut wireguard::Section<'a>,
     peer: &mut wireguard::Section<'a>,
@@ -298,6 +306,14 @@ fn bundle_dns(bundle: &Value, configured: Option<&str>) -> Result<Vec<IpAddr>, C
         }
         return Ok(servers);
     };
+    expand_dns(configured, primary, secondary)
+}
+fn expand_dns(
+    configured: &str,
+    primary: Option<&str>,
+    secondary: Option<&str>,
+) -> Result<Vec<IpAddr>, ClientError> {
+    let mut servers = Vec::new();
     for entry in wireguard::dns_entries(configured)? {
         let value = match entry {
             "$PRIMARY_DNS" => primary,
@@ -314,10 +330,9 @@ fn bundle_dns(bundle: &Value, configured: Option<&str>) -> Result<Vec<IpAddr>, C
     Ok(servers)
 }
 
-fn awg_fields<'a>(
-    client: &'a Value,
-    protocol: &'a Value,
-) -> Result<Vec<(&'static str, Cow<'a, str>)>, ClientError> {
+type AwgFields<'a> = Vec<(&'static str, Cow<'a, str>)>;
+
+fn awg_fields<'a>(client: &'a Value, protocol: &'a Value) -> Result<AwgFields<'a>, ClientError> {
     let mut fields = Vec::new();
     for &key in AWG_FIELDS {
         let value = client.get(key).or_else(|| protocol.get(key));
@@ -368,18 +383,21 @@ mod tests {
             bundle_dns(&bundle, Some("$PRIMARY_DNS, 192.0.2.2, $SECONDARY_DNS")).unwrap(),
             expected
         );
+        check_dns_limits(&bundle);
+    }
+    fn check_dns_limits(bundle: &Value) {
         let at_limit = ["$PRIMARY_DNS"; MAX_DNS_SERVERS / 2].join(", ");
         assert_eq!(
-            bundle_dns(&bundle, Some(&at_limit)).unwrap().len(),
+            bundle_dns(bundle, Some(&at_limit)).unwrap().len(),
             MAX_DNS_SERVERS
         );
         assert_eq!(
-            bundle_dns(&bundle, Some(&format!("{at_limit}, $PRIMARY_DNS"))),
+            bundle_dns(bundle, Some(&format!("{at_limit}, $PRIMARY_DNS"))),
             Err(ClientError::PayloadTooLarge)
         );
         let absent = ["$SECONDARY_DNS"; MAX_DNS_SERVERS].join(", ");
         assert_eq!(
-            bundle_dns(&bundle, Some(&format!("{absent}, 192.0.2.1"))),
+            bundle_dns(bundle, Some(&format!("{absent}, 192.0.2.1"))),
             Err(ClientError::PayloadTooLarge)
         );
     }

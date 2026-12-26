@@ -16,7 +16,8 @@ use vpn_application::session::ModeCapabilities;
 use vpn_domain::client::ProbeSettings;
 
 use super::AndroidPlatform;
-
+mod measurement;
+use vpn_application::client::RoutedProfile;
 const ROUTE_LOSS_GRACE_MS: i64 = 1_000;
 
 #[derive(Clone, Copy)]
@@ -72,31 +73,11 @@ impl AndroidEngine {
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         cancel.check()?;
-        let reservation =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| ClientError::EngineStart)?;
-        let readiness = reservation
-            .local_addr()
-            .map_err(|_| ClientError::EngineStart)?;
-        let descriptor = self
-            .hooks
-            .open_tunnel()
-            .map_err(|_| ClientError::EngineStart)?;
-        if descriptor < 0 {
-            return Err(ClientError::EngineStart);
-        }
+        let (reservation, readiness) = reserve_port()?;
+        let descriptor = self.open_descriptor()?;
         let mut document = render_android_routed(profile, descriptor, readiness.port(), routing)?;
         let mut observer = self.prepare_observer(profile, &mut document)?;
-        let mut probe_listener = ProbeListener::reserve(profile)?;
-        if let Some(listener) = &mut probe_listener {
-            if self
-                .hooks
-                .boolean_hook(jni_str!("icmpProbeAvailable"))
-                .unwrap_or(false)
-            {
-                listener.enable_icmp(profile)?;
-            }
-            listener.decorate(&mut document);
-        }
+        let probe_listener = self.prepare_listener(profile, &mut document)?;
         let config = zeroize::Zeroizing::new(
             serde_json::to_string(&document).map_err(|_| ClientError::EngineInvalid)?,
         );
@@ -106,22 +87,68 @@ impl AndroidEngine {
             prepared.release_ports();
         }
         let probe = probe_listener.map(ProbeListener::release);
+        self.launch(&config, readiness, cancel)?;
+        self.probe_endpoint = probe;
+        self.attach_runtime(descriptor, readiness.port());
+        self.start_observer(observer, cancel)
+    }
+    fn open_descriptor(&self) -> Result<i32, ClientError> {
+        let descriptor = self
+            .hooks
+            .open_tunnel()
+            .map_err(|_| ClientError::EngineStart)?;
+        if descriptor < 0 {
+            return Err(ClientError::EngineStart);
+        }
+        Ok(descriptor)
+    }
+    fn prepare_listener(
+        &self,
+        profile: &ProxyProfile,
+        document: &mut serde_json::Value,
+    ) -> Result<Option<ProbeListener>, ClientError> {
+        let mut probe_listener = ProbeListener::reserve(profile)?;
+        if let Some(listener) = &mut probe_listener {
+            if self
+                .hooks
+                .boolean_hook(jni_str!("icmpProbeAvailable"))
+                .unwrap_or(false)
+            {
+                listener.enable_icmp(profile)?;
+            }
+            listener.decorate(document);
+        }
+        Ok(probe_listener)
+    }
+    fn launch(
+        &mut self,
+        config: &str,
+        readiness: SocketAddr,
+        cancel: &Cancellation,
+    ) -> Result<(), ClientError> {
         if !self
             .hooks
-            .start_tunnel(&config)
+            .start_tunnel(config)
             .map_err(|_| ClientError::EngineStart)?
         {
             return Err(ClientError::EngineStart);
         }
         self.started = true;
-        self.await_readiness(readiness, cancel)?;
-        self.probe_endpoint = probe;
+        self.await_readiness(readiness, cancel)
+    }
+    fn attach_runtime(&mut self, descriptor: i32, port: u16) {
         self.runtime = super::runtime::Session::attach(
             &self.hooks,
             descriptor,
-            readiness.port(),
+            port,
             self.probe_endpoint.is_some(),
         );
+    }
+    fn start_observer(
+        &mut self,
+        observer: Option<PreparedObservatory>,
+        cancel: &Cancellation,
+    ) -> Result<(), ClientError> {
         if let Some(prepared) = observer {
             let control = Arc::new(super::observatory::AndroidSelectorControl::new(
                 Arc::clone(&self.hooks),
@@ -182,7 +209,14 @@ impl AndroidEngine {
             .map_err(|_| ClientError::EngineReadiness)
     }
 }
-
+fn reserve_port() -> Result<(TcpListener, SocketAddr), ClientError> {
+    let reservation =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| ClientError::EngineStart)?;
+    let readiness = reservation
+        .local_addr()
+        .map_err(|_| ClientError::EngineStart)?;
+    Ok((reservation, readiness))
+}
 fn probe(address: SocketAddr) -> std::io::Result<()> {
     let timeout = Duration::from_millis(80);
     let mut stream = TcpStream::connect_timeout(&address, timeout)?;
@@ -218,67 +252,34 @@ impl ClientEnginePort for AndroidEngine {
     fn prepare_profile_probe(
         &self,
         profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        _reuse_active_proxy: bool,
+        context: vpn_application::client::ProbeContext<'_>,
         settings: &ProbeSettings,
         routing: Option<vpn_domain::routing::RoutingProfile>,
     ) -> Result<vpn_application::client::OwnedProbeTask, ClientError> {
-        use crate::client_engine::{probe_session, profile_probe::same_wireguard_identity};
-        let hooks = Arc::clone(&self.hooks);
-        let settings = settings.clone();
+        use crate::client_engine::probe_session;
         let handle = self
             .hooks
             .tunnel_handle()
             .map_err(|_| ClientError::EngineStopped)?;
-        let endpoint = if let Some(active) = active
-            && same_wireguard_identity(profile, active)
-        {
-            if active != profile {
-                return Err(ClientError::DisconnectFirst);
-            }
-            Some(
-                self.probe_endpoint
-                    .clone()
-                    .ok_or(ClientError::UnsupportedFeature)?,
-            )
-        } else {
-            None
-        };
-        let request = probe_session::request(profile, &settings, routing.as_ref())?;
-        Ok(Box::new(move |cancel| {
-            cancel.check()?;
-            if hooks.tunnel_handle().ok() != Some(handle) {
-                return Err(ClientError::EngineStopped);
-            }
-            if let Some(endpoint) = endpoint {
-                return endpoint.measure(&settings, cancel);
-            }
-            let response = if handle > 0 {
-                let body =
-                    zeroize::Zeroizing::new(serde_json::json!({"probe":request}).to_string());
-                hooks.runtime_config(handle, &body)
-            } else {
-                let body = zeroize::Zeroizing::new(request.to_string());
-                hooks.offline_probe(&body)
-            }
-            .ok()
-            .flatten()
-            .ok_or(ClientError::EngineStopped)?;
-            let response =
-                serde_json::from_str(&response).map_err(|_| ClientError::EngineInvalid)?;
-            probe_session::result(&response, &settings, cancel)
-        }))
+        let endpoint = self.active_endpoint(profile, context.active)?;
+        let request = probe_session::request(profile, settings, routing.as_ref())?;
+        Ok(measurement::task(
+            self.hooks.clone(),
+            handle,
+            endpoint,
+            settings.clone(),
+            request,
+        ))
     }
 
     fn probe_tunnel(
         &self,
         profile: &ProxyProfile,
-        active: Option<&ProxyProfile>,
-        reuse_active_proxy: bool,
+        context: vpn_application::client::ProbeContext<'_>,
         settings: &ProbeSettings,
         cancel: &Cancellation,
     ) -> Result<Duration, ClientError> {
-        self.prepare_profile_probe(profile, active, reuse_active_proxy, settings, None)?(cancel)
+        self.prepare_profile_probe(profile, context, settings, None)?(cancel)
     }
 
     fn capabilities(&self) -> ModeCapabilities {
@@ -322,15 +323,18 @@ impl ClientEnginePort for AndroidEngine {
         _local_port: u16,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
-        self.start_with_routing(mode, profile, _local_port, None, cancel)
+        self.start_with_routing(
+            mode,
+            vpn_application::client::RoutedProfile::new(profile, None),
+            _local_port,
+            cancel,
+        )
     }
 
     fn try_update(
         &mut self,
-        old: &ProxyProfile,
-        new: &ProxyProfile,
-        current: Option<&vpn_domain::routing::RoutingProfile>,
-        next: Option<&vpn_domain::routing::RoutingProfile>,
+        old: RoutedProfile<'_>,
+        new: RoutedProfile<'_>,
         policy: vpn_domain::routing::FlowPolicy,
     ) -> Result<(), vpn_application::session::RuntimeUpdateError> {
         let session = self
@@ -339,14 +343,14 @@ impl ClientEnginePort for AndroidEngine {
             .ok_or(vpn_application::session::RuntimeUpdateError::Unsupported)?;
         ObservatoryMonitor::update(
             &mut self.observer,
-            old,
-            new,
+            old.profile,
+            new.profile,
             || {
                 Ok(Arc::new(super::observatory::AndroidSelectorControl::new(
                     self.hooks.clone(),
                 )?))
             },
-            || session.apply(&self.hooks, old, new, current, next, policy),
+            || session.apply(&self.hooks, old, new, policy),
         )
     }
 
@@ -361,9 +365,8 @@ impl ClientEnginePort for AndroidEngine {
     fn start_with_routing(
         &mut self,
         mode: ConnectionMode,
-        profile: &ProxyProfile,
+        vpn_application::client::RoutedProfile {profile, routing}: vpn_application::client::RoutedProfile<'_>,
         _local_port: u16,
-        routing: Option<&vpn_domain::routing::RoutingProfile>,
         cancel: &Cancellation,
     ) -> Result<(), ClientError> {
         if !self.available || mode != ConnectionMode::Tun {

@@ -59,7 +59,7 @@ impl SelectorControl for Control {
 
 impl Prepared {
     pub(crate) fn for_runtime(profile: &ProxyProfile) -> Result<Option<Self>, ClientError> {
-        Self::prepare(profile, true, true)
+        Self::prepare(profile, super::ObserverMode::Named)
     }
 
     pub(crate) fn start_runtime(
@@ -90,20 +90,7 @@ impl Monitor {
             return apply();
         }
         let (activate, pending) = tokio::sync::oneshot::channel();
-        let staged = if let Some(mut prepared) =
-            Prepared::for_runtime(new).map_err(|_| Failure::Rejected)?
-        {
-            prepared.activation = Some(pending);
-            let cancel = Cancellation::new(Arc::new(CancellationSignal::default()), 1);
-            let runtime = control().map_err(|_| Failure::Rejected)?;
-            Some(
-                prepared
-                    .start_runtime(&cancel, runtime)
-                    .map_err(|_| Failure::Rejected)?,
-            )
-        } else {
-            None
-        };
+        let staged = Self::stage(new, pending, control)?;
         let gate = current.as_ref().and_then(|monitor| monitor.active.clone());
         let mut guard = gate
             .as_ref()
@@ -118,5 +105,21 @@ impl Monitor {
         *current = staged;
         let _ = activate.send(());
         Ok(())
+    }
+    fn stage(
+        new: &ProxyProfile,
+        pending: tokio::sync::oneshot::Receiver<()>,
+        control: impl FnOnce() -> Result<Arc<dyn RuntimeControl>, ClientError>,
+    ) -> Result<Option<Self>, Failure> {
+        let Some(mut prepared) = Prepared::for_runtime(new).map_err(|_| Failure::Rejected)? else {
+            return Ok(None);
+        };
+        prepared.activation = Some(pending);
+        let cancel = Cancellation::new(Arc::new(CancellationSignal::default()), 1);
+        let runtime = control().map_err(|_| Failure::Rejected)?;
+        prepared
+            .start_runtime(&cancel, runtime)
+            .map(Some)
+            .map_err(|_| Failure::Rejected)
     }
 }

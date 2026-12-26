@@ -79,26 +79,30 @@ fn check_exports(capture: &Capture, prefix: &str) {
         for value in expected {
             expect_bytes(payload, value);
         }
-        for secret in [
-            SUBSCRIPTION_TOKEN,
-            SUBSCRIPTION_TITLE,
-            PROFILE_TOKEN,
-            PROFILE_TITLE,
-            OTLP_BEARER,
-            OPERATOR_BEARER,
-            SDK_BEARER,
-        ] {
-            assert!(
-                !contains_bytes(payload, secret),
-                "{signal} contains private fixture data"
-            );
-        }
-        if let Some(device_id) = &capture.device_id {
-            assert!(
-                !contains_bytes(payload, device_id),
-                "{signal} contains the installation ID"
-            );
-        }
+        check_private_data(capture, payload, signal);
+    }
+}
+
+fn check_private_data(capture: &Capture, payload: &[u8], signal: &str) {
+    for secret in [
+        SUBSCRIPTION_TOKEN,
+        SUBSCRIPTION_TITLE,
+        PROFILE_TOKEN,
+        PROFILE_TITLE,
+        OTLP_BEARER,
+        OPERATOR_BEARER,
+        SDK_BEARER,
+    ] {
+        assert!(
+            !contains_bytes(payload, secret),
+            "{signal} contains private fixture data"
+        );
+    }
+    if let Some(device_id) = &capture.device_id {
+        assert!(
+            !contains_bytes(payload, device_id),
+            "{signal} contains the installation ID"
+        );
     }
 }
 
@@ -112,24 +116,8 @@ fn start_client(
     data: &TestDirectory,
     collector: DefaultCollector,
 ) -> ClientProcess {
-    let mut command = Command::new(std::env::current_exe().expect("resolve test executable"));
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy().to_ascii_uppercase();
-        if name.starts_with("OTEL_")
-            || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].contains(&name.as_str())
-        {
-            command.env_remove(key);
-        }
-    }
-    let test = match collector {
-        DefaultCollector::Operator => {
-            command
-                .env("OTEL_ENDPOINT", format!("http://{address}/operator"))
-                .env("OTEL_BEARER_TOKEN", OPERATOR_BEARER);
-            "run_telemetry_workload"
-        }
-        DefaultCollector::Sdk => "run_inherited_telemetry_workload",
-    };
+    let mut command = isolated_command();
+    let test = configure_collector(&mut command, address, collector);
     let child = command
         .args(["--exact", test, "--ignored", "--nocapture"])
         .env(CHILD_DATA, &data.0)
@@ -147,6 +135,35 @@ fn start_client(
         .spawn()
         .expect("spawn backend in isolated test process");
     ClientProcess(child)
+}
+
+fn isolated_command() -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("resolve test executable"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("OTEL_")
+            || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].contains(&name.as_str())
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn configure_collector(
+    command: &mut Command,
+    address: SocketAddr,
+    collector: DefaultCollector,
+) -> &'static str {
+    match collector {
+        DefaultCollector::Operator => {
+            command
+                .env("OTEL_ENDPOINT", format!("http://{address}/operator"))
+                .env("OTEL_BEARER_TOKEN", OPERATOR_BEARER);
+            "run_telemetry_workload"
+        }
+        DefaultCollector::Sdk => "run_inherited_telemetry_workload",
+    }
 }
 
 #[test]
@@ -198,22 +215,55 @@ fn run_telemetry_workload() {
     let (options, address) = workload_options();
     let uuid = import_with_default_collector(options.clone(), address);
 
+    let manual = configure_manual(&options, address, uuid.clone());
+    assert!(!contains_bytes(
+        &fs::read(options.data_dir.join("catalog.sealed")).unwrap(),
+        OTLP_BEARER
+    ));
+    check_reopened(options, manual, address, uuid);
+}
+
+fn configure_manual(
+    options: &ClientCoreOptions,
+    address: SocketAddr,
+    uuid: String,
+) -> ClientSnapshot {
     let (mut backend, changed, reopened_default) = open_client(options.clone());
     assert!(reopened_default.telemetry_export_configured);
     assert_eq!(
         reopened_default.telemetry_settings.mode,
         TelemetryMode::Default
     );
+    let manual = enable_export(&backend, &changed, address);
+    assert_rejected_configuration(&backend, &changed, address, &manual.telemetry_settings);
+    assert_rejected_plain_http_bearer(&backend, &changed, &manual.telemetry_settings);
+    refresh_subscription(&backend, &changed, uuid);
+    backend
+        .shutdown()
+        .expect("flush telemetry and stop backend");
+    manual
+}
+
+fn enable_export(
+    backend: &ClientHandle,
+    changed: &mpsc::Receiver<()>,
+    address: SocketAddr,
+) -> ClientSnapshot {
     let endpoint = format!("http://{address}/manual");
     let manual = run_command(
-        &backend,
-        &changed,
+        backend,
+        changed,
         ClientCommand::SetTelemetrySettings {
             mode: TelemetryMode::Manual,
             endpoint: endpoint.clone(),
             bearer: TelemetryBearerChange::Replace(OTLP_BEARER.into()),
         },
     );
+    check_manual(&manual, endpoint);
+    manual
+}
+
+fn check_manual(manual: &ClientSnapshot, endpoint: String) {
     assert!(manual.telemetry_export_configured);
     assert_eq!(
         manual.telemetry_settings,
@@ -224,33 +274,28 @@ fn run_telemetry_workload() {
         }
     );
     assert!(!format!("{manual:?}").contains(OTLP_BEARER));
-    assert_rejected_configuration(&backend, &changed, address, &manual.telemetry_settings);
-    assert_rejected_plain_http_bearer(&backend, &changed, &manual.telemetry_settings);
-    run_command(
-        &backend,
-        &changed,
-        ClientCommand::RefreshSubscription {
-            subscription_uuid: uuid.clone(),
-        },
-    );
-    backend
-        .shutdown()
-        .expect("flush telemetry and stop backend");
-    assert!(!contains_bytes(
-        &fs::read(options.data_dir.join("catalog.sealed")).unwrap(),
-        OTLP_BEARER
-    ));
+}
 
-    let (mut backend, changed, reopened) = open_client(options);
-    assert!(reopened.telemetry_export_configured);
-    assert_eq!(reopened.telemetry_settings, manual.telemetry_settings);
+fn refresh_subscription(backend: &ClientHandle, changed: &mpsc::Receiver<()>, uuid: String) {
     run_command(
-        &backend,
-        &changed,
+        backend,
+        changed,
         ClientCommand::RefreshSubscription {
             subscription_uuid: uuid,
         },
     );
+}
+
+fn check_reopened(
+    options: ClientCoreOptions,
+    manual: ClientSnapshot,
+    address: SocketAddr,
+    uuid: String,
+) {
+    let (mut backend, changed, reopened) = open_client(options);
+    assert!(reopened.telemetry_export_configured);
+    assert_eq!(reopened.telemetry_settings, manual.telemetry_settings);
+    refresh_subscription(&backend, &changed, uuid);
     verify_credential_scope(&backend, &changed, address);
     backend.shutdown().expect("stop reopened backend");
 }
@@ -304,26 +349,27 @@ fn verify_credential_scope(
     changed: &mpsc::Receiver<()>,
     address: SocketAddr,
 ) {
-    let same_endpoint = run_command(
-        backend,
-        changed,
-        ClientCommand::SetTelemetrySettings {
-            mode: TelemetryMode::Manual,
-            endpoint: format!("HTTP://{address}/manual"),
-            bearer: TelemetryBearerChange::Keep,
-        },
-    );
+    let keep = |endpoint| run_command(backend, changed, manual_endpoint(endpoint));
+    let same_endpoint = keep(format!("HTTP://{address}/manual"));
     assert!(same_endpoint.telemetry_settings.has_bearer_token);
-    let moved_endpoint = run_command(
-        backend,
-        changed,
-        ClientCommand::SetTelemetrySettings {
-            mode: TelemetryMode::Manual,
-            endpoint: format!("http://{address}/other"),
-            bearer: TelemetryBearerChange::Keep,
-        },
-    );
+    let moved_endpoint = keep(format!("http://{address}/other"));
     assert!(!moved_endpoint.telemetry_settings.has_bearer_token);
+    verify_disabled(backend, changed, moved_endpoint.telemetry_settings);
+}
+
+fn manual_endpoint(endpoint: String) -> ClientCommand {
+    ClientCommand::SetTelemetrySettings {
+        mode: TelemetryMode::Manual,
+        endpoint,
+        bearer: TelemetryBearerChange::Keep,
+    }
+}
+
+fn verify_disabled(
+    backend: &ClientHandle,
+    changed: &mpsc::Receiver<()>,
+    moved: TelemetrySettingsSummary,
+) {
     let disabled = run_command(
         backend,
         changed,
@@ -334,10 +380,7 @@ fn verify_credential_scope(
         },
     );
     assert!(!disabled.telemetry_export_configured);
-    assert_eq!(
-        disabled.telemetry_settings.endpoint,
-        moved_endpoint.telemetry_settings.endpoint
-    );
+    assert_eq!(disabled.telemetry_settings.endpoint, moved.endpoint);
 }
 
 fn open_client(options: ClientCoreOptions) -> (ClientHandle, mpsc::Receiver<()>, ClientSnapshot) {
@@ -381,170 +424,9 @@ fn wait_for_snapshot(
     }
 }
 
-#[derive(Default)]
-struct Capture {
-    exports: BTreeMap<String, Vec<u8>>,
-    verifications: BTreeSet<String>,
-    served_subscription: bool,
-    device_id: Option<String>,
-}
-
-fn collect(listener: &TcpListener, child: &mut Child) -> Capture {
-    let mut capture = Capture::default();
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "backend telemetry subprocess timed out"
-        );
-        match listener.accept() {
-            Ok((stream, _)) => capture.serve(stream),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Some(status) = child.try_wait().expect("check backend subprocess") {
-                    assert!(status.success(), "backend subprocess failed: {status}");
-                    return capture;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("accept local HTTP request: {error}"),
-        }
-    }
-}
-
-impl Capture {
-    fn serve(&mut self, mut stream: TcpStream) {
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
-        stream.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
-        let request = read_request(&stream);
-        if request.method == "GET" {
-            assert_eq!(
-                request.path,
-                format!("/subscription?key={SUBSCRIPTION_TOKEN}")
-            );
-            self.device_id = request.headers.get("x-hwid").cloned();
-            self.served_subscription = true;
-            let body = format!(
-                "socks5://synthetic-user:{PROFILE_TOKEN}@127.0.0.1:19002#{PROFILE_TITLE}\n"
-            );
-            respond(&mut stream, "text/plain", body.as_bytes());
-        } else {
-            assert_eq!(request.method, "POST");
-            check_export_request(&request);
-            assert_eq!(request.headers["content-type"], OTLP_CONTENT_TYPE);
-            if request.body.is_empty() {
-                self.serve_verification(&mut stream, request.path);
-                return;
-            }
-            self.exports
-                .entry(request.path)
-                .or_default()
-                .extend(request.body);
-            respond(&mut stream, OTLP_CONTENT_TYPE, &[]);
-        }
-    }
-
-    fn serve_verification(&mut self, stream: &mut TcpStream, path: String) {
-        assert!(path.ends_with("/v1/logs"));
-        if path == "/reject/v1/logs" {
-            respond(stream, "text/html", b"<html>not an OTLP collector</html>");
-        } else {
-            respond(stream, OTLP_CONTENT_TYPE, &[]);
-        }
-        self.verifications.insert(path);
-    }
-}
-
-fn check_export_request(request: &HttpRequest) {
-    let (prefix, signal) = request.path.rsplit_once("/v1/").expect("OTLP signal path");
-    assert!(matches!(signal, "traces" | "metrics" | "logs"));
-    let authorization = request.headers.get("authorization");
-    if prefix == "/sdk" {
-        assert_eq!(request.headers["x-sdk-fixture"], "inherited");
-        assert_eq!(authorization.unwrap(), &format!("Bearer {SDK_BEARER}"));
-        return;
-    }
-    assert!(!request.headers.contains_key("x-sdk-fixture"));
-    match prefix {
-        "/manual" => {
-            assert!(authorization.is_some_and(|value| value == &format!("Bearer {OTLP_BEARER}")))
-        }
-        "/operator" => {
-            assert!(
-                authorization.is_some_and(|value| value == &format!("Bearer {OPERATOR_BEARER}"))
-            )
-        }
-        "/other" | "/reject" => assert!(authorization.is_none()),
-        _ => panic!("unexpected OTLP endpoint prefix"),
-    }
-}
-
-struct HttpRequest {
-    method: String,
-    path: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-}
-
-fn read_request(stream: &TcpStream) -> HttpRequest {
-    let mut stream = BufReader::new(stream);
-    let line = read_line(&mut stream);
-    let mut fields = line.split_ascii_whitespace();
-    let method = fields.next().expect("HTTP method").into();
-    let path = fields.next().expect("HTTP path").into();
-    let headers = read_headers(&mut stream);
-    let length: usize = headers
-        .get("content-length")
-        .map_or(0, |value| value.parse().unwrap());
-    assert!(length <= 256 * 1024, "fixture request body too large");
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).expect("read HTTP body");
-    HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    }
-}
-
-fn read_headers(stream: &mut impl BufRead) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    for _ in 0..64 {
-        let line = read_line(stream);
-        if line.is_empty() {
-            return headers;
-        }
-        let (name, value) = line.split_once(':').expect("HTTP header pair");
-        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-    }
-    panic!("fixture received too many HTTP headers");
-}
-
-fn read_line(stream: &mut impl BufRead) -> String {
-    let mut line = String::new();
-    stream
-        .take(4096)
-        .read_line(&mut line)
-        .expect("read HTTP line");
-    assert!(line.ends_with("\r\n"), "incomplete HTTP line");
-    line.truncate(line.len() - 2);
-    line
-}
-
-fn respond(stream: &mut TcpStream, media_type: &str, body: &[u8]) {
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
-    stream.write_all(body).expect("write HTTP response");
-}
-
-fn expect_bytes(payload: &[u8], value: &str) {
-    assert!(contains_bytes(payload, value), "OTLP payload lacks {value}");
-}
-
-fn contains_bytes(payload: &[u8], value: &str) -> bool {
-    payload
-        .windows(value.len())
-        .any(|window| window == value.as_bytes())
-}
+#[path = "telemetry_export/collector.rs"]
+mod collector;
+use collector::{Capture, collect, contains_bytes, expect_bytes};
 
 struct TestDirectory(PathBuf);
 

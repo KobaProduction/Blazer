@@ -37,15 +37,7 @@ struct Registry {
 
 impl Registry {
     fn new(publications: &[&Publication<'_>], channel: ReleaseChannel) -> Self {
-        let packages: serde_json::Map<String, Value> = publications
-            .iter()
-            .map(|publication| {
-                let name = publication.package_url.rsplit('/').next().unwrap();
-                (publication.platform.key().to_owned(), json!({
-                    "name": name, "size": publication.package.len(), "sha256": sha256(publication.package),
-                }))
-            })
-            .collect();
+        let packages = package_map(publications);
         let channel_name = match channel {
             ReleaseChannel::Nightly => "nightly",
             ReleaseChannel::Stable => "stable",
@@ -62,6 +54,17 @@ impl Registry {
             bytes: serde_json::to_vec(&manifest).unwrap(),
         }
     }
+}
+fn package_map(publications: &[&Publication<'_>]) -> serde_json::Map<String, Value> {
+    publications
+            .iter()
+            .map(|publication| {
+                let name = publication.package_url.rsplit('/').next().unwrap();
+                (publication.platform.key().to_owned(), json!({
+                    "name": name, "size": publication.package.len(), "sha256": sha256(publication.package),
+                }))
+            })
+            .collect()
 }
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -206,6 +209,15 @@ fn reply(mut stream: TcpStream, path: &str, body: &[u8]) {
     stream.write_all(body).unwrap();
 }
 
+#[cfg(feature = "update-test-support")]
+fn fixture_channel(nightly: bool) -> ReleaseChannel {
+    if nightly {
+        ReleaseChannel::Nightly
+    } else {
+        ReleaseChannel::Stable
+    }
+}
+
 /// Serve a release from loopback and give the consumer the checked asset and streaming GET body.
 #[cfg(feature = "update-test-support")]
 pub fn with_update_fixture<T>(
@@ -215,11 +227,7 @@ pub fn with_update_fixture<T>(
     served_bytes: &[u8],
     consume: impl FnOnce(ReleaseAsset, Box<dyn Read>) -> T,
 ) -> T {
-    let channel = if nightly {
-        ReleaseChannel::Nightly
-    } else {
-        ReleaseChannel::Stable
-    };
+    let channel = fixture_channel(nightly);
     let publication = Publication::new(platform, channel, expected_bytes);
     let registry = Registry::new(&[&publication], channel);
     let feed = release(&[&publication], channel, &registry);
@@ -258,19 +266,7 @@ fn windows_and_linux_check_and_download_their_nightly_and_stable_packages_over_h
                     (&registry.url, &registry.bytes),
                     (&publication.package_url, publication.package),
                 ],
-                |http| {
-                    let CheckResult::Available(asset) = http.check(platform, channel).unwrap()
-                    else {
-                        panic!("expected package for {platform:?} {channel:?}");
-                    };
-                    assert_eq!(asset.download_url, publication.package_url);
-                    let response =
-                        download_with_transport(&asset, |url, timeout| http.get(url, timeout))
-                            .unwrap();
-                    let bytes = read_response(response, asset.size).unwrap();
-                    assert_eq!(bytes, publication.package);
-                    assert_eq!(asset.sha256, sha256(&bytes));
-                },
+                |http| verify_download(http, platform, channel, publication),
             );
         }
     }
@@ -282,23 +278,45 @@ fn wrong_platform_is_not_available_and_wrong_channel_stops_before_the_registry()
     let linux = Publication::new(Platform::LinuxX86_64, nightly, b"!<arch> Linux fixture");
     let registry = Registry::new(&[&linux], nightly);
     let feed = release(&[&linux], nightly, &registry);
-    HttpFixture::run(
-        &[
-            (expected_endpoint(nightly), &feed),
-            (&registry.url, &registry.bytes),
-        ],
-        |http| {
-            assert!(matches!(
-                http.check(Platform::WindowsX86_64, nightly),
-                Ok(CheckResult::Unpublished)
-            ));
-        },
-    );
+    check_missing_platform(&feed, &registry, nightly);
     HttpFixture::run(
         &[(expected_endpoint(ReleaseChannel::Stable), &feed)],
         |http| {
             assert!(matches!(
                 http.check(Platform::LinuxX86_64, ReleaseChannel::Stable),
+                Ok(CheckResult::Unpublished)
+            ));
+        },
+    );
+}
+
+#[cfg(test)]
+fn verify_download(
+    http: HttpFixture,
+    platform: Platform,
+    channel: ReleaseChannel,
+    publication: &Publication<'_>,
+) {
+    let CheckResult::Available(asset) = http.check(platform, channel).unwrap() else {
+        panic!("expected package for {platform:?} {channel:?}");
+    };
+    assert_eq!(asset.download_url, publication.package_url);
+    let response = download_with_transport(&asset, |url, timeout| http.get(url, timeout)).unwrap();
+    let bytes = read_response(response, asset.size).unwrap();
+    assert_eq!(bytes, publication.package);
+    assert_eq!(asset.sha256, sha256(&bytes));
+}
+
+#[cfg(test)]
+fn check_missing_platform(feed: &[u8], registry: &Registry, nightly: ReleaseChannel) {
+    HttpFixture::run(
+        &[
+            (expected_endpoint(nightly), feed),
+            (&registry.url, &registry.bytes),
+        ],
+        |http| {
+            assert!(matches!(
+                http.check(Platform::WindowsX86_64, nightly),
                 Ok(CheckResult::Unpublished)
             ));
         },

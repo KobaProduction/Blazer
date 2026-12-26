@@ -75,41 +75,29 @@ mod tests {
     #[test]
     fn rejects_invalid_client_settings_before_use() {
         let key = URL_SAFE_NO_PAD.encode([42; 32]);
-        for (value, expected) in [
-            (
-                "mlkem768x25519plus.native.0rtt".to_owned(),
-                ClientError::InvalidInput,
-            ),
-            (
-                format!("other.native.0rtt.{key}"),
-                ClientError::UnsupportedFeature,
-            ),
-            (
-                format!("mlkem768x25519plus.other.0rtt.{key}"),
-                ClientError::UnsupportedFeature,
-            ),
-            (
-                format!("mlkem768x25519plus.native.600s.{key}"),
-                ClientError::UnsupportedFeature,
-            ),
-            (
-                format!("mlkem768x25519plus.native.0rtt.100-34-50.{key}"),
-                ClientError::InvalidInput,
-            ),
-            (
-                format!("mlkem768x25519plus.native.0rtt.100-35-65554.{key}"),
-                ClientError::InvalidInput,
-            ),
-            (
-                format!("mlkem768x25519plus.native.0rtt.100-35-50.100-0-30001.{key}"),
-                ClientError::InvalidInput,
-            ),
-            (
-                format!("mlkem768x25519plus.native.0rtt.{}", "!".repeat(43)),
-                ClientError::InvalidInput,
-            ),
-        ] {
+        for (value, expected) in invalid_inputs(&key)
+            .into_iter()
+            .chain(unsupported_inputs(&key))
+        {
             assert_eq!(validate(&value), Err(expected));
         }
+    }
+    fn invalid_inputs(key: &str) -> [(String, ClientError); 5] {
+        [
+            "mlkem768x25519plus.native.0rtt".to_owned(),
+            format!("mlkem768x25519plus.native.0rtt.100-34-50.{key}"),
+            format!("mlkem768x25519plus.native.0rtt.100-35-65554.{key}"),
+            format!("mlkem768x25519plus.native.0rtt.100-35-50.100-0-30001.{key}"),
+            format!("mlkem768x25519plus.native.0rtt.{}", "!".repeat(43)),
+        ]
+        .map(|input| (input, ClientError::InvalidInput))
+    }
+    fn unsupported_inputs(key: &str) -> [(String, ClientError); 3] {
+        [
+            format!("other.native.0rtt.{key}"),
+            format!("mlkem768x25519plus.other.0rtt.{key}"),
+            format!("mlkem768x25519plus.native.600s.{key}"),
+        ]
+        .map(|input| (input, ClientError::UnsupportedFeature))
     }
 }

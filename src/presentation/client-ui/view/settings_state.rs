@@ -177,24 +177,12 @@ impl ProbeSettingsDraft {
         if let Some((pending, done)) = self.pending.zip(snapshot.completed_request)
             && done.0 >= pending.0
         {
-            self.pending = None;
-            if done == pending {
-                if let Some(error) = snapshot.last_error {
-                    self.saved.clone_from(&snapshot.probe_settings);
-                    self.outcome = Some(Err(error));
-                    return;
-                }
-                *self = Self::new(&snapshot.probe_settings);
-                self.outcome = Some(Ok(()));
-                return;
-            }
-            if self.value == snapshot.probe_settings {
-                *self = Self::new(&snapshot.probe_settings);
-                self.outcome = Some(Ok(()));
-                return;
-            }
-            self.outcome = None;
+            self.complete_probe(snapshot, done == pending);
+            return;
         }
+        self.sync_probe_value(snapshot);
+    }
+    fn sync_probe_value(&mut self, snapshot: &ClientSnapshot) {
         if self.pending.is_none() && self.saved != snapshot.probe_settings {
             let dirty = self.is_dirty();
             self.saved.clone_from(&snapshot.probe_settings);
@@ -203,6 +191,21 @@ impl ProbeSettingsDraft {
                 self.outcome = None;
             }
         }
+    }
+    fn complete_probe(&mut self, snapshot: &ClientSnapshot, exact: bool) {
+        self.pending = None;
+        if exact && let Some(error) = snapshot.last_error {
+            self.saved.clone_from(&snapshot.probe_settings);
+            self.outcome = Some(Err(error));
+            return;
+        }
+        if exact || self.value == snapshot.probe_settings {
+            *self = Self::new(&snapshot.probe_settings);
+            self.outcome = Some(Ok(()));
+            return;
+        }
+        self.outcome = None;
+        self.sync_probe_value(snapshot);
     }
 }
 
@@ -336,33 +339,43 @@ impl RoutingProfileDraft {
             anti_dpi: input.anti_dpi.clone(),
             ..Self::default()
         };
-        match &input.dns {
+        draft.apply_dns(&input.dns);
+        draft
+    }
+
+    fn apply_dns(&mut self, dns: &DnsPolicy) {
+        match dns {
             DnsPolicy::Automatic => {}
-            DnsPolicy::System => draft.dns_type = DnsType::System,
-            DnsPolicy::Tcp { endpoint } => {
-                draft.dns_type = DnsType::Tcp;
-                draft.dns_endpoint = endpoint.to_string();
-            }
+            DnsPolicy::System => self.dns_type = DnsType::System,
+            DnsPolicy::Tcp { endpoint } => self.tcp_dns(endpoint.to_string()),
             DnsPolicy::Tls {
                 endpoint,
                 server_name,
-            } => {
-                draft.dns_type = DnsType::Tls;
-                draft.dns_endpoint = endpoint.to_string();
-                draft.dns_server_name.clone_from(server_name);
             }
-            DnsPolicy::Https {
+            | DnsPolicy::Https {
                 endpoint,
                 server_name,
-                path,
+                ..
             } => {
-                draft.dns_type = DnsType::Https;
-                draft.dns_endpoint = endpoint.to_string();
-                draft.dns_server_name.clone_from(server_name);
-                draft.dns_path.clone_from(path);
+                self.dns_endpoint = endpoint.to_string();
+                self.dns_server_name.clone_from(server_name);
+                self.secure_dns_type(dns);
             }
         }
-        draft
+    }
+
+    fn tcp_dns(&mut self, endpoint: String) {
+        self.dns_type = DnsType::Tcp;
+        self.dns_endpoint = endpoint;
+    }
+
+    fn secure_dns_type(&mut self, dns: &DnsPolicy) {
+        if let DnsPolicy::Https { path, .. } = dns {
+            self.dns_type = DnsType::Https;
+            self.dns_path.clone_from(path);
+        } else {
+            self.dns_type = DnsType::Tls;
+        }
     }
 
     pub fn input(&self) -> Option<RoutingInput> {
@@ -434,21 +447,22 @@ impl RoutingSettings {
             return None;
         }
         match mutation {
-            RoutingMutation::Save => {
-                let uuid = snapshot.routing.last_saved_profile_uuid.as_deref()?;
-                let profile = snapshot
-                    .routing
-                    .catalog
-                    .profiles
-                    .iter()
-                    .find(|item| item.uuid == uuid)?;
-                self.draft = Some(RoutingProfileDraft::from_profile(profile));
-                (self.profile_parent() == SettingsPage::AntiDpi).then_some(SettingsPage::AntiDpi)
-            }
+            RoutingMutation::Save => self.load_saved_profile(snapshot),
             RoutingMutation::Remove => {
                 self.draft = None;
                 Some(self.profile_parent())
             }
         }
+    }
+    fn load_saved_profile(&mut self, snapshot: &ClientSnapshot) -> Option<SettingsPage> {
+        let uuid = snapshot.routing.last_saved_profile_uuid.as_deref()?;
+        let profile = snapshot
+            .routing
+            .catalog
+            .profiles
+            .iter()
+            .find(|item| item.uuid == uuid)?;
+        self.draft = Some(RoutingProfileDraft::from_profile(profile));
+        (self.profile_parent() == SettingsPage::AntiDpi).then_some(SettingsPage::AntiDpi)
     }
 }

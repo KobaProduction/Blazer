@@ -8,30 +8,58 @@ use super::Frame;
 const MAX_PACKET_BYTES: usize = 32 * 1024 * 1024;
 const MESH_COUNT_OFFSET: usize = 8;
 
+pub(super) struct Keyboard {
+    pub keep_open: bool,
+    pub paste: bool,
+}
 pub(super) fn encode(
     context: &egui::Context,
     mut output: FullOutput,
     frame: Frame,
-    keep_keyboard: bool,
-    keyboard_paste: bool,
+    keyboard: Keyboard,
 ) -> Option<Vec<u8>> {
     let texture_sets = std::mem::take(&mut output.textures_delta.set);
     let texture_frees = std::mem::take(&mut output.textures_delta.free);
-    let ui = UiOutput::new(&output, keep_keyboard, keyboard_paste);
+    let ui = UiOutput::new(&output, keyboard);
     let search = client_ui::take_web_search(context);
-    let mut packet = Packet(b"EGR2".to_vec());
-    packet.length(texture_sets.values().map(|changes| changes.len()).sum())?;
-    packet.u32(0); // Patched with the count of emitted u16 meshes.
-    packet.length(texture_frees.len())?;
-    packet.u32(ui.flags);
-    packet.string(ui.copy)?;
-    packet.string(ui.url)?;
-    packet.string(search.as_deref().unwrap_or_default())?;
+    let sets = texture_sets.values().map(|changes| changes.len()).sum();
+    let mut packet = packet_header(sets, texture_frees.len(), ui, search.as_deref())?;
     for (texture, changes) in texture_sets {
         for change in &changes {
             packet.texture(texture, change)?;
         }
     }
+    encode_meshes(&mut packet, context, output, frame)?;
+    packet.room(texture_frees.len().checked_mul(8)?)?;
+    for texture in texture_frees {
+        packet.u64(managed(texture)?);
+    }
+    Some(packet.0)
+}
+
+fn packet_header(
+    sets: usize,
+    frees: usize,
+    ui: UiOutput<'_>,
+    search: Option<&str>,
+) -> Option<Packet> {
+    let mut packet = Packet(b"EGR2".to_vec());
+    packet.length(sets)?;
+    packet.u32(0); // Patched with the count of emitted u16 meshes.
+    packet.length(frees)?;
+    packet.u32(ui.flags);
+    packet.string(ui.copy)?;
+    packet.string(ui.url)?;
+    packet.string(search.unwrap_or_default())?;
+    Some(packet)
+}
+
+fn encode_meshes(
+    packet: &mut Packet,
+    context: &egui::Context,
+    output: FullOutput,
+    frame: Frame,
+) -> Option<()> {
     let mut meshes = 0_u32;
     let scale = output.pixels_per_point;
     let bounds = Rect::from_min_size(Pos2::ZERO, frame.size_pixels);
@@ -49,11 +77,7 @@ pub(super) fn encode(
         }
     }
     packet.0[MESH_COUNT_OFFSET..MESH_COUNT_OFFSET + 4].copy_from_slice(&meshes.to_le_bytes());
-    packet.room(texture_frees.len().checked_mul(8)?)?;
-    for texture in texture_frees {
-        packet.u64(managed(texture)?);
-    }
-    Some(packet.0)
+    Some(())
 }
 
 struct UiOutput<'a> {
@@ -63,14 +87,14 @@ struct UiOutput<'a> {
 }
 
 impl<'a> UiOutput<'a> {
-    fn new(output: &'a FullOutput, keep_keyboard: bool, keyboard_paste: bool) -> Self {
+    fn new(output: &'a FullOutput, keyboard: Keyboard) -> Self {
         let commands = output.viewport_output.get(&ViewportId::ROOT);
         let requested =
             |action| commands.is_some_and(|viewport| viewport.commands.contains(&action));
-        let paste = keyboard_paste || requested(ViewportCommand::RequestPaste);
+        let paste = keyboard.paste || requested(ViewportCommand::RequestPaste);
         let cut = requested(ViewportCommand::RequestCut);
         let mut result = Self {
-            flags: u32::from(keep_keyboard || output.platform_output.ime.is_some())
+            flags: u32::from(keyboard.keep_open || output.platform_output.ime.is_some())
                 | (u32::from(paste) << 1)
                 | (u32::from(cut) << 2),
             copy: "",
@@ -148,6 +172,11 @@ impl Packet {
         }
         self.length(mesh.vertices.len())?;
         self.length(mesh.indices.len())?;
+        self.mesh_payload(mesh, scale);
+        Some(())
+    }
+
+    fn mesh_payload(&mut self, mesh: &Mesh16, scale: f32) {
         for vertex in &mesh.vertices {
             for value in [
                 vertex.pos.x * scale,
@@ -162,7 +191,6 @@ impl Packet {
         for index in &mesh.indices {
             self.0.extend_from_slice(&index.to_le_bytes());
         }
-        Some(())
     }
 }
 

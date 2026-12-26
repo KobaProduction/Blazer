@@ -135,23 +135,31 @@ fn open<'local>(
         ) else {
             return Ok(JNI_FALSE);
         };
-        let dirty = Arc::new(AtomicBool::new(true));
-        let signal = dirty.clone();
-        client.set_notifier(Arc::new(move || {
-            signal.store(true, Ordering::Release);
-            notify_observer(&vm, &observer);
-            super::renderer::wake_from_client_core();
-        }));
-        let refresh = client.refresh_control();
-        let client = Arc::new(client);
-        *session = Some(AndroidSession {
-            controller: Controller::new(AttachedClient(client.clone()), dirty),
-            client,
-            refresh,
-            periodic: None,
-        });
+        *session = Some(attach_session(client, vm, observer));
     }
     Ok(JNI_TRUE)
+}
+
+fn attach_session(
+    client: ClientHandle,
+    vm: JavaVM,
+    observer: Global<JClass<'static>>,
+) -> AndroidSession {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let signal = dirty.clone();
+    client.set_notifier(Arc::new(move || {
+        signal.store(true, Ordering::Release);
+        notify_observer(&vm, &observer);
+        super::renderer::wake_from_client_core();
+    }));
+    let refresh = client.refresh_control();
+    let client = Arc::new(client);
+    AndroidSession {
+        controller: Controller::new(AttachedClient(client.clone()), dirty),
+        client,
+        refresh,
+        periodic: None,
+    }
 }
 
 fn notify_observer(vm: &JavaVM, observer: &Global<JClass<'static>>) {

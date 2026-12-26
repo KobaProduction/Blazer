@@ -56,26 +56,14 @@ mod tests {
             rules: vec![],
             default_target: GraphTarget::Outbound("candidate".into()),
             dns: Default::default(),
-            observatory: Some(GraphObservatory {
-                members: vec!["candidate".into()],
-                probe_url: Secret::new("http://probe.invalid/"),
-                interval: Duration::from_secs(1),
-                enable_concurrency: true,
-            }),
+            observatory: Some(observer()),
         }));
         profile
     }
 
     #[test]
     fn android_least_ping_keeps_advanced_xhttp_metadata_and_selector_gate() {
-        let member = profile(json!({
-            "type":"vless","server":"localhost","server_port":7443,
-            "uuid":"fa9c41b7-fc31-4ab0-a275-1c67aa9aab31",
-            "transport":{"type":"xhttp","mode":"packet-up","path":"/api",
-                "session_placement":"cookie","seq_placement":"header","seq_key":"X-Packet",
-                "sc_max_each_post_bytes":"128000-256000","sc_min_posts_interval_ms":5,
-                "uplink_http_method":"GET"}
-        }));
+        let member = xhttp_member();
         assert!(
             matches!(&member.transport, ProxyTransport::Xhttp { packet, .. } if !packet.wire.is_empty())
         );
@@ -87,12 +75,10 @@ mod tests {
         assert_eq!(validate_android_profile(&graph, true), Ok(()));
         let records =
             super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
-        let wire = &records["outbounds"]["blazer-graph-outbound-0"]["protocol"];
-        assert_eq!(wire["session_id_placement"], "cookie");
-        assert_eq!(wire["seq_key"], "X-Packet");
-        assert_eq!(wire["sc_max_each_post_bytes"], "128000-256000");
-        assert_eq!(wire["sc_min_posts_interval_ms"], 5);
-        assert_eq!(wire["uplink_http_method"], "GET");
+        check_packet(&records);
+        check_selector(&records);
+    }
+    fn check_selector(records: &Value) {
         assert_eq!(
             records["groups"]["blazer-graph-group-0"]["type"],
             "selector"
@@ -113,12 +99,7 @@ mod tests {
                 "addresses":["10.77.0.2/32"],"allowed_ips":["0.0.0.0/0"]}),
         ];
         for protocol in protocols {
-            let mut member =
-                profile(json!({"type":"socks","server":"127.0.0.1","server_port":7443}));
-            let (native, transport) =
-                crate::native_profile::parse(json!({"protocol":protocol}), vec![]).unwrap();
-            member.protocol = ProxyProtocol::Native(native);
-            member.transport = transport;
+            let member = native_member(&protocol);
             assert!(matches!(member.protocol, ProxyProtocol::Native(_)));
             assert_eq!(validate_android_profile(&member, false), Ok(()));
             let graph = least_ping(member);
@@ -130,5 +111,39 @@ mod tests {
                 protocol
             );
         }
+    }
+    fn observer() -> GraphObservatory {
+        GraphObservatory {
+            members: vec!["candidate".into()],
+            probe_url: Secret::new("http://probe.invalid/"),
+            interval: Duration::from_secs(1),
+            enable_concurrency: true,
+        }
+    }
+    fn xhttp_member() -> ProxyProfile {
+        profile(json!({
+            "type":"vless","server":"localhost","server_port":7443,
+            "uuid":"fa9c41b7-fc31-4ab0-a275-1c67aa9aab31",
+            "transport":{"type":"xhttp","mode":"packet-up","path":"/api",
+                "session_placement":"cookie","seq_placement":"header","seq_key":"X-Packet",
+                "sc_max_each_post_bytes":"128000-256000","sc_min_posts_interval_ms":5,
+                "uplink_http_method":"GET"}
+        }))
+    }
+    fn check_packet(records: &Value) {
+        let wire = &records["outbounds"]["blazer-graph-outbound-0"]["protocol"];
+        assert_eq!(wire["session_id_placement"], "cookie");
+        assert_eq!(wire["seq_key"], "X-Packet");
+        assert_eq!(wire["sc_max_each_post_bytes"], "128000-256000");
+        assert_eq!(wire["sc_min_posts_interval_ms"], 5);
+        assert_eq!(wire["uplink_http_method"], "GET");
+    }
+    fn native_member(protocol: &Value) -> ProxyProfile {
+        let mut member = profile(json!({"type":"socks","server":"127.0.0.1","server_port":7443}));
+        let (native, transport) =
+            crate::native_profile::parse(json!({"protocol":protocol}), vec![]).unwrap();
+        member.protocol = ProxyProtocol::Native(native);
+        member.transport = transport;
+        member
     }
 }

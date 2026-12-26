@@ -36,13 +36,7 @@ impl ViewFrame<'_> {
             || self.saving_mode
             || self.snapshot.cleanup_required
             || self.snapshot.active_mode.is_some();
-        let disabled_reason = if !available {
-            Key::ModeUnavailable
-        } else if self.snapshot.busy || self.saving_mode {
-            Key::Working
-        } else {
-            Key::ModeFinishFirst
-        };
+        let disabled_reason = self.mode_disabled_reason(available);
         let button = selector_option(ui, selected, self.tr(picker_mode_key(mode)));
         if ui
             .add_enabled(available && (selected || !blocked), button)
@@ -53,6 +47,16 @@ impl ViewFrame<'_> {
                 self.emit(Intent::ChangeMode(mode));
             }
             ui.close();
+        }
+    }
+
+    fn mode_disabled_reason(&self, available: bool) -> Key {
+        if !available {
+            Key::ModeUnavailable
+        } else if self.snapshot.busy || self.saving_mode {
+            Key::Working
+        } else {
+            Key::ModeFinishFirst
         }
     }
 

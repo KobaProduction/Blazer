@@ -25,7 +25,7 @@ impl CatalogLock {
         if locked.contains(&directory) {
             return Err(ClientError::StorageUnavailable);
         }
-        let file = super::open_lock_file(&directory)?;
+        let file = super::storage::open_lock_file(&directory)?;
         fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| ClientError::StorageUnavailable)?;
         locked.push(directory.clone());

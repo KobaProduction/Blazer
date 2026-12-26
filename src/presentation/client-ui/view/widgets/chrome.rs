@@ -39,30 +39,30 @@ impl ViewFrame<'_> {
             _ if expanded => NAV_EXPANDED,
             _ => NAV_COLLAPSED,
         };
-        let style = NavStyle::Rail { expanded };
+
         let fill = ui.visuals().extreme_bg_color;
         egui::Panel::left("desktop-sidebar")
             .exact_size(width)
             .resizable(false)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(fill)
-                    .inner_margin(egui::Margin::same(5)),
-            )
-            .show(ui, |ui| {
-                let spacing = ui.spacing().item_spacing.y;
-                let rows = (NAV_LINKS.len() + usize::from(can_expand)) as f32;
-                let height = ((ui.available_height() - spacing * (rows - 1.0)) / rows)
-                    .clamp(20.0, NAV_ROW_HEIGHT);
-                ui.spacing_mut().interact_size.y = height;
-                if can_expand {
-                    self.sidebar_toggle(ui, expanded);
-                }
-                for (screen, icon) in NAV_LINKS {
-                    self.navigation_link(ui, screen, icon, style);
-                }
-            });
+            .frame(navigation_frame(fill, 5))
+            .show(ui, |ui| self.sidebar_contents(ui, expanded));
+    }
+
+    fn sidebar_contents(&mut self, ui: &mut egui::Ui, expanded: bool) {
+        let can_expand = self.layout == ViewportLayout::Desktop;
+        let style = NavStyle::Rail { expanded };
+        let spacing = ui.spacing().item_spacing.y;
+        let rows = (NAV_LINKS.len() + usize::from(can_expand)) as f32;
+        let height =
+            ((ui.available_height() - spacing * (rows - 1.0)) / rows).clamp(20.0, NAV_ROW_HEIGHT);
+        ui.spacing_mut().interact_size.y = height;
+        if can_expand {
+            self.sidebar_toggle(ui, expanded);
+        }
+        for (screen, icon) in NAV_LINKS {
+            self.navigation_link(ui, screen, icon, style);
+        }
     }
 
     fn sidebar_toggle(&mut self, ui: &mut egui::Ui, expanded: bool) {
@@ -90,11 +90,7 @@ impl ViewFrame<'_> {
             .exact_size(MOBILE_BAR_HEIGHT)
             .resizable(false)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(fill)
-                    .inner_margin(egui::Margin::same(4)),
-            )
+            .frame(navigation_frame(fill, 4))
             .show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = MOBILE_BAR_HEIGHT - 8.0;
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -250,6 +246,19 @@ fn title(ui: &mut egui::Ui, label: &str, current: bool) {
         .on_hover_text(label);
 }
 
+fn navigation_frame(fill: egui::Color32, inset: i8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::same(inset))
+}
+
+fn nav_width(ui: &egui::Ui, style: NavStyle) -> f32 {
+    match style {
+        NavStyle::Rail { .. } => ui.available_width(),
+        NavStyle::Bottom { width } => width,
+    }
+}
+
 fn nav_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -257,10 +266,7 @@ fn nav_button(
     style: NavStyle,
     active: bool,
 ) -> egui::Response {
-    let width = match style {
-        NavStyle::Rail { .. } => ui.available_width(),
-        NavStyle::Bottom { width } => width,
-    };
+    let width = nav_width(ui, style);
     let mut button = egui::Button::new("").frame_when_inactive(active);
     if active {
         button = button.fill(ui.visuals().selection.bg_fill);
@@ -269,49 +275,61 @@ fn nav_button(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), active, label)
     });
-    let painter = ui.painter();
-    let center = response.rect.center();
+
     let color = if active {
         ui.visuals().hyperlink_color
     } else {
         ui.style().interact(&response).fg_stroke.color
     };
+    paint_navigation(ui, &response, style, (icon, label), color);
+    if active {
+        paint_active_marker(ui, response.rect, style);
+    }
+
+    response.on_hover_text(label)
+}
+
+fn paint_navigation(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    style: NavStyle,
+    (icon, label): (Icon, &str),
+    color: egui::Color32,
+) {
+    let painter = ui.painter();
+    let center = response.rect.center();
     let icon_center = match style {
         NavStyle::Rail { expanded: true } => egui::pos2(response.rect.left() + 22.0, center.y),
         NavStyle::Rail { expanded: false } => center,
         NavStyle::Bottom { .. } => center - egui::vec2(0.0, 7.0),
     };
     icon.paint(painter, icon_center, color);
+    if matches!(style, NavStyle::Rail { expanded: true }) {
+        painter.text(
+            icon_center + egui::vec2(25.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+    } else if matches!(style, NavStyle::Bottom { .. }) {
+        paint_mobile_nav_label(ui, response.rect, label, color);
+    }
+}
+
+fn paint_active_marker(ui: &egui::Ui, rect: egui::Rect, style: NavStyle) {
+    let painter = ui.painter();
+    let center = rect.center();
+    let stroke = egui::Stroke::new(3.0, ui.visuals().hyperlink_color);
     match style {
-        NavStyle::Rail { expanded: true } => {
-            painter.text(
-                icon_center + egui::vec2(25.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(14.0),
-                color,
-            );
+        NavStyle::Rail { .. } => {
+            let left = rect.left() + 1.5;
+            painter.vline(left, center.y - 8.0..=center.y + 8.0, stroke);
         }
-        NavStyle::Rail { expanded: false } => {}
-        NavStyle::Bottom { .. } => paint_mobile_nav_label(ui, response.rect, label, color),
-    }
-    if active {
-        let stroke = egui::Stroke::new(3.0, ui.visuals().hyperlink_color);
-        match style {
-            NavStyle::Rail { .. } => {
-                let left = response.rect.left() + 1.5;
-                painter.vline(left, center.y - 8.0..=center.y + 8.0, stroke);
-            }
-            NavStyle::Bottom { .. } => {
-                painter.hline(
-                    center.x - 8.0..=center.x + 8.0,
-                    response.rect.top() + 1.5,
-                    stroke,
-                );
-            }
+        NavStyle::Bottom { .. } => {
+            painter.hline(center.x - 8.0..=center.x + 8.0, rect.top() + 1.5, stroke);
         }
     }
-    response.on_hover_text(label)
 }
 
 fn paint_mobile_nav_label(ui: &egui::Ui, bounds: egui::Rect, label: &str, color: egui::Color32) {

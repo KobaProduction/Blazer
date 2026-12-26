@@ -317,6 +317,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blazer-metrics"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -558,7 +566,6 @@ dependencies = [
 name = "client-core"
 version = "0.2.0"
 dependencies = [
- "async-trait",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",

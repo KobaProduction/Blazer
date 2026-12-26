@@ -45,20 +45,7 @@ mod tests {
             .normalize(b"socks5://127.0.0.1:1080#Fixture")
             .unwrap()
             .remove(0);
-        let routing = RoutingProfile {
-            overlay: None,
-            uuid: "test".into(),
-            revision: 1,
-            input: RoutingInput {
-                anti_dpi: String::new(),
-                title: "TUN routing".into(),
-                rules: vec![RouteRule {
-                    target: RouteTarget::Cidr("198.51.100.0/24".into()),
-                    action: RouteAction::Block,
-                }],
-                dns: DnsPolicy::Automatic,
-            },
-        };
+        let routing = fixture_rules();
         let document = document(&profile, Some(&routing)).unwrap();
         let inbound = &document["inbounds"]["blazer-ingress"];
         let tun = &inbound["tun"];
@@ -72,6 +59,25 @@ mod tests {
             "127.0.0.1:1080"
         );
         assert!(inbound.get("protocol").is_none());
+        check_device(tun);
+    }
+    fn fixture_rules() -> RoutingProfile {
+        RoutingProfile {
+            overlay: None,
+            uuid: "test".into(),
+            revision: 1,
+            input: RoutingInput {
+                anti_dpi: String::new(),
+                title: "TUN routing".into(),
+                rules: vec![RouteRule {
+                    target: RouteTarget::Cidr("198.51.100.0/24".into()),
+                    action: RouteAction::Block,
+                }],
+                dns: DnsPolicy::Automatic,
+            },
+        }
+    }
+    fn check_device(tun: &serde_json::Value) {
         if cfg!(target_os = "linux") {
             assert_eq!(tun["device_name"], "blazer0");
         } else {

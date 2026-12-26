@@ -36,16 +36,7 @@ pub(super) fn parse_sections(
     amnezia_profile: bool,
 ) -> Result<ProxyProfile, ClientError> {
     let (host, port) = native_profile::endpoint(take_required(&mut peer, "endpoint")?)?;
-    let mut protocol = json!({
-        "type": "wireguard",
-        "private_key": take_required(&mut interface, "privatekey")?,
-        "public_key": take_required(&mut peer, "publickey")?,
-        "addresses": prefixes(take_required(&mut interface, "address")?)?,
-        "allowed_ips": prefixes(take_required(&mut peer, "allowedips")?)?,
-    });
-    if let Some(secret) = peer.remove("presharedkey") {
-        protocol["pre_shared_key"] = Value::from(secret);
-    }
+    let mut protocol = wireguard_protocol(&mut interface, &mut peer)?;
     let range_keepalive = keepalive(peer.remove("persistentkeepalive"), &mut protocol)?;
     copy_u16(&mut interface, "mtu", &mut protocol, "mtu")?;
     if !peer.is_empty() {
@@ -57,26 +48,35 @@ pub(super) fn parse_sections(
     let (proxy, transport) = native_profile::parse(json!({"protocol": protocol}), dns)?;
     make_profile(
         "",
-        &host,
-        port,
+        (&host, port),
         ProxyProtocol::Native(proxy),
         transport,
         ProxySecurity::None,
     )
 }
-
+fn wireguard_protocol(
+    interface: &mut Section<'_>,
+    peer: &mut Section<'_>,
+) -> Result<Value, ClientError> {
+    let mut protocol = json!({
+        "type": "wireguard",
+        "private_key": take_required(interface, "privatekey")?,
+        "public_key": take_required(peer, "publickey")?,
+        "addresses": prefixes(take_required(interface, "address")?)?,
+        "allowed_ips": prefixes(take_required(peer, "allowedips")?)?,
+    });
+    if let Some(secret) = peer.remove("presharedkey") {
+        protocol["pre_shared_key"] = Value::from(secret);
+    }
+    Ok(protocol)
+}
 pub(super) fn sections(text: &str) -> Result<(Section<'_>, Section<'_>), ClientError> {
     let mut interface = Section::new();
     let mut peer = Section::new();
     let mut seen_peer = false;
     let mut current = &mut interface;
     let mut remaining = MAX_SUBSCRIPTION_BYTES;
-    for line in text
-        .lines()
-        .map(clean_line)
-        .filter(|line| !line.is_empty())
-        .skip(1)
-    {
+    for line in section_lines(text) {
         if line.starts_with('[') {
             if seen_peer || !line.eq_ignore_ascii_case("[peer]") {
                 return Err(ClientError::UnsupportedFeature);
@@ -85,23 +85,36 @@ pub(super) fn sections(text: &str) -> Result<(Section<'_>, Section<'_>), ClientE
             current = &mut peer;
             continue;
         }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or(ClientError::InvalidSubscription)?;
-        let key = key.trim();
-        remaining = remaining
-            .checked_sub(key.len() + size_of::<(String, &str)>())
-            .ok_or(ClientError::PayloadTooLarge)?;
-        if current
-            .insert(key.to_ascii_lowercase(), value.trim())
-            .is_some()
-        {
-            return Err(ClientError::InvalidSubscription);
-        }
+        remaining = insert_entry(current, line, remaining)?;
     }
     Ok((interface, peer))
 }
-
+fn section_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(clean_line)
+        .filter(|line| !line.is_empty())
+        .skip(1)
+}
+fn insert_entry<'a>(
+    current: &mut Section<'a>,
+    line: &'a str,
+    remaining: usize,
+) -> Result<usize, ClientError> {
+    let (key, value) = line
+        .split_once('=')
+        .ok_or(ClientError::InvalidSubscription)?;
+    let key = key.trim();
+    let remaining = remaining
+        .checked_sub(key.len() + size_of::<(String, &str)>())
+        .ok_or(ClientError::PayloadTooLarge)?;
+    if current
+        .insert(key.to_ascii_lowercase(), value.trim())
+        .is_some()
+    {
+        return Err(ClientError::InvalidSubscription);
+    }
+    Ok(remaining)
+}
 fn clean_line(line: &str) -> &str {
     line.split(['#', ';']).next().unwrap_or_default().trim()
 }
@@ -231,17 +244,7 @@ fn amnezia_field(key: &str, value: &str) -> Result<Value, ClientError> {
         "jc" | "jmin" | "jmax" | "s1" | "s2" | "s3" | "s4" => {
             Value::from(value.parse::<u16>().map_err(invalid)?)
         }
-        "h1"
-        | "h2"
-        | "h3"
-        | "h4"
-        | "content_padding_addition"
-        | "rekey_after_time"
-        | "rekey_timeout"
-        | "reject_after_time"
-        | "keepalive_timeout"
-        | "max_handshake_attempts"
-        | "persistent_keepalive_interval" => parse_range(value)?,
+        key if range_field(key) => parse_range(value)?,
         "i1" | "i2" | "i3" | "i4" | "i5" => Value::from(value),
         "header_protection_key" => header_protection_key(value)?,
         "random_trailers" | "disable_cookies" => match value.to_ascii_lowercase().as_str() {
@@ -253,7 +256,21 @@ fn amnezia_field(key: &str, value: &str) -> Result<Value, ClientError> {
     };
     Ok(field)
 }
-
+fn range_field(key: &str) -> bool {
+    matches!(
+        key,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "content_padding_addition"
+            | "rekey_after_time"
+            | "rekey_timeout"
+            | "reject_after_time"
+            | "keepalive_timeout"
+            | "max_handshake_attempts"
+            | "persistent_keepalive_interval"
+    )
+}
 fn header_protection_key(value: &str) -> Result<Value, ClientError> {
     let mut decoded = zeroize::Zeroizing::new([0_u8; 33]);
     if STANDARD.decode_slice(value, &mut decoded[..]).ok() != Some(32) {

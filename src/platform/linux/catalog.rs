@@ -53,10 +53,7 @@ impl LinuxCatalogProtection {
         let service = SecretService::connect(EncryptionType::Dh)
             .await
             .map_err(|_| unavailable)?;
-        let attributes = HashMap::from([
-            ("application", "com.kobaproduction.blazer"),
-            ("catalog", self.identity.as_str()),
-        ]);
+        let attributes = self.attributes();
         let matches = service
             .search_items(attributes.clone())
             .await
@@ -65,18 +62,25 @@ impl LinuxCatalogProtection {
             return Err(unavailable);
         }
         match matches.unlocked.as_slice() {
-            [item] => {
-                let secret = Zeroizing::new(item.get_secret().await.map_err(|_| unavailable)?);
-                let key = secret
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ClientError::StorageCorrupt)?;
-                Ok(Zeroizing::new(key))
-            }
+            [item] => decode_key(item.get_secret().await.map_err(|_| unavailable)?),
             [] if create => create_key(&service, attributes).await,
             _ => Err(unavailable),
         }
     }
+    fn attributes(&self) -> HashMap<&str, &str> {
+        HashMap::from([
+            ("application", "com.kobaproduction.blazer"),
+            ("catalog", self.identity.as_str()),
+        ])
+    }
+}
+fn decode_key(secret: Vec<u8>) -> Result<CatalogKey, ClientError> {
+    let secret = Zeroizing::new(secret);
+    let key = secret
+        .as_slice()
+        .try_into()
+        .map_err(|_| ClientError::StorageCorrupt)?;
+    Ok(Zeroizing::new(key))
 }
 
 impl CatalogProtection for LinuxCatalogProtection {
@@ -95,14 +99,7 @@ async fn create_key(
     attributes: HashMap<&str, &str>,
 ) -> Result<CatalogKey, ClientError> {
     let unavailable = ClientError::StorageUnavailable;
-    let collection = service
-        .get_default_collection()
-        .await
-        .map_err(|_| unavailable)?;
-    collection
-        .ensure_unlocked()
-        .await
-        .map_err(|_| unavailable)?;
+    let collection = unlocked_collection(service).await?;
     let mut key = Zeroizing::new([0; KEY_BYTES]);
     getrandom::fill(key.as_mut()).map_err(|_| unavailable)?;
     collection
@@ -117,7 +114,20 @@ async fn create_key(
         .map_err(|_| unavailable)?;
     Ok(key)
 }
-
+async fn unlocked_collection<'a>(
+    service: &'a SecretService<'_>,
+) -> Result<secret_service::Collection<'a>, ClientError> {
+    let unavailable = ClientError::StorageUnavailable;
+    let collection = service
+        .get_default_collection()
+        .await
+        .map_err(|_| unavailable)?;
+    collection
+        .ensure_unlocked()
+        .await
+        .map_err(|_| unavailable)?;
+    Ok(collection)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

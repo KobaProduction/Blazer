@@ -120,11 +120,7 @@ impl Instruments {
         Self {
             tracer: providers.tracer.tracer(SCOPE),
             logger: providers.logger.logger(SCOPE),
-            events: meter
-                .u64_counter("blazer.client.events")
-                .with_description("Network client lifecycle and operation events")
-                .with_unit("{event}")
-                .build(),
+            events: event_counter(&meter),
             duration: meter
                 .f64_histogram("blazer.client.operation.duration")
                 .with_description("Time to complete a client operation")
@@ -154,6 +150,10 @@ impl Instruments {
             self.dropped.add(1, &[]);
         }
 
+        self.trace(name, result, duration);
+    }
+
+    fn trace(&self, name: &'static str, result: &'static str, duration: Option<Duration>) {
         let now = SystemTime::now();
         let start = duration
             .and_then(|elapsed| now.checked_sub(elapsed))
@@ -167,7 +167,18 @@ impl Instruments {
         if failed {
             span.set_status(Status::error("operation failed"));
         }
-        let context = span.span_context();
+        self.log(name, result, now, span.span_context());
+        span.end_with_timestamp(now);
+    }
+
+    fn log(
+        &self,
+        name: &'static str,
+        result: &'static str,
+        now: SystemTime,
+        context: &opentelemetry::trace::SpanContext,
+    ) {
+        let failed = matches!(result, "failed" | "settings_failed");
         let mut log = self.logger.create_log_record();
         log.set_event_name(name);
         log.set_timestamp(now);
@@ -186,31 +197,50 @@ impl Instruments {
             );
         }
         self.logger.emit(log);
-        span.end_with_timestamp(now);
     }
 }
 
-fn attributes(event: ClientEventKind) -> (&'static str, &'static str) {
-    match event {
-        ClientEventKind::Started => ("client.lifecycle", "started"),
-        ClientEventKind::SubscriptionUpdated => ("client.subscription", "updated"),
-        ClientEventKind::SubscriptionFallbackUsed => ("client.subscription", "fallback_used"),
-        ClientEventKind::SubscriptionFailed(_) => ("client.subscription", "failed"),
-        ClientEventKind::SubscriptionSettingsSaved => ("client.subscription", "settings_saved"),
-        ClientEventKind::SubscriptionSettingsFailed(_) => {
-            ("client.subscription", "settings_failed")
+fn event_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
+    meter
+        .u64_counter("blazer.client.events")
+        .with_description("Network client lifecycle and operation events")
+        .with_unit("{event}")
+        .build()
+}
+
+macro_rules! event_attributes {
+    ($($operation:literal { $($pattern:pat => $result:literal),+ $(,)? }),+ $(,)?) => {
+        fn attributes(event: ClientEventKind) -> (&'static str, &'static str) {
+            match event {
+                $($($pattern => ($operation, $result),)+)+
+            }
         }
-        ClientEventKind::SubscriptionRemoved => ("client.subscription", "removed"),
-        ClientEventKind::ProfilesImported => ("client.profile", "imported"),
-        ClientEventKind::ProfileUpdated => ("client.profile", "updated"),
-        ClientEventKind::ProfileSelected => ("client.profile", "selected"),
-        ClientEventKind::ProfileRemoved => ("client.profile", "removed"),
-        ClientEventKind::ConnectionStarting => ("client.connection", "starting"),
-        ClientEventKind::Connected(_) => ("client.connection", "connected"),
-        ClientEventKind::Disconnected => ("client.connection", "disconnected"),
-        ClientEventKind::SettingsSaved => ("client.settings", "saved"),
-        ClientEventKind::Failed(_) => ("client.operation", "failed"),
-    }
+    };
+}
+
+event_attributes! {
+    "client.lifecycle" { ClientEventKind::Started => "started" },
+    "client.subscription" {
+        ClientEventKind::SubscriptionUpdated => "updated",
+        ClientEventKind::SubscriptionFallbackUsed => "fallback_used",
+        ClientEventKind::SubscriptionFailed(_) => "failed",
+        ClientEventKind::SubscriptionSettingsSaved => "settings_saved",
+        ClientEventKind::SubscriptionSettingsFailed(_) => "settings_failed",
+        ClientEventKind::SubscriptionRemoved => "removed",
+    },
+    "client.profile" {
+        ClientEventKind::ProfilesImported => "imported",
+        ClientEventKind::ProfileUpdated => "updated",
+        ClientEventKind::ProfileSelected => "selected",
+        ClientEventKind::ProfileRemoved => "removed",
+    },
+    "client.connection" {
+        ClientEventKind::ConnectionStarting => "starting",
+        ClientEventKind::Connected(_) => "connected",
+        ClientEventKind::Disconnected => "disconnected",
+    },
+    "client.settings" { ClientEventKind::SettingsSaved => "saved" },
+    "client.operation" { ClientEventKind::Failed(_) => "failed" },
 }
 
 #[cfg(test)]

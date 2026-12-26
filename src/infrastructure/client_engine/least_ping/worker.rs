@@ -50,16 +50,7 @@ async fn run(
     ready: SyncSender<Result<(), ClientError>>,
 ) -> Result<(), ClientError> {
     let mut observer = Observer::new(prepared, control)?;
-    let readiness = tokio::time::timeout(Duration::from_secs(2), observer.control.ready())
-        .await
-        .unwrap_or(Err(ClientError::EngineReadiness));
-    let _ = ready.send(readiness);
-    readiness?;
-    if let Some(activation) = observer.prepared.activation.take() {
-        activation.await.map_err(|_| ClientError::EngineStopped)?;
-        // A live selector may have retained a choice from a previous graph.
-        observer.selected.clear();
-    }
+    observer.activate(ready).await?;
     let observatory = observer
         .prepared
         .graph
@@ -71,60 +62,80 @@ async fn run(
     loop {
         if concurrent {
             observer.concurrent_round().await?;
+            tokio::time::sleep(interval).await;
         } else {
             observer.serial_round(interval).await?;
         }
-        if concurrent {
-            tokio::time::sleep(interval).await;
-        }
     }
 }
-
-impl Observer {
-    fn new(prepared: Prepared, control: Arc<dyn SelectorControl>) -> Result<Self, ClientError> {
-        let probes = prepared
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                let client = if let Some(address) = endpoint.address {
-                    let proxy = reqwest::Proxy::all(format!(
-                        "socks5h://observer:{}@{}",
-                        prepared.secret.expose(),
-                        address
-                    ))
-                    .map_err(|_| ClientError::EngineStart)?;
-                    Some(
-                        probe_builder()?
-                            .http1_only()
-                            .pool_max_idle_per_host(0)
-                            .proxy(proxy)
-                            .timeout(Duration::from_secs(5))
-                            .build()
-                            .map_err(|_| ClientError::EngineStart)?,
-                    )
-                } else {
-                    None
-                };
-                Ok(Probe {
-                    tag: endpoint.tag.clone(),
-                    member: endpoint.member.clone(),
-                    client,
-                })
+fn proxy_client(
+    address: std::net::SocketAddr,
+    secret: &str,
+) -> Result<reqwest::Client, ClientError> {
+    let proxy = reqwest::Proxy::all(format!("socks5h://observer:{}@{}", secret, address))
+        .map_err(|_| ClientError::EngineStart)?;
+    probe_builder()?
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .proxy(proxy)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| ClientError::EngineStart)
+}
+fn build_probes(prepared: &Prepared) -> Result<Vec<Probe>, ClientError> {
+    prepared
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            let client = endpoint
+                .address
+                .map(|addr| proxy_client(addr, prepared.secret.expose()))
+                .transpose()?;
+            Ok(Probe {
+                tag: endpoint.tag.clone(),
+                member: endpoint.member.clone(),
+                client,
             })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        let mut selected = HashMap::new();
-        for (index, group) in prepared.graph.groups.iter().enumerate() {
-            if matches!(group.strategy, GraphStrategy::LeastPing { .. }) {
-                let target = select_least_ping(&prepared.graph, group, &[])?;
-                let vpn_domain::client::GraphTarget::Outbound(tag) = target else {
-                    return Err(ClientError::InvalidInput);
-                };
-                selected.insert(
-                    graph::group_name(index),
-                    graph::member_name(&prepared.graph, &tag)?,
-                );
-            }
+        })
+        .collect()
+}
+type Selection = (String, String);
+fn selections(prepared: &Prepared, reports: &[ProbeReport]) -> Result<Vec<Selection>, ClientError> {
+    let mut changes = Vec::new();
+    for (index, group) in prepared.graph.groups.iter().enumerate() {
+        if matches!(group.strategy, GraphStrategy::LeastPing { .. }) {
+            let target = select_least_ping(&prepared.graph, group, reports)?;
+            let vpn_domain::client::GraphTarget::Outbound(tag) = target else {
+                return Err(ClientError::InvalidInput);
+            };
+            changes.push((
+                graph::group_name(index),
+                graph::member_name(&prepared.graph, &tag)?,
+            ));
         }
+    }
+    Ok(changes)
+}
+impl Observer {
+    async fn activate(
+        &mut self,
+        ready: SyncSender<Result<(), ClientError>>,
+    ) -> Result<(), ClientError> {
+        let readiness = tokio::time::timeout(Duration::from_secs(2), self.control.ready())
+            .await
+            .unwrap_or(Err(ClientError::EngineReadiness));
+        let _ = ready.send(readiness);
+        readiness?;
+        if let Some(activation) = self.prepared.activation.take() {
+            activation.await.map_err(|_| ClientError::EngineStopped)?;
+            // A live selector may have retained a choice from a previous graph.
+            self.selected.clear();
+        }
+        Ok(())
+    }
+    fn new(prepared: Prepared, control: Arc<dyn SelectorControl>) -> Result<Self, ClientError> {
+        let probes = build_probes(&prepared)?;
+        let selected = selections(&prepared, &[])?.into_iter().collect();
         Ok(Self {
             prepared,
             control,
@@ -178,19 +189,7 @@ impl Observer {
 
     async fn record(&mut self, tag: &str, delay: Option<Duration>) -> Result<(), ClientError> {
         record_graph_probe(&mut self.reports, tag, delay)?;
-        let mut changes = Vec::new();
-        for (index, group) in self.prepared.graph.groups.iter().enumerate() {
-            if matches!(group.strategy, GraphStrategy::LeastPing { .. }) {
-                let target = select_least_ping(&self.prepared.graph, group, &self.reports)?;
-                let vpn_domain::client::GraphTarget::Outbound(tag) = target else {
-                    return Err(ClientError::InvalidInput);
-                };
-                changes.push((
-                    graph::group_name(index),
-                    graph::member_name(&self.prepared.graph, &tag)?,
-                ));
-            }
-        }
+        let changes = selections(&self.prepared, &self.reports)?;
         for (group, selected) in changes {
             if self.selected.get(&group) == Some(&selected) {
                 continue;

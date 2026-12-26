@@ -114,7 +114,14 @@ fn ensure_discovery(policy: &mut Value) -> bool {
     if bindings.iter().any(|rule| rule["match"] == discovery()) {
         return true;
     }
-    let profiles = &mut policy["anti_dpi_profiles"];
+    let name = voice_strategy(&mut policy["anti_dpi_profiles"]);
+    let Some(bindings) = policy["rules"].as_array_mut() else {
+        return false;
+    };
+    bindings.push(json!({"match":discovery(), "anti_dpi":name}));
+    true
+}
+fn voice_strategy(profiles: &mut Value) -> String {
     let mut name = "voice".to_owned();
     let mut index = 1;
     while let Some(profile) = profiles.get(&name) {
@@ -127,11 +134,7 @@ fn ensure_discovery(policy: &mut Value) -> bool {
     if profiles.get(&name).is_none() {
         profiles[&name] = json!({"strategy":"discord_discovery_repeat"});
     }
-    let Some(bindings) = policy["rules"].as_array_mut() else {
-        return false;
-    };
-    bindings.push(json!({"match":discovery(), "anti_dpi":name}));
-    true
+    name
 }
 
 pub(crate) fn default_policy() -> String {
@@ -167,6 +170,18 @@ mod tests {
         assert_eq!(input.rules.len(), 2);
         assert_eq!(input.rules[0], direct(json!({"protocol":"discord"})));
         assert_eq!(input.rules[1], direct(json!({"domain_suffix":DOMAINS})));
+        check_domains();
+        check_exclusions();
+        let policy: Value = serde_json::from_str(&input.anti_dpi).unwrap();
+        assert_eq!(policy["anti_dpi"], json!({"tcp":"web","udp":"quic"}));
+        assert_eq!(policy["rules"][0]["match"], discovery());
+        let voice = policy["rules"][0]["anti_dpi"].as_str().unwrap();
+        assert_eq!(
+            policy["anti_dpi_profiles"][voice]["strategy"],
+            "discord_discovery_repeat"
+        );
+    }
+    fn check_domains() {
         for name in [
             "youtube.com",
             "youtu.be",
@@ -182,6 +197,8 @@ mod tests {
         ] {
             assert!(DOMAINS.contains(&name));
         }
+    }
+    fn check_exclusions() {
         for name in [
             "google.com",
             "googleapis.com",
@@ -193,14 +210,6 @@ mod tests {
             assert!(!DOMAINS.contains(&name));
         }
         assert!(DOMAINS.windows(2).all(|pair| pair[0] < pair[1]));
-        let policy: Value = serde_json::from_str(&input.anti_dpi).unwrap();
-        assert_eq!(policy["anti_dpi"], json!({"tcp":"web","udp":"quic"}));
-        assert_eq!(policy["rules"][0]["match"], discovery());
-        let voice = policy["rules"][0]["anti_dpi"].as_str().unwrap();
-        assert_eq!(
-            policy["anti_dpi_profiles"][voice]["strategy"],
-            "discord_discovery_repeat"
-        );
     }
 
     #[test]
@@ -223,7 +232,10 @@ mod tests {
         assert_eq!(rules, [custom]);
         restored.append_to(&mut rules);
         assert_eq!(saved, rules);
-        let policy: Value = serde_json::from_str(&text).unwrap();
+        check_voice_binding(&text);
+    }
+    fn check_voice_binding(text: &str) {
+        let policy: Value = serde_json::from_str(text).unwrap();
         assert_eq!(policy["rules"].as_array().unwrap().len(), 1);
         assert_eq!(policy["rules"][0]["anti_dpi"], "voice-2");
         assert_eq!(

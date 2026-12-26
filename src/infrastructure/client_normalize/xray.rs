@@ -10,16 +10,7 @@ use super::{
 };
 
 pub(super) fn parse_outbound(outbound: &Value) -> Result<ProxyProfile, ClientError> {
-    fields(
-        outbound,
-        &["protocol", "tag", "settings", "streamSettings", "mux"],
-    )?;
-    if let Some(mux) = outbound.get("mux") {
-        fields(mux, &["enabled"])?;
-        if flag(mux, "enabled")? {
-            return Err(ClientError::UnsupportedFeature);
-        }
-    }
+    check_outbound(outbound)?;
     let kind = string(outbound, "protocol")?;
     let settings = outbound
         .get("settings")
@@ -30,9 +21,21 @@ pub(super) fn parse_outbound(outbound: &Value) -> Result<ProxyProfile, ClientErr
     let protocol = parse_protocol(kind, server)?;
     let (transport, security) = parse_stream(outbound.get("streamSettings"), host)?;
     let name = optional_str(outbound, "tag")?.unwrap_or("");
-    make_profile(name, host, port, protocol, transport, security)
+    make_profile(name, (host, port), protocol, transport, security)
 }
-
+fn check_outbound(outbound: &Value) -> Result<(), ClientError> {
+    fields(
+        outbound,
+        &["protocol", "tag", "settings", "streamSettings", "mux"],
+    )?;
+    if let Some(mux) = outbound.get("mux") {
+        fields(mux, &["enabled"])?;
+        if flag(mux, "enabled")? {
+            return Err(ClientError::UnsupportedFeature);
+        }
+    }
+    Ok(())
+}
 pub(super) fn endpoint<'a>(kind: &str, settings: &'a Value) -> Result<&'a Value, ClientError> {
     let collection = match kind {
         "vless" | "vmess" => "vnext",
@@ -73,26 +76,26 @@ fn parse_protocol(kind: &str, server: &Value) -> Result<ProxyProtocol, ClientErr
             profile_metadata(server)?;
             trojan(string(server, "password")?)
         }
-        "shadowsocks" => {
-            fields(
-                server,
-                &[
-                    "address", "port", "method", "password", "level", "email", "ota",
-                ],
-            )?;
-            profile_metadata(server)?;
-            check_empty(server, "ota", |value| value.as_bool() == Some(false))?;
-            shadowsocks(string(server, "method")?, string(server, "password")?)
-        }
+        "shadowsocks" => parse_shadowsocks(server),
         _ => Err(ClientError::UnsupportedFeature),
     }
 }
-
-fn parse_proxy(kind: &str, server: &Value) -> Result<ProxyProtocol, ClientError> {
+fn parse_shadowsocks(server: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(
+        server,
+        &[
+            "address", "port", "method", "password", "level", "email", "ota",
+        ],
+    )?;
+    profile_metadata(server)?;
+    check_empty(server, "ota", |value| value.as_bool() == Some(false))?;
+    shadowsocks(string(server, "method")?, string(server, "password")?)
+}
+fn proxy_user(server: &Value) -> Result<Option<&Value>, ClientError> {
     let user = if let Some(users) = server.get("users") {
         fields(server, &["address", "port", "users"])?;
         match users.as_array().map(Vec::as_slice) {
-            Some([]) => return proxy_auth(kind, None, None),
+            Some([]) => return Ok(None),
             Some([user]) => {
                 fields(user, &["user", "pass", "level", "email"])?;
                 user
@@ -106,6 +109,12 @@ fn parse_proxy(kind: &str, server: &Value) -> Result<ProxyProtocol, ClientError>
             &["address", "port", "user", "pass", "level", "email"],
         )?;
         server
+    };
+    Ok(Some(user))
+}
+fn parse_proxy(kind: &str, server: &Value) -> Result<ProxyProtocol, ClientError> {
+    let Some(user) = proxy_user(server)? else {
+        return proxy_auth(kind, None, None);
     };
     profile_metadata(user)?;
     proxy_auth(
@@ -125,42 +134,58 @@ fn parse_uuid_protocol(kind: &str, server: &Value) -> Result<ProxyProtocol, Clie
     profile_metadata(user)?;
     let id = string(user, "id")?;
     if kind == "vless" {
-        fields(
-            user,
-            &[
-                "address",
-                "port",
-                "id",
-                "level",
-                "email",
-                "encryption",
-                "flow",
-            ],
-        )?;
+        fields(user, VLESS_FIELDS)?;
         let encryption = optional_str(user, "encryption")?.unwrap_or("none");
         if encryption.is_empty() {
             return Err(ClientError::InvalidSubscription);
         }
         return vless(id, optional_str(user, "flow")?.unwrap_or(""), encryption);
     }
-    fields(
-        user,
-        &[
-            "address",
-            "port",
-            "id",
-            "level",
-            "email",
-            "security",
-            "alterId",
-            "experiments",
-        ],
-    )?;
+    fields(user, VMESS_FIELDS)?;
     check_empty(user, "alterId", zero)?;
     check_empty(user, "experiments", |value| value.as_str() == Some(""))?;
     vmess(id, optional_str(user, "security")?.unwrap_or("auto"))
 }
-
+const VLESS_FIELDS: &[&str] = &[
+    "address",
+    "port",
+    "id",
+    "level",
+    "email",
+    "encryption",
+    "flow",
+];
+const VMESS_FIELDS: &[&str] = &[
+    "address",
+    "port",
+    "id",
+    "level",
+    "email",
+    "security",
+    "alterId",
+    "experiments",
+];
+const STREAM_FIELDS: &[&str] = &[
+    "network",
+    "method",
+    "security",
+    "tcpSettings",
+    "rawSettings",
+    "wsSettings",
+    "xhttpSettings",
+    "splithttpSettings",
+    "tlsSettings",
+    "realitySettings",
+];
+const REALITY_FIELDS: &[&str] = &[
+    "serverName",
+    "fingerprint",
+    "publicKey",
+    "password",
+    "shortId",
+    "show",
+    "spiderX",
+];
 fn parse_stream(
     stream: Option<&Value>,
     host: &str,
@@ -168,21 +193,7 @@ fn parse_stream(
     let Some(stream) = stream else {
         return Ok((ProxyTransport::Tcp, ProxySecurity::None));
     };
-    fields(
-        stream,
-        &[
-            "network",
-            "method",
-            "security",
-            "tcpSettings",
-            "rawSettings",
-            "wsSettings",
-            "xhttpSettings",
-            "splithttpSettings",
-            "tlsSettings",
-            "realitySettings",
-        ],
-    )?;
+    fields(stream, STREAM_FIELDS)?;
     let network = only_one(
         optional_str(stream, "network")?,
         optional_str(stream, "method")?,
@@ -206,18 +217,18 @@ fn parse_transport(stream: &Value, network: &str) -> Result<ProxyTransport, Clie
         return Err(ClientError::UnsupportedFeature);
     }
     match network {
-        "tcp" | "raw" | "" => {
-            check_empty(stream, "wsSettings", |_| false)?;
-            if let Some(tcp) = tcp {
-                plain_tcp(tcp)?;
-            }
-            Ok(ProxyTransport::Tcp)
-        }
+        "tcp" | "raw" | "" => tcp_transport(stream, tcp),
         "ws" | "websocket" if tcp.is_none() => parse_ws(stream.get("wsSettings")),
         _ => Err(ClientError::UnsupportedFeature),
     }
 }
-
+fn tcp_transport(stream: &Value, tcp: Option<&Value>) -> Result<ProxyTransport, ClientError> {
+    check_empty(stream, "wsSettings", |_| false)?;
+    if let Some(tcp) = tcp {
+        plain_tcp(tcp)?;
+    }
+    Ok(ProxyTransport::Tcp)
+}
 pub(super) fn uses_xhttp(outbound: &Value) -> bool {
     let Some(stream) = outbound.get("streamSettings") else {
         return false;
@@ -301,18 +312,7 @@ fn parse_tls(value: Option<&Value>, host: &str) -> Result<ProxySecurity, ClientE
 }
 
 fn parse_reality(value: &Value) -> Result<ProxySecurity, ClientError> {
-    fields(
-        value,
-        &[
-            "serverName",
-            "fingerprint",
-            "publicKey",
-            "password",
-            "shortId",
-            "show",
-            "spiderX",
-        ],
-    )?;
+    fields(value, REALITY_FIELDS)?;
     check_empty(value, "show", |option| option.as_bool() == Some(false))?;
     check_empty(value, "spiderX", |option| option.as_str() == Some(""))?;
     let key = only_one(

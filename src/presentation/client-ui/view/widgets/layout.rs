@@ -101,12 +101,7 @@ mod tests {
     fn vertical_scroll_reserves_width_and_paints_at_the_right_edge_on_overflow() {
         for width in [360.0, 760.0, 980.0] {
             let layout = ViewportLayout::from_width(width);
-            let context = egui::Context::default();
-            let bar_color = egui::Color32::from_rgb(111, 222, 99);
-            context.all_styles_mut(|style| {
-                style.animation_time = 0.0;
-                style.visuals.widgets.inactive.bg_fill = bar_color;
-            });
+            let (context, bar_color) = scroll_context();
             // Check the width on transition frames too, then inspect the settled scrollbar.
             for (height, check_bar) in [
                 (80.0, true),
@@ -115,45 +110,74 @@ mod tests {
                 (80.0, false),
                 (80.0, true),
             ] {
-                let mut output = context.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(width, 260.0),
-                        )),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        let right_edge = ui.available_rect_before_wrap().right();
-                        let content_edge = right_edge - f32::from(layout.content_inset());
-                        layout.scroll_frame().show(ui, |ui| {
-                            layout.scroll_header(ui, |ui| {
-                                assert_eq!(ui.available_rect_before_wrap().right(), content_edge);
-                                ui.label("Servers");
-                            });
-                            layout.vertical_scroll(ui, "test-scroll", |ui| {
-                                assert_eq!(ui.available_rect_before_wrap().right(), content_edge);
-                                ui.allocate_space(egui::vec2(ui.available_width(), height));
-                            });
-                        });
-                    },
-                );
-                output.textures_delta.clear();
-                if !check_bar {
-                    continue;
-                }
-                let scrollbar = output.shapes.iter().find_map(|paint| match &paint.shape {
-                    egui::Shape::Rect(rect) if rect.fill == bar_color.gamma_multiply(0.7) => {
-                        Some(rect.rect)
-                    }
-                    _ => None,
-                });
-                assert_eq!(scrollbar.is_some(), height > 260.0);
-                if let Some(bar) = scrollbar {
-                    assert_eq!(bar.right(), width);
-                    assert_eq!(bar.width(), f32::from(super::SCROLLBAR_WIDTH));
+                let output = scroll_frame(&context, layout, width, height);
+                if check_bar {
+                    assert_scrollbar(&output, bar_color, width, height);
                 }
             }
+        }
+    }
+    fn scroll_context() -> (egui::Context, egui::Color32) {
+        let context = egui::Context::default();
+        let bar_color = egui::Color32::from_rgb(111, 222, 99);
+        context.all_styles_mut(|style| {
+            style.animation_time = 0.0;
+            style.visuals.widgets.inactive.bg_fill = bar_color;
+        });
+        (context, bar_color)
+    }
+
+    fn scroll_frame(
+        context: &egui::Context,
+        layout: ViewportLayout,
+        width: f32,
+        height: f32,
+    ) -> egui::FullOutput {
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 260.0),
+                )),
+                ..Default::default()
+            },
+            |ui| scroll_content(ui, layout, height),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn scroll_content(ui: &mut egui::Ui, layout: ViewportLayout, height: f32) {
+        let right_edge = ui.available_rect_before_wrap().right();
+        let content_edge = right_edge - f32::from(layout.content_inset());
+        layout.scroll_frame().show(ui, |ui| {
+            layout.scroll_header(ui, |ui| {
+                assert_eq!(ui.available_rect_before_wrap().right(), content_edge);
+                ui.label("Servers");
+            });
+            layout.vertical_scroll(ui, "test-scroll", |ui| {
+                assert_eq!(ui.available_rect_before_wrap().right(), content_edge);
+                ui.allocate_space(egui::vec2(ui.available_width(), height));
+            });
+        });
+    }
+
+    fn assert_scrollbar(
+        output: &egui::FullOutput,
+        bar_color: egui::Color32,
+        width: f32,
+        height: f32,
+    ) {
+        let scrollbar = output.shapes.iter().find_map(|paint| match &paint.shape {
+            egui::Shape::Rect(rect) if rect.fill == bar_color.gamma_multiply(0.7) => {
+                Some(rect.rect)
+            }
+            _ => None,
+        });
+        assert_eq!(scrollbar.is_some(), height > 260.0);
+        if let Some(bar) = scrollbar {
+            assert_eq!(bar.right(), width);
+            assert_eq!(bar.width(), f32::from(super::SCROLLBAR_WIDTH));
         }
     }
 }

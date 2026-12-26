@@ -82,11 +82,25 @@ impl Drop for TempData {
 
 #[test]
 fn status_reports_unavailable_without_contacting_a_disabled_otel_endpoint() {
-    let data = TempData::new();
     let listener = TcpListener::bind("127.0.0.1:0").expect("local test listener");
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
+    let stdout = status_with_otel_endpoint(&listener);
+    assert!(stdout.contains("engine=unavailable"));
+    assert!(stdout.contains("connect_enabled=false"));
+    assert!(stdout.contains("telemetry_export=not_configured"));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("no exporter should connect")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+fn status_with_otel_endpoint(listener: &TcpListener) -> String {
+    let data = TempData::new();
     let endpoint = format!(
         "http://{}",
         listener.local_addr().expect("listener address")
@@ -105,17 +119,7 @@ fn status_reports_unavailable_without_contacting_a_disabled_otel_endpoint() {
         .output()
         .expect("headless process starts");
     assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 status output");
-    assert!(stdout.contains("engine=unavailable"));
-    assert!(stdout.contains("connect_enabled=false"));
-    assert!(stdout.contains("telemetry_export=not_configured"));
-    assert_eq!(
-        listener
-            .accept()
-            .expect_err("no exporter should connect")
-            .kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    String::from_utf8(output.stdout).expect("UTF-8 status output")
 }
 
 #[cfg(windows)]
@@ -123,6 +127,20 @@ fn status_reports_unavailable_without_contacting_a_disabled_otel_endpoint() {
 fn stdin_import_persists_profiles_without_echoing_credentials() {
     let data = TempData::new();
     let fixture = b"socks5://fixture-user:fixture-password@127.0.0.1:1234#Fixture\n";
+    let output = import_fixture(&data, fixture);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "import=ok");
+    let persisted = fs::read(data.0.join("catalog.sealed")).expect("sealed catalog");
+    assert!(persisted.starts_with(b"VPNC01\0"));
+    let password = b"fixture-password";
+    assert!(
+        !persisted
+            .windows(password.len())
+            .any(|value| value == password)
+    );
+}
+
+fn import_fixture(data: &TempData, fixture: &[u8]) -> std::process::Output {
     let mut child = data
         .command()
         .arg("import")
@@ -137,17 +155,7 @@ fn stdin_import_persists_profiles_without_echoing_credentials() {
         .expect("piped stdin")
         .write_all(fixture)
         .expect("write synthetic profile");
-    let output = child.wait_with_output().expect("headless import exits");
-    assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "import=ok");
-    let persisted = fs::read(data.0.join("catalog.sealed")).expect("sealed catalog");
-    assert!(persisted.starts_with(b"VPNC01\0"));
-    let password = b"fixture-password";
-    assert!(
-        !persisted
-            .windows(password.len())
-            .any(|value| value == password)
-    );
+    child.wait_with_output().expect("headless import exits")
 }
 
 #[test]
@@ -164,6 +172,35 @@ fn unsupported_command_is_not_silently_successful() {
 fn headless_catalog_reports_failed_proxy_probes_and_persists_profile_changes() {
     let data = TempData::new();
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listed = import_probe_profiles(&data, &target);
+    let first = profile_id(&listed, "\"First\"");
+    let second = profile_id(&listed, "\"Second\"");
+    target.set_nonblocking(true).unwrap();
+    assert_failed_probes(&data, first, second);
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    data.run(&["profile", "select", second], None);
+    assert!(
+        data.run(&["profiles"], None)
+            .contains(&format!("selected_profile_uuid={second}"))
+    );
+    data.run(&["profile", "remove", first], None);
+    assert!(!data.run(&["profiles"], None).contains(first));
+    assert_settings_persist(&data);
+}
+
+fn assert_settings_persist(data: &TempData) {
+    data.run(&["language", "en"], None);
+    data.run(&["mode", "proxy"], None);
+    data.run(&["local-proxy-port", "32108"], None);
+    let settings = data.run(&["settings"], None);
+    assert!(settings.contains("language=en") && settings.contains("mode=proxy"));
+    assert!(settings.contains("local_proxy_port=32108"));
+}
+
+fn import_probe_profiles(data: &TempData, target: &TcpListener) -> String {
     let fixture = format!(
         "socks5://fixture-user:fixture-password@{}#First\nsocks5://127.0.0.1:1#Second",
         target.local_addr().unwrap(),
@@ -174,18 +211,20 @@ fn headless_catalog_reports_failed_proxy_probes_and_persists_profile_changes() {
     );
     let listed = data.run(&["profiles"], None);
     assert!(!listed.contains("fixture-password"));
-    let names = |name: &str| {
-        listed
-            .lines()
-            .find(|line| line.ends_with(name))
-            .and_then(|line| line.split_whitespace().next())
-            .unwrap()
-            .strip_prefix("profile=")
-            .unwrap()
-    };
-    let first = names("\"First\"");
-    let second = names("\"Second\"");
-    target.set_nonblocking(true).unwrap();
+    listed
+}
+
+fn profile_id<'a>(listed: &'a str, name: &str) -> &'a str {
+    listed
+        .lines()
+        .find(|line| line.ends_with(name))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap()
+        .strip_prefix("profile=")
+        .unwrap()
+}
+
+fn assert_failed_probes(data: &TempData, first: &str, second: &str) {
     let single = data
         .command()
         .args(["profile", "test", first])
@@ -198,23 +237,6 @@ fn headless_catalog_reports_failed_proxy_probes_and_persists_profile_changes() {
     for id in [first, second] {
         assert!(batch.contains(&format!("profile={id} probe=failed error=EngineNotFound")));
     }
-    assert_eq!(
-        target.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    data.run(&["profile", "select", second], None);
-    assert!(
-        data.run(&["profiles"], None)
-            .contains(&format!("selected_profile_uuid={second}"))
-    );
-    data.run(&["profile", "remove", first], None);
-    assert!(!data.run(&["profiles"], None).contains(first));
-    data.run(&["language", "en"], None);
-    data.run(&["mode", "proxy"], None);
-    data.run(&["local-proxy-port", "32108"], None);
-    let settings = data.run(&["settings"], None);
-    assert!(settings.contains("language=en") && settings.contains("mode=proxy"));
-    assert!(settings.contains("local_proxy_port=32108"));
 }
 
 #[cfg(windows)]
@@ -222,19 +244,8 @@ fn headless_catalog_reports_failed_proxy_probes_and_persists_profile_changes() {
 fn headless_subscription_renames_without_fetching_or_exposing_the_url() {
     let data = TempData::new();
     let source = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!(
-        "http://{}/subscription?key=fixture-secret",
-        source.local_addr().unwrap()
-    );
-    add_subscription_fixture(&data, &source, &url);
-    let listed = data.run(&["subscriptions"], None);
-    assert!(!listed.contains("fixture-secret"));
-    let uuid = listed
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .strip_prefix("subscription=")
-        .unwrap();
+    let uuid = create_subscription(&data, &source);
+    let uuid = uuid.as_str();
     source.set_nonblocking(true).unwrap();
     data.run(&["subscription", "rename", uuid, "After"], None);
     let renamed = data.run(&["subscriptions"], None);
@@ -250,47 +261,76 @@ fn headless_subscription_renames_without_fetching_or_exposing_the_url() {
     assert!(data.run(&["profiles"], None).is_empty());
 }
 
+fn create_subscription(data: &TempData, source: &TcpListener) -> String {
+    let url = format!(
+        "http://{}/subscription?key=fixture-secret",
+        source.local_addr().unwrap()
+    );
+    add_subscription_fixture(data, source, &url);
+    let listed = data.run(&["subscriptions"], None);
+    assert!(!listed.contains("fixture-secret"));
+    listed
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .strip_prefix("subscription=")
+        .unwrap()
+        .to_owned()
+}
+
 #[cfg(windows)]
 fn add_subscription_fixture(data: &TempData, source: &TcpListener, url: &str) {
     source.set_nonblocking(true).unwrap();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let socket = loop {
-                match source.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < limit =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("subscription fixture could not accept: {error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut request = BufReader::new(socket);
-            let mut line = String::new();
-            request.read_line(&mut line).unwrap();
-            assert!(line.starts_with("GET /subscription?key=fixture-secret "));
-            loop {
-                line.clear();
-                assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let body = "socks5://127.0.0.1:1080#Fixture\n";
-            write!(
-                request.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        });
+        scope.spawn(|| serve_subscription(source));
         data.run(&["subscription", "add", "Before"], Some(url.as_bytes()));
     });
+}
+
+fn accept_subscription(source: &TcpListener) -> std::net::TcpStream {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let socket = loop {
+        match source.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < limit =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("subscription fixture could not accept: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    socket
+}
+
+fn serve_subscription(source: &TcpListener) {
+    let socket = accept_subscription(source);
+    let mut request = BufReader::new(socket);
+    let mut line = String::new();
+    request.read_line(&mut line).unwrap();
+    assert!(line.starts_with("GET /subscription?key=fixture-secret "));
+    read_headers(&mut request);
+    let body = "socks5://127.0.0.1:1080#Fixture\n";
+    write!(
+        request.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn read_headers(request: &mut impl BufRead) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
 }

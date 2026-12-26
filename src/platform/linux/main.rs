@@ -23,6 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if argument == "--cli" || args.next().is_some() {
         return Err(USAGE.into());
     }
+    handle_argument(&argument)
+}
+#[cfg(target_os = "linux")]
+fn handle_argument(argument: &std::ffi::OsStr) -> Result<(), Box<dyn std::error::Error>> {
     match argument.to_str() {
         Some("-V" | "--version") => {
             println!("{}", updates::version_line()?);

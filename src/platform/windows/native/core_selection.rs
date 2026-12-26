@@ -28,6 +28,11 @@ pub(super) fn controls(
         bundled_channel,
         context: context.clone(),
     });
+    Some(channel_controls(selector, bundled_version))
+}
+
+fn channel_controls(selector: Arc<Selector>, bundled_version: &str) -> ProxyCoreSelection {
+    let bundled_channel = selector.bundled_channel;
     let version = |channel| {
         if channel == bundled_channel {
             Some(bundled_version.to_owned())
@@ -36,18 +41,21 @@ pub(super) fn controls(
         }
     };
     let status = Arc::clone(&selector);
-    Some(ProxyCoreSelection {
+    ProxyCoreSelection {
         stable: version(ReleaseChannel::Stable),
         nightly: version(ReleaseChannel::Nightly),
         select: Arc::new(move |channel| selector.select(channel)),
-        status: Arc::new(move || {
-            status
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        }),
-    })
+        status: Arc::new(move || status.snapshot()),
+    }
+}
+
+impl Selector {
+    fn snapshot(&self) -> CoreSelectionStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 fn initial_status(data: &Path, bundled: ReleaseChannel) -> CoreSelectionStatus {
@@ -74,6 +82,10 @@ impl Selector {
         drop(status);
         self.context.request_repaint();
 
+        self.start_selection(channel);
+    }
+
+    fn start_selection(self: &Arc<Self>, channel: ReleaseChannel) {
         let selector = Arc::clone(self);
         let job = std::thread::Builder::new()
             .name("blazer-core-selection".into())

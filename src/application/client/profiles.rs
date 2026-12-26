@@ -18,13 +18,7 @@ impl ClientApplication {
         if let Some(title) = title {
             Subscription::validate_title(title)?;
         }
-        let [mut profile]: [ProxyProfile; 1] = self
-            .normalize_profiles(input)?
-            .try_into()
-            .map_err(|_| ClientError::InvalidSubscription)?;
-        self.services
-            .engine
-            .validate_network(std::slice::from_ref(&profile), None, cancel)?;
+        let mut profile = self.parse_manual_profile(input, cancel)?;
         profile.profile_uuid = profile_uuid.to_owned();
         if let Some(title) = title {
             profile.name = title.to_owned();
@@ -35,6 +29,21 @@ impl ClientApplication {
         self.commit(candidate)?;
         self.profile_latencies.remove(profile_uuid);
         Ok(())
+    }
+
+    fn parse_manual_profile(
+        &self,
+        input: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<ProxyProfile, ClientError> {
+        let [profile]: [ProxyProfile; 1] = self
+            .normalize_profiles(input)?
+            .try_into()
+            .map_err(|_| ClientError::InvalidSubscription)?;
+        self.services
+            .engine
+            .validate_network(std::slice::from_ref(&profile), None, cancel)?;
+        Ok(profile)
     }
 
     pub fn rename_profile(
@@ -148,20 +157,18 @@ impl ClientApplication {
         self.commit(candidate)
     }
 
-    pub fn remove_profile(&mut self, profile_uuid: &str) -> Result<(), ClientError> {
-        if profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI {
-            return Err(ClientError::UnsupportedFeature);
-        }
-        if self.active_profile_uuid() == Some(profile_uuid) {
-            return Err(ClientError::DisconnectFirst);
-        }
-        let profile = self
-            .catalog
+    pub(super) fn catalog_profile<'a>(
+        catalog: &'a Catalog,
+        profile_uuid: &str,
+    ) -> Result<&'a CatalogProfile, ClientError> {
+        catalog
             .profiles
             .iter()
             .find(|item| item.profile.profile_uuid == profile_uuid)
-            .ok_or(ClientError::ProfileNotFound)?;
-        let mut candidate = self.catalog.clone();
+            .ok_or(ClientError::ProfileNotFound)
+    }
+
+    fn invalidate_subscription(candidate: &mut Catalog, profile: &CatalogProfile) {
         if let Some(uuid) = &profile.subscription_uuid
             && let Some(subscription) = candidate
                 .subscriptions
@@ -170,6 +177,18 @@ impl ClientApplication {
         {
             subscription.provider.cached_version = None;
         }
+    }
+
+    pub fn remove_profile(&mut self, profile_uuid: &str) -> Result<(), ClientError> {
+        if profile_uuid == vpn_domain::routing::LOCAL_ANTI_DPI {
+            return Err(ClientError::UnsupportedFeature);
+        }
+        if self.active_profile_uuid() == Some(profile_uuid) {
+            return Err(ClientError::DisconnectFirst);
+        }
+        let profile = Self::catalog_profile(&self.catalog, profile_uuid)?;
+        let mut candidate = self.catalog.clone();
+        Self::invalidate_subscription(&mut candidate, profile);
         candidate
             .profiles
             .retain(|item| item.profile.profile_uuid != profile_uuid);

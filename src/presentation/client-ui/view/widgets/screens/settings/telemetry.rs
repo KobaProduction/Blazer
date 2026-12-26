@@ -11,11 +11,7 @@ impl ViewFrame<'_> {
     pub(super) fn telemetry_settings(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         let saved = &self.snapshot.telemetry_settings;
-        let status = match (self.snapshot.telemetry_export_configured, saved.mode) {
-            (true, TelemetryMode::Default) => Key::TelemetryDeploymentConfigured,
-            (true, _) => Key::TelemetryConfigured,
-            (false, _) => Key::TelemetryDisabled,
-        };
+        let status = self.telemetry_status(saved.mode);
         ui.weak(self.tr(status));
         ui.add_space(8.0);
 
@@ -32,6 +28,13 @@ impl ViewFrame<'_> {
             draft.outcome = None;
             let intent = telemetry_update(draft);
             self.emit(intent);
+        }
+    }
+    fn telemetry_status(&self, mode: TelemetryMode) -> Key {
+        match (self.snapshot.telemetry_export_configured, mode) {
+            (true, TelemetryMode::Default) => Key::TelemetryDeploymentConfigured,
+            (true, _) => Key::TelemetryConfigured,
+            (false, _) => Key::TelemetryDisabled,
         }
     }
 }
@@ -56,39 +59,62 @@ fn telemetry_form(
     saved: &TelemetrySettingsSummary,
     draft: &mut TelemetrySettingsDraft,
 ) -> bool {
-    let tr = |key| localization::text(locale, key);
     group(ui, None, |ui| {
-        choice_row(
-            ui,
-            locale,
-            Key::TelemetryExportMode,
-            &mut draft.mode,
-            &[
-                (TelemetryMode::Disabled, Key::TelemetryDisabledMode),
-                (TelemetryMode::Manual, Key::TelemetryManualMode),
-            ],
-        );
+        export_mode(ui, locale, draft);
         if draft.mode == TelemetryMode::Manual {
-            divider(ui);
-            telemetry_endpoint(ui, locale, draft);
-            divider(ui);
-            telemetry_bearer(ui, locale, draft);
-            if saved.has_bearer_token {
-                ui.weak(tr(Key::TelemetryBearerConfigured));
-                if ui
-                    .checkbox(&mut draft.clear_bearer, tr(Key::TelemetryClearBearer))
-                    .changed()
-                    && draft.clear_bearer
-                {
-                    draft.bearer.clear();
-                }
-            }
+            manual_settings(ui, locale, draft, saved.has_bearer_token);
         } else {
             draft.bearer.clear();
             draft.clear_bearer = false;
         }
     });
 
+    save_telemetry(ui, locale, saved, draft)
+}
+
+fn export_mode(ui: &mut egui::Ui, locale: Locale, draft: &mut TelemetrySettingsDraft) {
+    choice_row(
+        ui,
+        locale,
+        Key::TelemetryExportMode,
+        &mut draft.mode,
+        &[
+            (TelemetryMode::Disabled, Key::TelemetryDisabledMode),
+            (TelemetryMode::Manual, Key::TelemetryManualMode),
+        ],
+    );
+}
+
+fn manual_settings(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    draft: &mut TelemetrySettingsDraft,
+    has_bearer: bool,
+) {
+    let tr = |key| localization::text(locale, key);
+    divider(ui);
+    telemetry_endpoint(ui, locale, draft);
+    divider(ui);
+    telemetry_bearer(ui, locale, draft);
+    if has_bearer {
+        ui.weak(tr(Key::TelemetryBearerConfigured));
+        if ui
+            .checkbox(&mut draft.clear_bearer, tr(Key::TelemetryClearBearer))
+            .changed()
+            && draft.clear_bearer
+        {
+            draft.bearer.clear();
+        }
+    }
+}
+
+fn save_telemetry(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    saved: &TelemetrySettingsSummary,
+    draft: &TelemetrySettingsDraft,
+) -> bool {
+    let tr = |key| localization::text(locale, key);
     let manual = draft.mode == TelemetryMode::Manual;
     let allowed = if manual {
         !draft.endpoint.trim().is_empty()
@@ -173,12 +199,7 @@ mod tests {
     fn bearer_field_accepts_paste_without_rendering_the_token() {
         let context = egui::Context::default();
         let mut bearer = String::new();
-        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
-            bearer_field(ui, Locale::English, &mut bearer)
-                .response
-                .request_focus();
-        });
-        output.textures_delta.clear();
+        focus_bearer(&context, &mut bearer);
 
         let sample = "sample-token";
         let mut output = context.run_ui(
@@ -195,13 +216,18 @@ mod tests {
         assert_eq!(bearer, sample);
     }
 
+    fn focus_bearer(context: &egui::Context, bearer: &mut String) {
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            bearer_field(ui, Locale::English, bearer)
+                .response
+                .request_focus();
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn bearer_replacement_clears_the_edit_and_blank_submits_keep() {
-        let mut draft = TelemetrySettingsDraft::new(&TelemetrySettingsSummary {
-            mode: TelemetryMode::Manual,
-            endpoint: Some("https://collector.example/v1/traces".to_owned()),
-            has_bearer_token: true,
-        });
+        let mut draft = manual_draft();
         draft.bearer = "sample-token".to_owned();
         assert!(matches!(
             telemetry_update(&mut draft),
@@ -212,20 +238,27 @@ mod tests {
         ));
         assert!(draft.bearer.is_empty());
         assert!(matches!(
-            telemetry_update(&mut draft),
-            Intent::SetTelemetrySettings {
-                bearer: TelemetryBearerChange::Keep,
-                ..
-            }
+            bearer_change(&mut draft),
+            TelemetryBearerChange::Keep
         ));
         draft.clear_bearer = true;
         assert!(matches!(
-            telemetry_update(&mut draft),
-            Intent::SetTelemetrySettings {
-                bearer: TelemetryBearerChange::Clear,
-                ..
-            }
+            bearer_change(&mut draft),
+            TelemetryBearerChange::Clear
         ));
         assert!(!draft.clear_bearer);
+    }
+    fn manual_draft() -> TelemetrySettingsDraft {
+        TelemetrySettingsDraft::new(&TelemetrySettingsSummary {
+            mode: TelemetryMode::Manual,
+            endpoint: Some("https://collector.example/v1/traces".to_owned()),
+            has_bearer_token: true,
+        })
+    }
+    fn bearer_change(draft: &mut TelemetrySettingsDraft) -> TelemetryBearerChange {
+        let Intent::SetTelemetrySettings { bearer, .. } = telemetry_update(draft) else {
+            panic!()
+        };
+        bearer
     }
 }

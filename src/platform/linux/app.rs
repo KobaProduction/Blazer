@@ -27,9 +27,18 @@ const APP_ID: &str = if APP_NIGHTLY {
 };
 
 pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let options = window_options();
+    eframe::run_native(
+        localization::text(Locale::Russian, Key::AppName),
+        options,
+        Box::new(move |creation| Ok(Box::new(create_view(&creation.egui_ctx, import)?))),
+    )?;
+    Ok(())
+}
+fn window_options() -> eframe::NativeOptions {
     let icon = eframe::icon_data::from_png_bytes(client_ui::BLAZER_ICON_PNG)
         .expect("Blazer window icon must be a valid PNG");
-    let options = eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_inner_size([1014.0, 880.0])
@@ -37,33 +46,26 @@ pub fn run(import: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             .with_icon(icon),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
-    };
-    eframe::run_native(
-        localization::text(Locale::Russian, Key::AppName),
-        options,
-        Box::new(move |creation| {
-            let context = &creation.egui_ctx;
-            let (controller, runtime) = open_controller(context).map_err(|error| {
-                std::io::Error::other(localization::text(Locale::Russian, error_key(error)))
-            })?;
-            let host = UiHost {
-                device_info: Some(format!("Linux ({})", std::env::consts::ARCH)),
-                app_updates: updates::controls(context),
-                ..Default::default()
-            };
-            let mut view = BlazerView::new(context, controller, host);
-            if let Some(import) = import {
-                view.prefill_import(import);
-            }
-            Ok(Box::new(NativeView {
-                view,
-                _runtime: runtime,
-            }))
-        }),
-    )?;
-    Ok(())
+    }
 }
-
+fn create_view(context: &egui::Context, import: Option<String>) -> std::io::Result<NativeView> {
+    let (controller, runtime) = open_controller(context).map_err(|error| {
+        std::io::Error::other(localization::text(Locale::Russian, error_key(error)))
+    })?;
+    let host = UiHost {
+        device_info: Some(format!("Linux ({})", std::env::consts::ARCH)),
+        app_updates: updates::controls(context),
+        ..Default::default()
+    };
+    let mut view = BlazerView::new(context, controller, host);
+    if let Some(import) = import {
+        view.prefill_import(import);
+    }
+    Ok(NativeView {
+        view,
+        _runtime: runtime,
+    })
+}
 struct NativeView {
     view: BlazerView,
     _runtime: Option<crate::runtime_socket::Server>,

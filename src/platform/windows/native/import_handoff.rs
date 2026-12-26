@@ -79,6 +79,10 @@ impl ImportHandoff {
             }
             Err(error) => return Err(error),
         };
+        Self::listen(server, session, initial).map(Some)
+    }
+
+    fn listen(server: PipeServer, session: u32, initial: WindowRequest) -> io::Result<Self> {
         let mut inbox = Pending::default();
         if matches!(&initial, WindowRequest::Import(_)) {
             inbox.requests.push_back(initial);
@@ -88,11 +92,11 @@ impl ImportHandoff {
         let worker = thread::Builder::new()
             .name("blazer-import".into())
             .spawn(move || serve(server, session, &inbox))?;
-        Ok(Some(Self {
+        Ok(Self {
             pending,
             worker: Some(worker),
             _reservation: None,
-        }))
+        })
     }
 
     pub fn attach(&self, context: &egui::Context) {
@@ -154,14 +158,19 @@ fn forward(name: &str, sid: &str, session: u32, request: &WindowRequest) -> io::
     let frame = protect(&plaintext, REQUEST)?;
     write_frame(&frame, deadline, |chunk| client.write_all(chunk, &wait))?;
     let acknowledgement = read_frame(deadline, |buffer| client.read(buffer, &wait))?;
-    if decrypt_data(&acknowledgement, Scope::User, Some(ACK))
+    verify_acknowledgement(&acknowledgement, &nonce)?;
+    check_deadline(deadline)?;
+    Ok(())
+}
+
+fn verify_acknowledgement(acknowledgement: &[u8], nonce: &[u8; NONCE_BYTES]) -> io::Result<()> {
+    if decrypt_data(acknowledgement, Scope::User, Some(ACK))
         .ok()
         .as_deref()
         != Some(nonce.as_slice())
     {
         return Err(invalid_frame());
     }
-    check_deadline(deadline)?;
     Ok(())
 }
 
@@ -214,8 +223,23 @@ fn accept(server: &PipeServer, session: u32, pending: &Mutex<Pending>) -> io::Re
     let peer = session_peer(server.client_process_id()?, session)?;
     let wait = PipeWait::until(deadline).with_peer(&peer);
     let frame = read_frame(deadline, |buffer| server.read(buffer, &wait))?;
+    let (acknowledgement, request) = decode_request(&frame)?;
+    let context = enqueue(pending, deadline, request)?;
+    let written = write_frame(&acknowledgement, deadline, |chunk| {
+        server.write_all(chunk, &wait)
+    });
+    if let Some(context) = context {
+        context.request_repaint();
+    }
+    written?;
+    // DisconnectNamedPipe would discard unread bytes. Wait for the acknowledged client to close.
+    let _ = pipe_io(deadline, || server.read(&mut [0], &wait));
+    Ok(())
+}
+
+fn decode_request(frame: &[u8]) -> io::Result<(Vec<u8>, WindowRequest)> {
     let request = Zeroizing::new(
-        decrypt_data(&frame, Scope::User, Some(REQUEST)).map_err(|_| invalid_frame())?,
+        decrypt_data(frame, Scope::User, Some(REQUEST)).map_err(|_| invalid_frame())?,
     );
     let (nonce, uri) = request
         .split_at_checked(NONCE_BYTES)
@@ -227,28 +251,24 @@ fn accept(server: &PipeServer, session: u32, pending: &Mutex<Pending>) -> io::Re
         WindowRequest::from_uri(uri).ok_or_else(invalid_frame)?
     };
     let acknowledgement = protect(nonce, ACK)?;
-    let context = {
-        let mut pending = pending.lock().unwrap();
-        check_deadline(deadline)?;
-        if pending.closed || pending.requests.len() >= MAX_PENDING {
-            return Err(io::Error::new(
-                ErrorKind::WouldBlock,
-                "import queue unavailable",
-            ));
-        }
-        pending.requests.push_back(request);
-        pending.context.clone()
-    };
-    let written = write_frame(&acknowledgement, deadline, |chunk| {
-        server.write_all(chunk, &wait)
-    });
-    if let Some(context) = context {
-        context.request_repaint();
+    Ok((acknowledgement, request))
+}
+
+fn enqueue(
+    pending: &Mutex<Pending>,
+    deadline: Instant,
+    request: WindowRequest,
+) -> io::Result<Option<egui::Context>> {
+    let mut pending = pending.lock().unwrap();
+    check_deadline(deadline)?;
+    if pending.closed || pending.requests.len() >= MAX_PENDING {
+        return Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            "import queue unavailable",
+        ));
     }
-    written?;
-    // DisconnectNamedPipe would discard unread bytes. Wait for the acknowledged client to close.
-    let _ = pipe_io(deadline, || server.read(&mut [0], &wait));
-    Ok(())
+    pending.requests.push_back(request);
+    Ok(pending.context.clone())
 }
 
 pub(super) fn protect(plaintext: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {

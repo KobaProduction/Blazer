@@ -15,10 +15,15 @@ fn execute<'local>(
 ) -> jni::errors::Result<JString<'local>> {
     let operation = operation.mutf8_chars(env)?.to_string();
     let payload = payload.mutf8_chars(env)?.to_string();
-    let result = match operation.as_str() {
+    let result = acceptance_action(&operation, payload);
+    env.new_string(result.to_string())
+}
+
+fn acceptance_action(operation: &str, payload: String) -> serde_json::Value {
+    match operation {
         "import" => submit(ClientCommand::ImportText {
             title: "Android acceptance".into(),
-            text: payload.into(),
+            text: payload,
         }),
         "profile" => replace_active(payload),
         "select_last" => select_profile(false),
@@ -27,6 +32,12 @@ fn execute<'local>(
         "probe_all" => submit(ClientCommand::ProbeProfiles {
             subscription_uuid: None,
         }),
+        _ => runtime_action(operation),
+    }
+}
+
+fn runtime_action(operation: &str) -> serde_json::Value {
+    match operation {
         "rollback" => submit(ClientCommand::RollbackRuntime),
         "revert" => submit(ClientCommand::RevertRuntime),
         "save" => submit(ClientCommand::SaveRuntime),
@@ -37,8 +48,7 @@ fn execute<'local>(
         }
         "shutdown" => shutdown(),
         _ => json!({"error": "unsupported acceptance operation"}),
-    };
-    env.new_string(result.to_string())
+    }
 }
 
 fn select_profile(first: bool) -> serde_json::Value {

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "scripts/metrics",
     "src/domain",
     "src/application",
     "src/infrastructure",
@@ -57,6 +58,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 cognitive_complexity = "forbid"
+too_many_lines = "forbid"
+too_many_arguments = "forbid"
+fn_params_excessive_bools = "forbid"
+type_complexity = "forbid"
 
 [profile.dev]
 debug = "line-tables-only"

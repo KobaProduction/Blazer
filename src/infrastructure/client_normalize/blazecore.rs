@@ -17,44 +17,25 @@ pub(super) fn recognizes(document: &Value) -> bool {
                 .any(|key| document.get(*key).is_some_and(Value::is_object))
 }
 
+const DOCUMENT_FIELDS: &[&str] = &[
+    "version",
+    "outbounds",
+    "chains",
+    "groups",
+    "inbounds",
+    "routing",
+    "dns",
+];
 pub(super) fn outbounds(document: &Value) -> Result<Map<String, Value>, ClientError> {
-    fields(
-        document,
-        &[
-            "version",
-            "outbounds",
-            "chains",
-            "groups",
-            "inbounds",
-            "routing",
-            "dns",
-        ],
-    )?;
+    fields(document, DOCUMENT_FIELDS)?;
     if document.get("version").and_then(Value::as_u64) != Some(1) {
         return Err(ClientError::UnsupportedFormat);
     }
     let mut outbounds = section(document, "outbounds")?.cloned().unwrap_or_default();
-    let declared: BTreeSet<String> = outbounds.keys().cloned().collect();
-    for name in &declared {
-        validate_name(name)?;
-    }
+    let declared = outbound_names(&outbounds)?;
     let mut targets = declared.clone();
-    if let Some(chains) = section(document, "chains")? {
-        for (name, chain) in chains {
-            insert_target(&mut targets, name)?;
-            if chain.get("chain").is_none() {
-                return Err(ClientError::InvalidSubscription);
-            }
-            let endpoint = group_endpoint(chain)?;
-            append_member(name, 0, endpoint, &declared, &mut outbounds)?;
-        }
-    }
-    if let Some(groups) = section(document, "groups")? {
-        for (name, group) in groups {
-            insert_target(&mut targets, name)?;
-            append_group(name, group, &declared, &mut outbounds)?;
-        }
-    }
+    append_chains(document, &mut targets, &declared, &mut outbounds)?;
+    append_groups(document, &mut targets, &declared, &mut outbounds)?;
     if outbounds.is_empty() {
         return Err(ClientError::InvalidSubscription);
     }
@@ -64,11 +45,48 @@ pub(super) fn outbounds(document: &Value) -> Result<Map<String, Value>, ClientEr
     validate_ingress(document, &targets)?;
     Ok(outbounds)
 }
+fn outbound_names(outbounds: &Map<String, Value>) -> Result<BTreeSet<String>, ClientError> {
+    let declared: BTreeSet<String> = outbounds.keys().cloned().collect();
+    for name in &declared {
+        validate_name(name)?;
+    }
+    Ok(declared)
+}
+fn append_chains(
+    document: &Value,
+    targets: &mut BTreeSet<String>,
+    declared: &BTreeSet<String>,
+    outbounds: &mut Map<String, Value>,
+) -> Result<(), ClientError> {
+    if let Some(chains) = section(document, "chains")? {
+        for (name, chain) in chains {
+            insert_target(targets, name)?;
+            if chain.get("chain").is_none() {
+                return Err(ClientError::InvalidSubscription);
+            }
+            let endpoint = group_endpoint(chain)?;
+            append_member(name, 0, endpoint, declared, outbounds)?;
+        }
+    }
+    Ok(())
+}
+fn append_groups(
+    document: &Value,
+    targets: &mut BTreeSet<String>,
+    declared: &BTreeSet<String>,
+    outbounds: &mut Map<String, Value>,
+) -> Result<(), ClientError> {
+    if let Some(groups) = section(document, "groups")? {
+        for (name, group) in groups {
+            insert_target(targets, name)?;
+            append_group(name, group, declared, outbounds)?;
+        }
+    }
+    Ok(())
+}
+type Section<'a> = Option<&'a Map<String, Value>>;
 
-fn section<'a>(
-    document: &'a Value,
-    key: &str,
-) -> Result<Option<&'a Map<String, Value>>, ClientError> {
+fn section<'a>(document: &'a Value, key: &str) -> Result<Section<'a>, ClientError> {
     document
         .get(key)
         .map(|value| value.as_object().ok_or(ClientError::InvalidSubscription))
@@ -161,7 +179,18 @@ fn add_inline_outbound(
     if fields.insert("server".into(), address).is_some() {
         return Err(ClientError::UnsupportedFeature);
     }
-    let name = fields.remove("name").map_or_else(
+    let name = inline_name(fields.remove("name"), group, index)?;
+    validate_name(&name)?;
+    if outbounds.len() == MAX_PROFILES {
+        return Err(ClientError::PayloadTooLarge);
+    }
+    if outbounds.insert(name, Value::Object(fields)).is_some() {
+        return Err(ClientError::InvalidSubscription);
+    }
+    Ok(())
+}
+fn inline_name(name: Option<Value>, group: &str, index: usize) -> Result<String, ClientError> {
+    name.map_or_else(
         || {
             Ok(format!(
                 "{}-{}",
@@ -175,35 +204,30 @@ fn add_inline_outbound(
                 .map(str::to_owned)
                 .ok_or(ClientError::InvalidSubscription)
         },
-    )?;
-    validate_name(&name)?;
-    if outbounds.len() == MAX_PROFILES {
-        return Err(ClientError::PayloadTooLarge);
-    }
-    if outbounds.insert(name, Value::Object(fields)).is_some() {
+    )
+}
+fn validate_listener(inbound: &Value) -> Result<(), ClientError> {
+    fields(inbound, &["listen", "protocol", "routing"])?;
+    let listen = inbound
+        .get("listen")
+        .map(one_or_many)
+        .ok_or(ClientError::InvalidSubscription)?;
+    if listen.is_empty() || !listen.iter().all(Value::is_string) {
         return Err(ClientError::InvalidSubscription);
+    }
+    let protocol = &inbound["protocol"];
+    fields(protocol, &["type"])?;
+    if !matches!(string(protocol, "type")?, "mixed" | "socks" | "http") {
+        return Err(ClientError::UnsupportedFeature);
     }
     Ok(())
 }
-
 fn validate_ingress(document: &Value, targets: &BTreeSet<String>) -> Result<(), ClientError> {
     let inbounds = section(document, "inbounds")?;
     let routing = section(document, "routing")?;
     let mut referenced = BTreeSet::new();
     for inbound in inbounds.into_iter().flat_map(Map::values) {
-        fields(inbound, &["listen", "protocol", "routing"])?;
-        let listen = inbound
-            .get("listen")
-            .map(one_or_many)
-            .ok_or(ClientError::InvalidSubscription)?;
-        if listen.is_empty() || !listen.iter().all(Value::is_string) {
-            return Err(ClientError::InvalidSubscription);
-        }
-        let protocol = &inbound["protocol"];
-        fields(protocol, &["type"])?;
-        if !matches!(string(protocol, "type")?, "mixed" | "socks" | "http") {
-            return Err(ClientError::UnsupportedFeature);
-        }
+        validate_listener(inbound)?;
         let name = string(inbound, "routing")?;
         let policy = routing
             .and_then(|routing| routing.get(name))
@@ -250,23 +274,28 @@ pub(super) fn parse(
     } else {
         parse_native(name, outbound, dns)
     }?;
+    profile.source = Some(editor_source(document, name, outbound)?);
+    Ok(profile)
+}
+fn editor_source(
+    document: &Value,
+    name: &str,
+    outbound: &Value,
+) -> Result<vpn_domain::client::Secret, ClientError> {
     let mut source = json!({"version": 1, "outbounds": { (name): outbound }});
     if let Some(dns) = document.get("dns") {
         source["dns"] = dns.clone();
     }
     let source =
         serde_json::to_string_pretty(&source).map_err(|_| ClientError::InvalidSubscription)?;
-    profile.source = Some(vpn_domain::client::Secret::new(source));
-    Ok(profile)
+    Ok(vpn_domain::client::Secret::new(source))
 }
-
 fn parse_simple(name: &str, outbound: &Value) -> Result<ProxyProfile, ClientError> {
     fields(outbound, &["server", "protocol"])?;
     let (host, port) = crate::native_profile::endpoint(string(outbound, "server")?)?;
     make_profile(
         name,
-        &host,
-        port,
+        (&host, port),
         parse_protocol(&outbound["protocol"])?,
         ProxyTransport::Tcp,
         ProxySecurity::None,
@@ -287,8 +316,7 @@ fn parse_native(
     let (protocol, transport) = crate::native_profile::parse(Value::Object(settings), dns)?;
     make_profile(
         name,
-        &host,
-        port,
+        (&host, port),
         ProxyProtocol::Native(protocol),
         transport,
         ProxySecurity::None,
@@ -305,19 +333,7 @@ fn native_dns(dns: &Value) -> Result<Vec<IpAddr>, ClientError> {
     }
     let mut servers = Vec::new();
     for entry in entries {
-        let url = if let Some(url) = entry.as_str() {
-            url
-        } else {
-            fields(entry, &["url"])?;
-            string(entry, "url")?
-        };
-        let address = url
-            .strip_prefix("tcp://")
-            .ok_or(ClientError::UnsupportedFeature)?;
-        let address = address
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(address);
+        let address = dns_address(entry)?;
         wireguard::push_dns(address, &mut servers).map_err(|error| match error {
             ClientError::UnsupportedFeature => ClientError::InvalidSubscription,
             error => error,
@@ -325,31 +341,48 @@ fn native_dns(dns: &Value) -> Result<Vec<IpAddr>, ClientError> {
     }
     Ok(servers)
 }
-
+fn dns_address(entry: &Value) -> Result<&str, ClientError> {
+    let url = if let Some(url) = entry.as_str() {
+        url
+    } else {
+        fields(entry, &["url"])?;
+        string(entry, "url")?
+    };
+    let address = url
+        .strip_prefix("tcp://")
+        .ok_or(ClientError::UnsupportedFeature)?;
+    let address = address
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(address);
+    Ok(address)
+}
+fn parse_credentials(protocol: &Value, kind: &str) -> Result<ProxyProtocol, ClientError> {
+    fields(protocol, &["type", "username", "password"])?;
+    proxy_auth(
+        kind,
+        optional_str(protocol, "username")?,
+        optional_str(protocol, "password")?,
+    )
+}
+fn parse_vless(protocol: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(protocol, &["type", "user_id", "vision", "encryption"])?;
+    let flow = if flag(protocol, "vision")? {
+        "xtls-rprx-vision"
+    } else {
+        ""
+    };
+    vless(
+        string(protocol, "user_id")?,
+        flow,
+        optional_str(protocol, "encryption")?.unwrap_or("none"),
+    )
+}
 fn parse_protocol(protocol: &Value) -> Result<ProxyProtocol, ClientError> {
     let kind = string(protocol, "type")?;
     match kind {
-        "socks" | "http" => {
-            fields(protocol, &["type", "username", "password"])?;
-            proxy_auth(
-                kind,
-                optional_str(protocol, "username")?,
-                optional_str(protocol, "password")?,
-            )
-        }
-        "vless" => {
-            fields(protocol, &["type", "user_id", "vision", "encryption"])?;
-            let flow = if flag(protocol, "vision")? {
-                "xtls-rprx-vision"
-            } else {
-                ""
-            };
-            vless(
-                string(protocol, "user_id")?,
-                flow,
-                optional_str(protocol, "encryption")?.unwrap_or("none"),
-            )
-        }
+        "socks" | "http" => parse_credentials(protocol, kind),
+        "vless" => parse_vless(protocol),
         "vmess" => {
             fields(protocol, &["type", "user_id", "cipher"])?;
             vmess(string(protocol, "user_id")?, string(protocol, "cipher")?)

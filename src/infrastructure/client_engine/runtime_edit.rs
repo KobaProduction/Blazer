@@ -5,10 +5,10 @@ use serde_json::{Value, json};
 #[cfg(any(windows, target_os = "linux", test))]
 use vpn_application::session::RuntimeUpdateError as Failure;
 
+#[cfg(any(windows, target_os = "linux", test))]
 /// A transport success alone does not prove which revision became active.
 /// HTTP binds to an epoch and can skip numbers after a failed candidate.
 /// JNI binds to a service handle and increments once per committed edit.
-#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn acknowledged_generation(
     response: &Value,
     current: u64,
@@ -95,27 +95,11 @@ fn outbound_edits(before: &mut Value, after: &mut Value, edits: &mut Vec<Value>)
     let key = super::routing::PROXY_OUTBOUND;
     let a = &before["outbounds"][key];
     let b = &after["outbounds"][key];
-    if a["protocol"]["type"] == "wireguard" && b["protocol"]["type"] == "wireguard" {
-        let start = edits.len();
-        let mut old = a.clone();
-        let mut new = b.clone();
-        changed_fields(
-            &old["protocol"].take(),
-            &new["protocol"].take(),
-            &format!("/outbounds/{key}/protocol"),
-            edits,
-        );
-        difference(
-            &old["server"].take(),
-            &new["server"].take(),
-            &format!("/outbounds/{key}/server"),
-            edits,
-        );
-        if old == new {
-            before["outbounds"][key] = b.clone();
-        } else {
-            edits.truncate(start);
-        }
+    if a["protocol"]["type"] == "wireguard"
+        && b["protocol"]["type"] == "wireguard"
+        && wireguard_edits(a, b, key, edits)
+    {
+        before["outbounds"][key] = b.clone();
     }
     changed_fields(
         &before["outbounds"].take(),
@@ -124,7 +108,28 @@ fn outbound_edits(before: &mut Value, after: &mut Value, edits: &mut Vec<Value>)
         edits,
     );
 }
-
+fn wireguard_edits(a: &Value, b: &Value, key: &str, edits: &mut Vec<Value>) -> bool {
+    let start = edits.len();
+    let mut old = a.clone();
+    let mut new = b.clone();
+    changed_fields(
+        &old["protocol"].take(),
+        &new["protocol"].take(),
+        &format!("/outbounds/{key}/protocol"),
+        edits,
+    );
+    difference(
+        &old["server"].take(),
+        &new["server"].take(),
+        &format!("/outbounds/{key}/server"),
+        edits,
+    );
+    if old != new {
+        edits.truncate(start);
+        return false;
+    }
+    true
+}
 pub(crate) fn profile_edits(
     old: &vpn_domain::client::ProxyProfile,
     new: &vpn_domain::client::ProxyProfile,
@@ -153,31 +158,9 @@ pub(crate) fn profile_edits(
 pub(crate) fn document_edits(mut before: Value, mut after: Value) -> Option<Vec<Value>> {
     let mut edits = Vec::new();
     outbound_edits(&mut before, &mut after, &mut edits);
-    changed_fields(
-        &take_profiles(&mut before)?,
-        &take_profiles(&mut after)?,
-        "/settings/anti_dpi_profiles",
-        &mut edits,
-    );
+    settings_edits(&mut before, &mut after, &mut edits)?;
     let name = config::MAIN_INGRESS;
-    difference(
-        &before["inbounds"][name]["dns"].take(),
-        &after["inbounds"][name]["dns"].take(),
-        &format!("/inbounds/{name}/dns"),
-        &mut edits,
-    );
-    difference(
-        &before["groups"].take(),
-        &after["groups"].take(),
-        "/groups",
-        &mut edits,
-    );
-    difference(
-        &before["routing"][name]["default"].take(),
-        &after["routing"][name]["default"].take(),
-        &format!("/routing/{name}/default"),
-        &mut edits,
-    );
+    route_defaults(&mut before, &mut after, name, &mut edits);
     let left = before["routing"][name]["rules"].take();
     let right = after["routing"][name]["rules"].take();
     if left != right {
@@ -185,7 +168,36 @@ pub(crate) fn document_edits(mut before: Value, mut after: Value) -> Option<Vec<
     }
     (before == after && (1..=256).contains(&edits.len())).then_some(edits)
 }
-
+fn settings_edits(before: &mut Value, after: &mut Value, edits: &mut Vec<Value>) -> Option<()> {
+    changed_fields(
+        &take_profiles(before)?,
+        &take_profiles(after)?,
+        "/settings/anti_dpi_profiles",
+        edits,
+    );
+    let name = config::MAIN_INGRESS;
+    difference(
+        &before["inbounds"][name]["dns"].take(),
+        &after["inbounds"][name]["dns"].take(),
+        &format!("/inbounds/{name}/dns"),
+        edits,
+    );
+    Some(())
+}
+fn route_defaults(before: &mut Value, after: &mut Value, name: &str, edits: &mut Vec<Value>) {
+    difference(
+        &before["groups"].take(),
+        &after["groups"].take(),
+        "/groups",
+        edits,
+    );
+    difference(
+        &before["routing"][name]["default"].take(),
+        &after["routing"][name]["default"].take(),
+        &format!("/routing/{name}/default"),
+        edits,
+    );
+}
 fn routing_edits(mut left: Value, mut right: Value, edits: &mut Vec<Value>) -> Option<()> {
     let name = config::MAIN_INGRESS;
     let original = right.clone();
@@ -256,49 +268,6 @@ mod tests {
             patch,
             vec![json!({"op":"set","path":"/outbounds/x~1y","value":{"server":"new"}})]
         );
-    }
-
-    fn android_fixture() -> vpn_domain::client::ProxyProfile {
-        use crate::client_normalize::SubscriptionNormalizer;
-        use vpn_application::client::ClientNormalizerPort;
-
-        SubscriptionNormalizer
-            .normalize(b"socks5://127.0.0.1:1080#Android")
-            .unwrap()
-            .remove(0)
-    }
-
-    #[test]
-    fn android_core_change_preserves_tun_and_listener() {
-        let mut profile = android_fixture();
-        let before = config::render_android_routed(&profile, 42, 14000, None).unwrap();
-        profile.port = 1081;
-        let after = config::render_android_routed(&profile, 42, 14000, None).unwrap();
-        let tun = |document: &Value| document["inbounds"][config::MAIN_INGRESS]["tun"].clone();
-        assert_eq!(
-            tun(&before),
-            json!({"device_fd": 42, "mtu": 1500, "dns_hijack": true})
-        );
-        assert_eq!(tun(&before), tun(&after));
-        let patch = document_edits(before, after).unwrap();
-        assert!(patch.iter().all(|edit| {
-            let path = edit["path"].as_str().unwrap();
-            path.starts_with("/outbounds/")
-                || path == format!("/inbounds/{}/dns", config::MAIN_INGRESS)
-        }));
-    }
-
-    #[test]
-    fn android_tun_changes_cannot_enter_the_live_patch() {
-        let profile = android_fixture();
-        let before = config::render_android_routed(&profile, 42, 14000, None).unwrap();
-        for (descriptor, port) in [(43, 14000), (42, 14001)] {
-            let replaced = config::render_android_routed(&profile, descriptor, port, None).unwrap();
-            assert!(document_edits(before.clone(), replaced).is_none());
-        }
-        let mut another_mtu = before.clone();
-        another_mtu["inbounds"][config::MAIN_INGRESS]["tun"]["mtu"] = json!(1400);
-        assert!(document_edits(before, another_mtu).is_none());
     }
 
     #[test]

@@ -1,3 +1,4 @@
 [alias]
+metrics = "run --locked -p blazer-metrics"
 lint = "clippy --workspace --all-targets --locked -- -D warnings -F clippy::cognitive_complexity"
 typecheck = "check --workspace --all-targets --locked"

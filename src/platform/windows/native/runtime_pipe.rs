@@ -50,14 +50,7 @@ impl Server {
         let done = stop.clone();
         let worker = thread::Builder::new()
             .name("blazer-runtime".into())
-            .spawn(move || {
-                while !done.load(Ordering::Acquire) {
-                    if server.connect(&PipeWait::within(SLICE)).is_ok() {
-                        let _ = serve(&server, session, &control);
-                    }
-                    let _ = server.disconnect();
-                }
-            })?;
+            .spawn(move || listen(server, session, control, done))?;
         Ok(Self(stop, Some(worker)))
     }
 }
@@ -67,6 +60,15 @@ impl Drop for Server {
         if let Some(worker) = self.1.take() {
             let _ = worker.join();
         }
+    }
+}
+
+fn listen(server: PipeServer, session: u32, control: RuntimeControl, done: Arc<AtomicBool>) {
+    while !done.load(Ordering::Acquire) {
+        if server.connect(&PipeWait::within(SLICE)).is_ok() {
+            let _ = serve(&server, session, &control);
+        }
+        let _ = server.disconnect();
     }
 }
 
@@ -124,8 +126,11 @@ fn send(path: &Path, request: &str) -> io::Result<String> {
     let frame = protect(&[&nonce[..], request.as_bytes()].concat(), REQUEST)?;
     write_frame(&frame, deadline, |c| client.write_all(c, &wait))?;
     let response = read_frame(deadline, |b| client.read(b, &wait))?;
-    let bytes =
-        decrypt_data(&response, Scope::User, Some(RESPONSE)).map_err(|_| invalid_frame())?;
-    let text = bytes.strip_prefix(&nonce).ok_or_else(invalid_frame)?;
+    decode_response(&response, &nonce)
+}
+
+fn decode_response(response: &[u8], nonce: &[u8]) -> io::Result<String> {
+    let bytes = decrypt_data(response, Scope::User, Some(RESPONSE)).map_err(|_| invalid_frame())?;
+    let text = bytes.strip_prefix(nonce).ok_or_else(invalid_frame)?;
     String::from_utf8(text.to_owned()).map_err(|_| invalid_frame())
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::localization::Key;
-use crate::model::{ErrorNotice, Intent, Removal};
+use crate::model::{ErrorNotice, Intent};
 use crate::session::{
     ClientCommand, ClientError, ClientSession, ClientSnapshot, RequestId, SubmitError,
 };
@@ -80,7 +80,7 @@ impl Controller {
 
     pub fn submit(&mut self, intent: Intent) -> Option<RequestId> {
         let save_mode = matches!(&intent, Intent::ChangeMode(_));
-        let command = backend_command(intent);
+        let command = ClientCommand::from(intent);
         self.submission_error = match self.client.send(command) {
             Ok(request) => {
                 if save_mode {
@@ -101,129 +101,6 @@ impl Controller {
     }
 }
 
-fn backend_command(intent: Intent) -> ClientCommand {
-    match intent {
-        Intent::Connect(mode) => ClientCommand::Connect { mode },
-        Intent::Disconnect => ClientCommand::Disconnect,
-        Intent::ChangeMode(mode) => ClientCommand::SetConnectionMode { mode },
-        Intent::SetLocalProxyPort(port) => ClientCommand::SetLocalProxyPort { port },
-        Intent::SetNetworkOptions(options) => ClientCommand::SetNetworkOptions(options),
-        Intent::SetProbeSettings(settings) => ClientCommand::SetProbeSettings { settings },
-        Intent::SetSubscriptionHwid(enabled) => ClientCommand::SetSubscriptionHwid { enabled },
-        Intent::SetSubscriptionUserAgent(value) => {
-            ClientCommand::SetSubscriptionUserAgent { value }
-        }
-        Intent::SetTelemetrySettings {
-            mode,
-            endpoint,
-            bearer,
-        } => ClientCommand::SetTelemetrySettings {
-            mode,
-            endpoint,
-            bearer,
-        },
-        Intent::ChangeLanguage(language) => ClientCommand::SetLanguage { language },
-        Intent::SelectProfile(profile_uuid) => ClientCommand::SelectProfile { profile_uuid },
-        Intent::ProbeProfile(profile_uuid) => ClientCommand::ProbeProfile { profile_uuid },
-        Intent::ProbeProfiles(subscription_uuid) => {
-            ClientCommand::ProbeProfiles { subscription_uuid }
-        }
-        Intent::SaveRoutingProfile { uuid, profile } => {
-            ClientCommand::SaveRoutingProfile { uuid, profile }
-        }
-        Intent::RemoveRoutingProfile { profile_uuid } => {
-            ClientCommand::RemoveRoutingProfile { profile_uuid }
-        }
-        Intent::SetRoutingAssignment {
-            subscription_uuid,
-            assignment,
-        } => ClientCommand::SetRoutingAssignment {
-            subscription_uuid,
-            assignment,
-        },
-        Intent::SetDnsPolicy {
-            profile_uuid,
-            policy,
-        } => ClientCommand::SetDnsPolicy {
-            profile_uuid,
-            policy,
-        },
-        Intent::SaveRuntime => ClientCommand::SaveRuntime,
-        Intent::RollbackRuntime => ClientCommand::RollbackRuntime,
-        Intent::RevertRuntime => ClientCommand::RevertRuntime,
-        Intent::ReconnectRouting(pending) => ClientCommand::ReconnectRouting { pending },
-        Intent::ImportProfiles { title, text } => ClientCommand::ImportText { title, text },
-        Intent::RenameProfile {
-            profile_uuid,
-            title,
-        } => ClientCommand::RenameProfile {
-            profile_uuid,
-            title,
-        },
-        Intent::UpdateProfile {
-            profile_uuid,
-            text,
-            title,
-        } => ClientCommand::UpdateProfile {
-            profile_uuid,
-            text,
-            title,
-        },
-        Intent::SaveSubscription {
-            subscription_uuid: Some(subscription_uuid),
-            title,
-            url,
-        } if url.trim().is_empty() => ClientCommand::RenameSubscription {
-            subscription_uuid,
-            title,
-        },
-        Intent::SaveSubscription {
-            subscription_uuid: Some(subscription_uuid),
-            title,
-            url,
-        } => ClientCommand::UpdateSubscription {
-            subscription_uuid,
-            title,
-            url,
-        },
-        Intent::SaveSubscription {
-            subscription_uuid: None,
-            title,
-            url,
-        } => ClientCommand::AddSubscription { title, url },
-        Intent::RefreshSubscription(subscription_uuid) => {
-            ClientCommand::RefreshSubscription { subscription_uuid }
-        }
-        Intent::SetFallback {
-            subscription_uuid,
-            url,
-        } => ClientCommand::SetSubscriptionFallback {
-            subscription_uuid,
-            url,
-        },
-        Intent::ApproveProviderChange {
-            subscription_uuid,
-            nonce,
-        } => ClientCommand::ApproveProviderChange {
-            subscription_uuid,
-            nonce,
-        },
-        Intent::RejectProviderChange {
-            subscription_uuid,
-            nonce,
-        } => ClientCommand::RejectProviderChange {
-            subscription_uuid,
-            nonce,
-        },
-        Intent::ConfirmRemoval(Removal::Subscription(subscription_uuid)) => {
-            ClientCommand::RemoveSubscription { subscription_uuid }
-        }
-        Intent::ConfirmRemoval(Removal::Profile(profile_uuid)) => {
-            ClientCommand::RemoveProfile { profile_uuid }
-        }
-    }
-}
-
 #[cfg(test)]
 mod probe_settings_tests {
     use super::*;
@@ -241,7 +118,7 @@ mod probe_settings_tests {
             strategy: ProbeStrategy::Median,
             ..ProbeSettings::default()
         };
-        let command = backend_command(Intent::SetProbeSettings(settings.clone()));
+        let command = ClientCommand::from(Intent::SetProbeSettings(settings.clone()));
         assert!(
             matches!(command, ClientCommand::SetProbeSettings { settings: saved } if saved == settings)
         );

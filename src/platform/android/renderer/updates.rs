@@ -79,14 +79,20 @@ fn parse_status(text: &str) -> AppUpdateStatus {
                 .and_then(|code| i32::try_from(code).ok())
                 .unwrap_or_default(),
         },
+        _ => release_status(&value),
+    }
+}
+
+fn release_status(value: &Value) -> AppUpdateStatus {
+    match value["status"].as_str() {
         Some("ready") => AppUpdateStatus::Ready {
-            release: release(&value),
+            release: release(value),
         },
         Some("available") => AppUpdateStatus::Available {
-            release: release(&value),
+            release: release(value),
         },
         Some("downloading") => AppUpdateStatus::Downloading {
-            release: release(&value),
+            release: release(value),
             fraction: value["details"].as_f64().unwrap_or_default() as f32,
         },
         _ => AppUpdateStatus::Idle,

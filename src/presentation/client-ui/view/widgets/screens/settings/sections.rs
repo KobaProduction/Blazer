@@ -32,17 +32,7 @@ impl ViewFrame<'_> {
     pub(super) fn advanced_settings(&mut self, ui: &mut egui::Ui) {
         let locale = self.view.locale;
         group(ui, None, |ui| {
-            let advanced = &mut self.view.settings.advanced;
-            for (label, value) in [
-                (Key::LocalDns, &mut advanced.local_dns),
-                (Key::JsonDns, &mut advanced.json_dns),
-                (Key::ResolveServer, &mut advanced.resolve_server),
-                (Key::Sniffing, &mut advanced.sniffing),
-                (Key::Autostart, &mut advanced.autostart),
-            ] {
-                toggle_row(ui, locale, label, value);
-                divider(ui);
-            }
+            self.advanced_toggles(ui, locale);
             toggle_row(
                 ui,
                 locale,
@@ -55,6 +45,20 @@ impl ViewFrame<'_> {
             self.page_link(ui, Key::ExcludedRoutes, SettingsPage::ExcludedRoutes);
         });
         ui.weak(self.tr(Key::SettingsPreviewOnly));
+    }
+
+    fn advanced_toggles(&mut self, ui: &mut egui::Ui, locale: Locale) {
+        let advanced = &mut self.view.settings.advanced;
+        for (label, value) in [
+            (Key::LocalDns, &mut advanced.local_dns),
+            (Key::JsonDns, &mut advanced.json_dns),
+            (Key::ResolveServer, &mut advanced.resolve_server),
+            (Key::Sniffing, &mut advanced.sniffing),
+            (Key::Autostart, &mut advanced.autostart),
+        ] {
+            toggle_row(ui, locale, label, value);
+            divider(ui);
+        }
     }
 
     pub(super) fn excluded_routes(&mut self, ui: &mut egui::Ui) {
@@ -78,42 +82,11 @@ impl ViewFrame<'_> {
         let locale = self.view.locale;
         let tr = |key| localization::text(locale, key);
         let tunnel = &mut self.view.settings.tunnel;
-        group(ui, None, |ui| {
-            choice_row(
-                ui,
-                locale,
-                Key::Mode,
-                &mut tunnel.per_app_mode,
-                &[
-                    (PerAppMode::System, Key::PerAppSystem),
-                    (PerAppMode::Direct, Key::PerAppDirect),
-                    (PerAppMode::ProxyOnly, Key::PerAppOnly),
-                ],
-            );
-        });
+        per_app_mode(ui, locale, &mut tunnel.per_app_mode);
         group(ui, Some(tr(Key::PerAppList)), |ui| {
             removable_rows(ui, locale, &mut tunnel.excluded_apps);
             setting_row(ui, tr(Key::PerAppExecutable), |ui| {
-                let enabled = !tunnel.app_input.trim().is_empty();
-                let add = ui
-                    .add_enabled(enabled, egui::Button::new(tr(Key::Add)))
-                    .clicked();
-                let input = TextActions::Private.show(
-                    ui,
-                    locale,
-                    roomy_input(&mut tunnel.app_input, ENTRY_WIDTH.min(ui.available_width()))
-                        .id_salt(Key::PerAppExecutable.id()),
-                );
-                if add
-                    || (input.response.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    let path = std::mem::take(&mut tunnel.app_input);
-                    let path = path.trim();
-                    if !path.is_empty() && !tunnel.excluded_apps.iter().any(|app| app == path) {
-                        tunnel.excluded_apps.push(path.to_owned());
-                    }
-                }
+                executable_input(ui, locale, tunnel);
             });
         });
         ui.weak(tr(Key::SettingsPreviewOnly));
@@ -129,6 +102,11 @@ impl ViewFrame<'_> {
         ui.weak(self.tr(Key::SettingsPreviewOnly));
         ui.add_space(GROUP_GAP);
         self.live_subscription_settings(ui);
+        self.server_sort(ui, locale);
+        self.subscription_links(ui);
+    }
+
+    fn server_sort(&mut self, ui: &mut egui::Ui, locale: Locale) {
         group(ui, Some(self.tr(Key::ServerSort)), |ui| {
             for (sort, key) in [
                 (None, Key::Automatic),
@@ -143,32 +121,14 @@ impl ViewFrame<'_> {
                 );
             }
         });
-        self.subscription_links(ui);
     }
 
     fn live_subscription_settings(&mut self, ui: &mut egui::Ui) {
         let mut send_hwid = self.snapshot.send_subscription_hwid;
-        let locale = self.view.locale;
+
         let mut user_agent_intent = None;
         group(ui, None, |ui| {
-            toggle_row(
-                ui,
-                locale,
-                Key::UpdateNotification,
-                &mut self.view.settings.subscriptions.notify_on_update,
-            );
-            divider(ui);
-            ui.add_enabled_ui(!self.snapshot.busy, |ui| {
-                toggle_row(ui, locale, Key::SendHwid, &mut send_hwid);
-            });
-            divider(ui);
-            user_agent_intent = subscription_user_agent(
-                ui,
-                locale,
-                self.snapshot.subscription_user_agent.as_ref(),
-                !self.snapshot.busy,
-                &mut self.view.settings.subscriptions.user_agent_draft,
-            );
+            user_agent_intent = self.subscription_controls(ui, &mut send_hwid);
         });
         if send_hwid != self.snapshot.send_subscription_hwid {
             self.emit(Intent::SetSubscriptionHwid(send_hwid));
@@ -176,6 +136,28 @@ impl ViewFrame<'_> {
         if let Some(intent) = user_agent_intent {
             self.emit(intent);
         }
+    }
+
+    fn subscription_controls(&mut self, ui: &mut egui::Ui, send_hwid: &mut bool) -> Option<Intent> {
+        let locale = self.view.locale;
+        toggle_row(
+            ui,
+            locale,
+            Key::UpdateNotification,
+            &mut self.view.settings.subscriptions.notify_on_update,
+        );
+        divider(ui);
+        ui.add_enabled_ui(!self.snapshot.busy, |ui| {
+            toggle_row(ui, locale, Key::SendHwid, send_hwid);
+        });
+        divider(ui);
+        subscription_user_agent(
+            ui,
+            locale,
+            self.snapshot.subscription_user_agent.as_ref(),
+            !self.snapshot.busy,
+            &mut self.view.settings.subscriptions.user_agent_draft,
+        )
     }
 
     fn subscription_links(&mut self, ui: &mut egui::Ui) {
@@ -207,16 +189,18 @@ impl ViewFrame<'_> {
         group(ui, Some(tr(Key::InboundListener)), |ui| {
             update = inbound_port(ui, locale, saved, enabled, draft);
             if let Some(port) = live {
-                divider(ui);
-                setting_row(ui, tr(Key::InboundLivePort), |ui| {
-                    ui.label(port.to_string());
-                });
+                live_port_row(ui, locale, port);
             }
         });
         if let Some(port) = update {
             self.emit(Intent::SetLocalProxyPort(port));
         }
         ui.weak(tr(Key::InboundPortHelp));
+        self.inbound_auth(ui, locale);
+    }
+
+    fn inbound_auth(&mut self, ui: &mut egui::Ui, locale: Locale) {
+        let tr = |key| localization::text(locale, key);
         if self.view.preview {
             for (index, title) in ["SOCKS5", "HTTP CONNECT"].into_iter().enumerate() {
                 ui.push_id(title, |ui| {
@@ -238,6 +222,69 @@ impl ViewFrame<'_> {
     }
 }
 
+fn live_port_row(ui: &mut egui::Ui, locale: Locale, port: u16) {
+    divider(ui);
+    setting_row(ui, localization::text(locale, Key::InboundLivePort), |ui| {
+        ui.label(port.to_string());
+    });
+}
+
+fn per_app_mode(ui: &mut egui::Ui, locale: Locale, mode: &mut PerAppMode) {
+    group(ui, None, |ui| {
+        choice_row(
+            ui,
+            locale,
+            Key::Mode,
+            mode,
+            &[
+                (PerAppMode::System, Key::PerAppSystem),
+                (PerAppMode::Direct, Key::PerAppDirect),
+                (PerAppMode::ProxyOnly, Key::PerAppOnly),
+            ],
+        );
+    });
+}
+
+fn executable_input(
+    ui: &mut egui::Ui,
+    locale: Locale,
+    tunnel: &mut crate::view::settings_state::TunnelSettings,
+) {
+    let tr = |key| localization::text(locale, key);
+    let enabled = !tunnel.app_input.trim().is_empty();
+    let add = ui
+        .add_enabled(enabled, egui::Button::new(tr(Key::Add)))
+        .clicked();
+    let input = TextActions::Private.show(
+        ui,
+        locale,
+        roomy_input(&mut tunnel.app_input, ENTRY_WIDTH.min(ui.available_width()))
+            .id_salt(Key::PerAppExecutable.id()),
+    );
+    if add || (input.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+        add_executable(tunnel);
+    }
+}
+
+fn add_executable(tunnel: &mut crate::view::settings_state::TunnelSettings) {
+    let path = std::mem::take(&mut tunnel.app_input);
+    let path = path.trim();
+    if !path.is_empty() && !tunnel.excluded_apps.iter().any(|app| app == path) {
+        tunnel.excluded_apps.push(path.to_owned());
+    }
+}
+
+const SCALES: [(Option<u16>, &str); 8] = [
+    (Some(75), "75%"),
+    (Some(90), "90%"),
+    (Some(100), "100%"),
+    (Some(110), "110%"),
+    (Some(125), "125%"),
+    (Some(150), "150%"),
+    (Some(175), "175%"),
+    (Some(200), "200%"),
+];
+
 fn scale_row(ui: &mut egui::Ui, locale: Locale, scale_percent: &mut Option<u16>) {
     let android = cfg!(target_os = "android");
     let (label, system_label) = if android {
@@ -250,18 +297,9 @@ fn scale_row(ui: &mut egui::Ui, locale: Locale, scale_percent: &mut Option<u16>)
     };
     let mut options = vec![(None, system_label.as_str())];
     options.extend(
-        [
-            (Some(75), "75%"),
-            (Some(90), "90%"),
-            (Some(100), "100%"),
-            (Some(110), "110%"),
-            (Some(125), "125%"),
-            (Some(150), "150%"),
-            (Some(175), "175%"),
-            (Some(200), "200%"),
-        ]
-        .into_iter()
-        .filter(|(percent, _)| !android || *percent != Some(100)),
+        SCALES
+            .into_iter()
+            .filter(|(percent, _)| !android || *percent != Some(100)),
     );
     setting_row(ui, localization::text(locale, label), |ui| {
         choice(ui, Key::DesktopScale.id(), scale_percent, &options);
@@ -274,86 +312,8 @@ fn system_scale_label(context: &egui::Context, locale: Locale) -> String {
     localization::format(locale, Key::DesktopScaleSystem, &[("scale", &scale)]).unwrap_or(scale)
 }
 
-fn removable_rows(ui: &mut egui::Ui, locale: Locale, values: &mut Vec<String>) {
-    let mut remove = None;
-    for (index, label) in values.iter().enumerate() {
-        setting_row(ui, label, |ui| {
-            if ui.button(localization::text(locale, Key::Remove)).clicked() {
-                remove = Some(index);
-            }
-        });
-        divider(ui);
-    }
-    if let Some(index) = remove {
-        values.remove(index);
-    }
-}
-
-fn cidr_row(ui: &mut egui::Ui, locale: Locale, advanced: &mut AdvancedSettings) {
-    let tr = |key| localization::text(locale, key);
-    let input_id = ui.make_persistent_id("cidr-input");
-    let Some(input) = &mut advanced.cidr_input else {
-        if link_row(ui, tr(Key::AddCidr)) {
-            advanced.cidr_input = Some(String::new());
-            ui.memory_mut(|memory| memory.request_focus(input_id));
-        }
-        return;
-    };
-    ui.add_space(4.0);
-    let keys = ui.input(|state| {
-        (
-            state.key_pressed(egui::Key::Enter),
-            state.key_pressed(egui::Key::Escape),
-        )
-    });
-    let response = TextActions::Private
-        .show(
-            ui,
-            locale,
-            roomy_input(input, ui.available_width())
-                .id(input_id)
-                .hint_text(tr(Key::CidrInputHint)),
-        )
-        .response;
-    let focused = response.has_focus() || response.lost_focus();
-    let mut cancel = focused && keys.1;
-    if response.changed() {
-        advanced.invalid_cidr = false;
-    }
-    let add = focused && keys.0;
-    if add {
-        let value = input.trim();
-        if valid_cidr(value) {
-            if !advanced.excluded_routes.iter().any(|route| route == value) {
-                advanced.excluded_routes.push(value.to_owned());
-            }
-            cancel = true;
-        } else {
-            advanced.invalid_cidr = true;
-            ui.memory_mut(|memory| memory.request_focus(input_id));
-        }
-    }
-    if cancel {
-        advanced.cidr_input = None;
-        advanced.invalid_cidr = false;
-    }
-    if advanced.invalid_cidr {
-        ui.colored_label(ui.visuals().error_fg_color, tr(Key::InvalidInput));
-    } else if !cancel {
-        ui.weak(tr(Key::CidrKeysHelp));
-    }
-}
-
-fn valid_cidr(value: &str) -> bool {
-    let Some((address, prefix)) = value.split_once('/') else {
-        return false;
-    };
-    match (address.parse::<IpAddr>(), prefix.parse::<u8>()) {
-        (Ok(IpAddr::V4(_)), Ok(prefix)) => prefix <= 32,
-        (Ok(IpAddr::V6(_)), Ok(prefix)) => prefix <= 128,
-        _ => false,
-    }
-}
+mod addresses;
+use addresses::{cidr_row, removable_rows};
 
 fn subscription_update_rows(
     ui: &mut egui::Ui,
@@ -363,23 +323,7 @@ fn subscription_update_rows(
     group(ui, None, |ui| {
         toggle_row(ui, locale, Key::AutoUpdate, &mut settings.auto_update);
         divider(ui);
-        number_row(
-            ui,
-            locale,
-            Key::UpdateInterval,
-            &mut settings.interval_hours,
-            1..=168,
-            Key::HoursValue,
-        );
-        divider(ui);
-        number_row(
-            ui,
-            locale,
-            Key::RequestTimeout,
-            &mut settings.timeout_seconds,
-            1..=300,
-            Key::SecondsValue,
-        );
+        update_timing(ui, locale, settings);
         for (key, value) in [
             (Key::UpdateOnLaunch, &mut settings.update_on_open),
             (Key::PingOnLaunch, &mut settings.ping_on_open),
@@ -413,13 +357,30 @@ fn subscription_behavior_rows(
     });
 }
 
+fn update_timing(ui: &mut egui::Ui, locale: Locale, settings: &mut SubscriptionSettings) {
+    number_row(
+        ui,
+        locale,
+        Key::UpdateInterval,
+        &mut settings.interval_hours,
+        (1..=168, Key::HoursValue),
+    );
+    divider(ui);
+    number_row(
+        ui,
+        locale,
+        Key::RequestTimeout,
+        &mut settings.timeout_seconds,
+        (1..=300, Key::SecondsValue),
+    );
+}
+
 fn number_row(
     ui: &mut egui::Ui,
     locale: Locale,
     key: Key,
     value: &mut u16,
-    range: std::ops::RangeInclusive<u16>,
-    format_key: Key,
+    (range, format_key): (std::ops::RangeInclusive<u16>, Key),
 ) {
     let suffix = localization::text(locale, format_key).trim_start_matches("{value}");
     setting_row(ui, localization::text(locale, key), |ui| {
@@ -431,109 +392,5 @@ fn live_port(endpoint: Option<&str>) -> Option<u16> {
     Some(endpoint?.parse::<SocketAddr>().ok()?.port())
 }
 
-fn subscription_user_agent(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    saved: Option<&Secret>,
-    enabled: bool,
-    draft: &mut Option<String>,
-) -> Option<Intent> {
-    let tr = |key| localization::text(locale, key);
-    let saved = saved.map_or("", Secret::expose);
-    let mut input = draft.clone().unwrap_or_else(|| saved.to_owned());
-    let mut enter = false;
-    setting_row(ui, tr(Key::SubscriptionUserAgent), |ui| {
-        let response = ui
-            .add_enabled_ui(enabled, |ui| {
-                TextActions::Private
-                    .show(
-                        ui,
-                        locale,
-                        roomy_input(&mut input, 240.0)
-                            .id_salt(Key::SubscriptionUserAgent.id())
-                            .hint_text(DEFAULT_SUBSCRIPTION_USER_AGENT)
-                            .char_limit(MAX_SUBSCRIPTION_USER_AGENT_BYTES),
-                    )
-                    .response
-            })
-            .inner;
-        if response.changed() {
-            *draft = Some(input.clone());
-        }
-        if !response.has_focus() && input == saved {
-            *draft = None;
-        }
-        enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    });
-    ui.weak(tr(Key::SubscriptionUserAgentHelp));
-    let valid = input.is_empty() || validate_subscription_user_agent(&input).is_ok();
-    if !valid {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            tr(Key::SubscriptionUserAgentInvalid),
-        );
-    }
-    let can_save = enabled && valid && input != saved;
-    let clicked = ui
-        .add_enabled(
-            can_save,
-            crate::view::widgets::controls::primary_action(ui, tr(Key::Save)),
-        )
-        .clicked();
-    (can_save && (clicked || enter))
-        .then(|| Intent::SetSubscriptionUserAgent((!input.is_empty()).then(|| Secret::new(input))))
-}
-
-fn inbound_port(
-    ui: &mut egui::Ui,
-    locale: Locale,
-    saved: u16,
-    enabled: bool,
-    draft: &mut Option<String>,
-) -> Option<u16> {
-    let tr = |key| localization::text(locale, key);
-    let mut input = draft.clone().unwrap_or_else(|| saved.to_string());
-    let mut submit = false;
-    let mut focused = false;
-    setting_row(ui, tr(Key::InboundPort), |ui| {
-        let response = ui
-            .add_enabled_ui(enabled, |ui| {
-                TextActions::Private
-                    .show(
-                        ui,
-                        locale,
-                        roomy_input(&mut input, 96.0)
-                            .id_salt(Key::InboundPort.id())
-                            .hint_text(tr(Key::Automatic))
-                            .char_limit(5),
-                    )
-                    .response
-            })
-            .inner;
-        if !enabled {
-            (*response)
-                .clone()
-                .on_disabled_hover_text(tr(Key::SettingUnavailable));
-        }
-        if response.changed() {
-            *draft = Some(input.clone());
-        }
-        focused = response.has_focus();
-        submit = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    });
-    let port = input.parse::<u16>().ok();
-    if port == Some(saved) && !focused {
-        *draft = None;
-    }
-    if port.is_none() {
-        ui.colored_label(ui.visuals().error_fg_color, tr(Key::InboundPortInvalid));
-    }
-    let can_save = enabled && port.is_some_and(|value| value != saved);
-    let clicked = ui
-        .add_enabled(
-            can_save,
-            crate::view::widgets::controls::primary_action(ui, tr(Key::Save)),
-        )
-        .clicked();
-    port.filter(|_| can_save && (submit || clicked))
-}
+mod inputs;
+use inputs::{inbound_port, subscription_user_agent};

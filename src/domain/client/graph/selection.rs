@@ -56,6 +56,21 @@ pub fn select_least_ping(
     if reports.len() > MAX_PROFILES {
         return Err(ClientError::PayloadTooLarge);
     }
+    let selected = fastest(group, observer, reports);
+    if let Some(tag) = selected.or_else(|| fallback.clone()) {
+        return Ok(GraphTarget::Outbound(tag));
+    }
+    match &graph.default_target {
+        GraphTarget::Outbound(_) => Ok(graph.default_target.clone()),
+        GraphTarget::Group(_) => Err(ClientError::UnsupportedFeature),
+    }
+}
+
+fn fastest(
+    group: &GraphGroup,
+    observer: &super::GraphObservatory,
+    reports: &[ProbeReport],
+) -> Option<String> {
     let mut best_delay = 99_999_999u128;
     let mut selected = None;
     for report in reports {
@@ -70,13 +85,7 @@ pub fn select_least_ping(
             selected = Some(report.tag.clone());
         }
     }
-    if let Some(tag) = selected.or_else(|| fallback.clone()) {
-        return Ok(GraphTarget::Outbound(tag));
-    }
-    match &graph.default_target {
-        GraphTarget::Outbound(_) => Ok(graph.default_target.clone()),
-        GraphTarget::Group(_) => Err(ClientError::UnsupportedFeature),
-    }
+    selected
 }
 
 #[cfg(test)]
@@ -85,14 +94,24 @@ mod tests {
     use crate::client::{GraphObservatory, GraphOutbound, GraphOutboundKind, Secret};
     use crate::routing::DnsPolicy;
 
+    fn outbounds() -> Vec<GraphOutbound> {
+        ["a", "b", "global", "fallback"]
+            .map(|tag| GraphOutbound {
+                tag: tag.into(),
+                kind: GraphOutboundKind::Direct,
+            })
+            .into()
+    }
+    fn assert_selected(graph: &ProxyGraph, reports: &[ProbeReport], tag: &str) {
+        assert_eq!(
+            select_least_ping(graph, &graph.groups[0], reports).unwrap(),
+            GraphTarget::Outbound(tag.into())
+        );
+    }
+
     fn graph(fallback: Option<&str>) -> ProxyGraph {
         ProxyGraph {
-            outbounds: ["a", "b", "global", "fallback"]
-                .map(|tag| GraphOutbound {
-                    tag: tag.into(),
-                    kind: GraphOutboundKind::Direct,
-                })
-                .into(),
+            outbounds: outbounds(),
             groups: vec![GraphGroup {
                 tag: "least".into(),
                 members: vec!["a".into(), "b".into()],
@@ -137,27 +156,15 @@ mod tests {
         let mut reports = Vec::new();
         record_graph_probe(&mut reports, "a", Some(Duration::from_millis(5))).unwrap();
         record_graph_probe(&mut reports, "b", Some(Duration::from_millis(50))).unwrap();
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &reports).unwrap(),
-            GraphTarget::Outbound("a".into())
-        );
+        assert_selected(&graph, &reports, "a");
         record_graph_probe(&mut reports, "a", None).unwrap();
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &reports).unwrap(),
-            GraphTarget::Outbound("b".into())
-        );
+        assert_selected(&graph, &reports, "b");
         record_graph_probe(&mut reports, "b", None).unwrap();
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &reports).unwrap(),
-            GraphTarget::Outbound("fallback".into())
-        );
+        assert_selected(&graph, &reports, "fallback");
         record_graph_probe(&mut reports, "a", Some(Duration::from_millis(5))).unwrap();
         assert_eq!(reports[0].tag, "a");
         assert_eq!(reports.len(), 2);
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &reports).unwrap(),
-            GraphTarget::Outbound("a".into())
-        );
+        assert_selected(&graph, &reports, "a");
     }
 
     #[test]
@@ -178,14 +185,8 @@ mod tests {
                 delay: None,
             },
         ];
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &reports).unwrap(),
-            GraphTarget::Outbound("global".into())
-        );
-        assert_eq!(
-            select_least_ping(&graph, &graph.groups[0], &[]).unwrap(),
-            GraphTarget::Outbound("global".into())
-        );
+        assert_selected(&graph, &reports, "global");
+        assert_selected(&graph, &[], "global");
     }
 
     #[test]

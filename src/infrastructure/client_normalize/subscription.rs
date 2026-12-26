@@ -6,6 +6,22 @@ use super::{
     ClientError, MAX_PROFILES, NormalizationBudget, ProxyProfile, json, links, parse_input,
 };
 
+fn unavailable_link(
+    link: &str,
+    protocol: Option<&str>,
+    reason: ProfileUnavailableReason,
+) -> UnavailableProfile {
+    let fragment = link
+        .split_once('#')
+        .filter(|_| protocol.is_some())
+        .and_then(|(_, name)| links::decode_component(name).ok());
+    let endpoint = reason
+        .supports_tcp_probe()
+        .then(|| links::tcp_probe_endpoint(link))
+        .flatten();
+    UnavailableProfile::new(fragment.as_deref().unwrap_or_default(), protocol, reason)
+        .with_probe_endpoint(endpoint)
+}
 pub(super) fn parse(input: &[u8]) -> Result<NormalizedSubscription, ClientError> {
     parse_input(input, parse_document)
 }
@@ -56,16 +72,7 @@ impl SubscriptionProfiles {
             _ => Err(ClientError::InvalidSubscription),
         };
         self.append(result, protocol.is_some(), |reason| {
-            let fragment = link
-                .split_once('#')
-                .filter(|_| protocol.is_some())
-                .and_then(|(_, name)| links::decode_component(name).ok());
-            let endpoint = reason
-                .supports_tcp_probe()
-                .then(|| links::tcp_probe_endpoint(link))
-                .flatten();
-            UnavailableProfile::new(fragment.as_deref().unwrap_or_default(), protocol, reason)
-                .with_probe_endpoint(endpoint)
+            unavailable_link(link, protocol, reason)
         })
     }
 
@@ -121,30 +128,39 @@ pub(super) fn is_tcp_transport(transport: &str) -> bool {
     )
 }
 
+const PROTOCOLS: &[&str] = &[
+    "vless",
+    "vmess",
+    "trojan",
+    "socks5",
+    "http",
+    "shadowsocks",
+    "hysteria2",
+    "hysteria",
+    "ssr",
+    "tuic",
+    "wireguard",
+    "amneziawg",
+    "snell",
+    "anytls",
+    "mieru",
+    "naive",
+    "ssh",
+];
+
 pub(super) fn protocol_label(protocol: &str) -> Option<&'static str> {
     if protocol.len() > 16 {
         return None;
     }
     match protocol.to_ascii_lowercase().as_str() {
-        "vless" => Some("vless"),
-        "vmess" => Some("vmess"),
-        "trojan" => Some("trojan"),
-        "socks" | "socks5" => Some("socks5"),
-        "http" | "https" => Some("http"),
-        "ss" | "shadowsocks" => Some("shadowsocks"),
-        "hy2" | "hysteria2" => Some("hysteria2"),
-        "hysteria" => Some("hysteria"),
-        "ssr" => Some("ssr"),
-        "tuic" => Some("tuic"),
-        "wireguard" | "wg" => Some("wireguard"),
+        "socks" => Some("socks5"),
+        "https" => Some("http"),
+        "ss" => Some("shadowsocks"),
+        "hy2" => Some("hysteria2"),
+        "wg" => Some("wireguard"),
         "vpn" => Some("amnezia"),
-        "amneziawg" | "awg" => Some("amneziawg"),
-        "snell" => Some("snell"),
-        "anytls" => Some("anytls"),
+        "awg" => Some("amneziawg"),
         "naiveproxy" => Some("naive"),
-        "mieru" => Some("mieru"),
-        "naive" => Some("naive"),
-        "ssh" => Some("ssh"),
-        _ => None,
+        name => PROTOCOLS.iter().copied().find(|&label| label == name),
     }
 }

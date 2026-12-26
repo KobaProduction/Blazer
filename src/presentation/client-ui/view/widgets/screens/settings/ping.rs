@@ -18,11 +18,7 @@ impl ViewFrame<'_> {
             .get_or_insert_with(|| ProbeSettingsDraft::new(&self.snapshot.probe_settings));
         draft.synchronize(self.snapshot);
         let enabled = !self.snapshot.busy && draft.pending.is_none();
-        let tun = self
-            .snapshot
-            .active_mode
-            .unwrap_or(self.snapshot.selected_mode)
-            == ConnectionMode::Tun;
+        let tun = uses_tunnel(self.snapshot);
         let save = ui
             .add_enabled_ui(enabled, |ui| probe_form(ui, locale, draft, tun))
             .inner;
@@ -31,23 +27,31 @@ impl ViewFrame<'_> {
             Intent::SetProbeSettings(draft.value.clone())
         });
         probe_feedback(ui, locale, draft);
-        group(ui, None, |ui| {
-            choice_row(
-                ui,
-                locale,
-                Key::PingDisplay,
-                &mut ping.display_override,
-                &[
-                    (None, Key::Automatic),
-                    (Some(PingDisplay::Time), Key::PingTime),
-                    (Some(PingDisplay::Icon), Key::PingIcon),
-                ],
-            );
-        });
+        display_choice(ui, locale, &mut ping.display_override);
         if let Some(intent) = update {
             self.emit(intent);
         }
     }
+}
+
+fn uses_tunnel(snapshot: &vpn_presentation::session::ClientSnapshot) -> bool {
+    snapshot.active_mode.unwrap_or(snapshot.selected_mode) == ConnectionMode::Tun
+}
+
+fn display_choice(ui: &mut egui::Ui, locale: Locale, display: &mut Option<PingDisplay>) {
+    group(ui, None, |ui| {
+        choice_row(
+            ui,
+            locale,
+            Key::PingDisplay,
+            display,
+            &[
+                (None, Key::Automatic),
+                (Some(PingDisplay::Time), Key::PingTime),
+                (Some(PingDisplay::Icon), Key::PingIcon),
+            ],
+        );
+    });
 }
 
 fn probe_form(
@@ -72,6 +76,11 @@ fn probe_form(
     if draft.value != previous {
         draft.outcome = None;
     }
+    save_probe_button(ui, locale, draft)
+}
+
+fn save_probe_button(ui: &mut egui::Ui, locale: Locale, draft: &ProbeSettingsDraft) -> bool {
+    let tr = |key| localization::text(locale, key);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let save = ui
             .add_enabled(draft.is_dirty(), primary_action(ui, tr(Key::Save)))
@@ -116,16 +125,7 @@ fn target_rows(
     let tr = |key| localization::text(locale, key);
     group(ui, None, |ui| {
         if method.uses_http_settings() {
-            choice_row(
-                ui,
-                locale,
-                Key::PingHttpMethod,
-                &mut draft.value.http_method,
-                &[
-                    (ProbeHttpMethod::Get, Key::PingGet),
-                    (ProbeHttpMethod::Head, Key::PingHead),
-                ],
-            );
+            http_method_row(ui, locale, &mut draft.value.http_method);
             divider(ui);
         }
         let (key, address) = if method == ProbeMethod::Icmp {
@@ -141,6 +141,34 @@ fn target_rows(
             );
         });
     });
+}
+
+fn http_method_row(ui: &mut egui::Ui, locale: Locale, method: &mut ProbeHttpMethod) {
+    choice_row(
+        ui,
+        locale,
+        Key::PingHttpMethod,
+        method,
+        &[
+            (ProbeHttpMethod::Get, Key::PingGet),
+            (ProbeHttpMethod::Head, Key::PingHead),
+        ],
+    );
+}
+
+fn strategy_row(ui: &mut egui::Ui, locale: Locale, strategy: &mut ProbeStrategy) {
+    choice_row(
+        ui,
+        locale,
+        Key::PingStrategy,
+        strategy,
+        &[
+            (ProbeStrategy::Last, Key::PingLast),
+            (ProbeStrategy::Minimum, Key::PingMinimum),
+            (ProbeStrategy::Average, Key::PingAverage),
+            (ProbeStrategy::Median, Key::PingMedian),
+        ],
+    );
 }
 
 fn measurement_rows(
@@ -161,21 +189,15 @@ fn measurement_rows(
         divider(ui);
         warmup_row(ui, locale, &mut draft.value, method);
         divider(ui);
-        choice_row(
-            ui,
-            locale,
-            Key::PingStrategy,
-            &mut draft.value.strategy,
-            &[
-                (ProbeStrategy::Last, Key::PingLast),
-                (ProbeStrategy::Minimum, Key::PingMinimum),
-                (ProbeStrategy::Average, Key::PingAverage),
-                (ProbeStrategy::Median, Key::PingMedian),
-            ],
-        );
+        strategy_row(ui, locale, &mut draft.value.strategy);
     });
+    warmup_help(ui, locale, method, &draft.value);
+}
+
+fn warmup_help(ui: &mut egui::Ui, locale: Locale, method: ProbeMethod, value: &ProbeSettings) {
+    let tr = |key| localization::text(locale, key);
     if method.uses_http_settings() {
-        let help = match warmup_state(&draft.value, method) {
+        let help = match warmup_state(value, method) {
             (_, false) => Key::PingWarmupMandatory,
             _ => Key::PingWarmupHelp,
         };

@@ -84,8 +84,10 @@ impl ClientApplication {
         let settings = self.resolved_probe_settings(profile)?;
         self.services.engine.prepare_profile_probe(
             profile,
-            self.active_probe_profile(),
-            self.reuse_active_proxy(),
+            crate::client::ProbeContext {
+                active: self.active_probe_profile(),
+                reuse_active_proxy: self.reuse_active_proxy(),
+            },
             &settings,
             self.probe_routing(uuid),
         )

@@ -70,7 +70,7 @@ impl ClientApplication {
         Ok(())
     }
 
-    fn probe_ids(&self, subscription_uuid: Option<&str>) -> Result<Vec<String>, ClientError> {
+    fn check_probe_group(&self, subscription_uuid: Option<&str>) -> Result<(), ClientError> {
         if let Some(uuid) = subscription_uuid
             && uuid != crate::session::MANUAL_GROUP
             && !self
@@ -81,6 +81,11 @@ impl ClientApplication {
         {
             return Err(ClientError::SubscriptionNotFound);
         }
+        Ok(())
+    }
+
+    fn probe_ids(&self, subscription_uuid: Option<&str>) -> Result<Vec<String>, ClientError> {
+        self.check_probe_group(subscription_uuid)?;
         let ids = self
             .catalog
             .profiles

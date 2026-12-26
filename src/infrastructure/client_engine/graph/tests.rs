@@ -14,62 +14,7 @@ fn profile() -> ProxyProfile {
         .unwrap()
         .remove(0);
     let mut container = first.clone();
-    container.protocol = ProxyProtocol::Graph(Box::new(ProxyGraph {
-        outbounds: vec![
-            GraphOutbound {
-                tag: "direct".into(),
-                kind: GraphOutboundKind::Proxy(Box::new(first)),
-            },
-            GraphOutbound {
-                tag: "blazer-outbound".into(),
-                kind: GraphOutboundKind::Proxy(Box::new(second)),
-            },
-            GraphOutbound {
-                tag: "system-direct".into(),
-                kind: GraphOutboundKind::Direct,
-            },
-            GraphOutbound {
-                tag: "reject".into(),
-                kind: GraphOutboundKind::Block,
-            },
-        ],
-        groups: vec![GraphGroup {
-            tag: "balanced".into(),
-            members: vec!["direct".into(), "blazer-outbound".into()],
-            strategy: GraphStrategy::RoundRobin,
-        }],
-        rules: vec![
-            GraphRule {
-                condition: GraphMatch::Domain(vec!["first.route.invalid".into()]),
-                target: GraphTarget::Outbound("direct".into()),
-            },
-            GraphRule {
-                condition: GraphMatch::DomainSuffix(vec!["route.invalid".into()]),
-                target: GraphTarget::Outbound("blazer-outbound".into()),
-            },
-            GraphRule {
-                condition: GraphMatch::Cidr(vec!["198.51.100.0/24".into()]),
-                target: GraphTarget::Group("balanced".into()),
-            },
-            GraphRule {
-                condition: GraphMatch::All(vec![
-                    GraphMatch::Network(vec![GraphNetwork::Tcp]),
-                    GraphMatch::Any(vec![
-                        GraphMatch::Domain(vec!["nested.invalid".into()]),
-                        GraphMatch::Cidr(vec!["2001:db8::/32".into()]),
-                    ]),
-                ]),
-                target: GraphTarget::Outbound("system-direct".into()),
-            },
-            GraphRule {
-                condition: GraphMatch::Domain(vec!["blocked.invalid".into()]),
-                target: GraphTarget::Outbound("reject".into()),
-            },
-        ],
-        default_target: GraphTarget::Group("balanced".into()),
-        dns: DnsPolicy::Automatic,
-        observatory: None,
-    }));
+    container.protocol = ProxyProtocol::Graph(Box::new(fixture_graph(first, second)));
     container
 }
 
@@ -116,20 +61,7 @@ fn least_ping_uses_a_selector_with_explicit_initial_fallback() {
 fn full_graph_preserves_every_outbound_group_and_ordered_policy() {
     let document: Value =
         serde_json::from_slice(&config::render(&profile(), 19080, None).unwrap()).unwrap();
-    assert_eq!(document["version"], 1);
-    assert_eq!(document["outbounds"].as_object().unwrap().len(), 3);
-    assert_eq!(
-        document["outbounds"]["blazer-graph-outbound-0"]["server"],
-        "127.0.0.1:1081"
-    );
-    assert_eq!(
-        document["outbounds"]["blazer-graph-outbound-1"]["server"],
-        "127.0.0.1:1082"
-    );
-    assert_eq!(
-        document["outbounds"]["blazer-graph-outbound-2"]["protocol"]["type"],
-        "direct"
-    );
+    check_outbounds(&document);
     let group = &document["groups"]["blazer-graph-group-0"];
     assert_eq!(group["type"], "round-robin");
     assert_eq!(
@@ -168,30 +100,7 @@ fn assert_provider_rules(rules: &[Value]) {
 
 #[test]
 fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
-    let routing = RoutingProfile {
-        overlay: None,
-        uuid: "local-policy".into(),
-        revision: 1,
-        input: RoutingInput {
-            anti_dpi: String::new(),
-            title: "Local policy".into(),
-            dns: DnsPolicy::System,
-            rules: vec![
-                RouteRule {
-                    target: RouteTarget::DomainSuffix("route.invalid".into()),
-                    action: RouteAction::Proxy,
-                },
-                RouteRule {
-                    target: RouteTarget::Cidr("198.51.100.0/24".into()),
-                    action: RouteAction::Block,
-                },
-                RouteRule {
-                    target: RouteTarget::Domain("first.route.invalid".into()),
-                    action: RouteAction::Direct,
-                },
-            ],
-        },
-    };
+    let routing = local_policy();
     let document: Value =
         serde_json::from_slice(&config::render(&profile(), 19080, Some(&routing)).unwrap())
             .unwrap();
@@ -199,23 +108,7 @@ fn user_proxy_rule_enters_provider_graph_before_later_user_rules() {
     let rules = document["routing"]["blazer-ingress"]["rules"]
         .as_array()
         .unwrap();
-    assert_eq!(rules.len(), 14);
-    assert_eq!(
-        rules[0]["match"],
-        json!({"all": [{"domain_suffix": ["route.invalid"]}, {"domain": ["first.route.invalid"]}]})
-    );
-    assert_eq!(rules[0]["action"]["target"], "blazer-graph-outbound-0");
-    assert_eq!(
-        rules[5]["match"],
-        json!({"domain_suffix": ["route.invalid"]})
-    );
-    assert_eq!(rules[5]["action"]["target"], "blazer-graph-group-0");
-    assert_eq!(rules[6]["action"]["type"], "reject");
-    assert_eq!(rules[7]["action"]["target"], "direct");
-    assert_eq!(
-        rules[8]["match"],
-        json!({"domain": ["first.route.invalid"]})
-    );
+    check_rule_order(rules);
     assert_eq!(listener["dns"], json!({"servers": ["system"]}));
 }
 
@@ -256,12 +149,7 @@ fn a_block_outbound_cannot_be_silently_used_as_a_proxy_group_member() {
 #[test]
 #[ignore = "requires the pinned Windows BlazeCore binary via BLAZER_TEST_BLAZECORE_EXE"]
 fn native_blazecore_accepts_full_graph_for_proxy_and_managed_tun() {
-    let executable =
-        std::path::PathBuf::from(std::env::var_os("BLAZER_TEST_BLAZECORE_EXE").unwrap());
-    assert_eq!(
-        super::super::file_sha256(&executable).unwrap(),
-        super::super::APPROVED_ENGINE_SHA256
-    );
+    let executable = trusted_engine();
     let directory =
         std::env::temp_dir().join(format!("blazer-graph-render-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
@@ -271,18 +159,167 @@ fn native_blazecore_accepts_full_graph_for_proxy_and_managed_tun() {
         super::super::managed_tunnel::render(&profile(), None).unwrap(),
     ];
     for document in documents {
-        std::fs::write(&path, document).unwrap();
-        let checked = super::super::private::hidden_command(&executable)
-            .arg("check")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            checked.status.success(),
-            "native graph rejected: {}",
-            String::from_utf8_lossy(&checked.stdout)
-        );
+        check_native(&path, &executable, &document);
     }
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+fn check_outbounds(document: &Value) {
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["outbounds"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        document["outbounds"]["blazer-graph-outbound-0"]["server"],
+        "127.0.0.1:1081"
+    );
+    assert_eq!(
+        document["outbounds"]["blazer-graph-outbound-1"]["server"],
+        "127.0.0.1:1082"
+    );
+    assert_eq!(
+        document["outbounds"]["blazer-graph-outbound-2"]["protocol"]["type"],
+        "direct"
+    );
+}
+
+fn local_policy() -> RoutingProfile {
+    RoutingProfile {
+        overlay: None,
+        uuid: "local-policy".into(),
+        revision: 1,
+        input: RoutingInput {
+            anti_dpi: String::new(),
+            title: "Local policy".into(),
+            dns: DnsPolicy::System,
+            rules: local_rules(),
+        },
+    }
+}
+
+fn check_rule_order(rules: &[Value]) {
+    assert_eq!(rules.len(), 14);
+    assert_eq!(
+        rules[0]["match"],
+        json!({"all": [{"domain_suffix": ["route.invalid"]}, {"domain": ["first.route.invalid"]}]})
+    );
+    assert_eq!(rules[0]["action"]["target"], "blazer-graph-outbound-0");
+    assert_eq!(
+        rules[5]["match"],
+        json!({"domain_suffix": ["route.invalid"]})
+    );
+    assert_eq!(rules[5]["action"]["target"], "blazer-graph-group-0");
+    assert_eq!(rules[6]["action"]["type"], "reject");
+    assert_eq!(rules[7]["action"]["target"], "direct");
+    assert_eq!(
+        rules[8]["match"],
+        json!({"domain": ["first.route.invalid"]})
+    );
+}
+
+fn fixture_graph(first: ProxyProfile, second: ProxyProfile) -> ProxyGraph {
+    ProxyGraph {
+        outbounds: graph_outbounds(first, second),
+        groups: vec![GraphGroup {
+            tag: "balanced".into(),
+            members: vec!["direct".into(), "blazer-outbound".into()],
+            strategy: GraphStrategy::RoundRobin,
+        }],
+        rules: graph_rules(),
+        default_target: GraphTarget::Group("balanced".into()),
+        dns: DnsPolicy::Automatic,
+        observatory: None,
+    }
+}
+fn graph_outbounds(first: ProxyProfile, second: ProxyProfile) -> Vec<GraphOutbound> {
+    vec![
+        GraphOutbound {
+            tag: "direct".into(),
+            kind: GraphOutboundKind::Proxy(Box::new(first)),
+        },
+        GraphOutbound {
+            tag: "blazer-outbound".into(),
+            kind: GraphOutboundKind::Proxy(Box::new(second)),
+        },
+        GraphOutbound {
+            tag: "system-direct".into(),
+            kind: GraphOutboundKind::Direct,
+        },
+        GraphOutbound {
+            tag: "reject".into(),
+            kind: GraphOutboundKind::Block,
+        },
+    ]
+}
+fn graph_rules() -> Vec<GraphRule> {
+    vec![
+        GraphRule {
+            condition: GraphMatch::Domain(vec!["first.route.invalid".into()]),
+            target: GraphTarget::Outbound("direct".into()),
+        },
+        GraphRule {
+            condition: GraphMatch::DomainSuffix(vec!["route.invalid".into()]),
+            target: GraphTarget::Outbound("blazer-outbound".into()),
+        },
+        GraphRule {
+            condition: GraphMatch::Cidr(vec!["198.51.100.0/24".into()]),
+            target: GraphTarget::Group("balanced".into()),
+        },
+        nested_rule(),
+        GraphRule {
+            condition: GraphMatch::Domain(vec!["blocked.invalid".into()]),
+            target: GraphTarget::Outbound("reject".into()),
+        },
+    ]
+}
+fn nested_rule() -> GraphRule {
+    GraphRule {
+        condition: GraphMatch::All(vec![
+            GraphMatch::Network(vec![GraphNetwork::Tcp]),
+            GraphMatch::Any(vec![
+                GraphMatch::Domain(vec!["nested.invalid".into()]),
+                GraphMatch::Cidr(vec!["2001:db8::/32".into()]),
+            ]),
+        ]),
+        target: GraphTarget::Outbound("system-direct".into()),
+    }
+}
+fn local_rules() -> Vec<RouteRule> {
+    vec![
+        RouteRule {
+            target: RouteTarget::DomainSuffix("route.invalid".into()),
+            action: RouteAction::Proxy,
+        },
+        RouteRule {
+            target: RouteTarget::Cidr("198.51.100.0/24".into()),
+            action: RouteAction::Block,
+        },
+        RouteRule {
+            target: RouteTarget::Domain("first.route.invalid".into()),
+            action: RouteAction::Direct,
+        },
+    ]
+}
+#[cfg(windows)]
+fn trusted_engine() -> std::path::PathBuf {
+    let executable =
+        std::path::PathBuf::from(std::env::var_os("BLAZER_TEST_BLAZECORE_EXE").unwrap());
+    assert_eq!(
+        super::super::file_sha256(&executable).unwrap(),
+        super::super::APPROVED_ENGINE_SHA256
+    );
+    executable
+}
+#[cfg(windows)]
+fn check_native(path: &std::path::Path, executable: &std::path::Path, document: &[u8]) {
+    std::fs::write(path, document).unwrap();
+    let checked = super::super::private::hidden_command(executable)
+        .arg("check")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "native graph rejected: {}",
+        String::from_utf8_lossy(&checked.stdout)
+    );
 }

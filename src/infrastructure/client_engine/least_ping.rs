@@ -37,21 +37,72 @@ pub struct Prepared {
     activation: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum ObserverMode {
+    #[cfg(not(target_os = "android"))]
+    Process,
+    Embedded,
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    Named,
+}
+
+impl ObserverMode {
+    fn named(self) -> bool {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            matches!(self, Self::Named)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn controller(
+        self,
+        reservations: &mut Vec<TcpListener>,
+    ) -> Result<Option<SocketAddr>, ClientError> {
+        matches!(self, Self::Process)
+            .then(|| reserve(reservations))
+            .transpose()
+    }
+}
+
 impl Prepared {
+    fn spawn(
+        self,
+        control: Arc<dyn SelectorControl>,
+        ready: mpsc::SyncSender<Result<(), ClientError>>,
+    ) -> Result<Monitor, ClientError> {
+        let signal = Arc::new(CancellationSignal::default());
+        let stopped = Cancellation::new(Arc::clone(&signal), 1);
+        let status = Arc::new(Mutex::new(None));
+        let finished_status = Arc::clone(&status);
+        let (done, completion) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("blazer-observatory".into())
+            .spawn(move || {
+                let result = worker::execute(self, control, stopped, ready);
+                if let Ok(mut status) = finished_status.lock() {
+                    *status = Some(result);
+                }
+                let _ = done.send(());
+            })
+            .map_err(|_| ClientError::EngineStart)?;
+        Ok(Monitor::new(signal, thread, completion, status))
+    }
+
     #[cfg(not(target_os = "android"))]
     pub(super) fn for_profile(profile: &ProxyProfile) -> Result<Option<Self>, ClientError> {
-        Self::prepare(profile, false, false)
+        Self::prepare(profile, ObserverMode::Process)
     }
 
     pub fn for_embedded_profile(profile: &ProxyProfile) -> Result<Option<Self>, ClientError> {
-        Self::prepare(profile, true, false)
+        Self::prepare(profile, ObserverMode::Embedded)
     }
 
-    fn prepare(
-        profile: &ProxyProfile,
-        embedded: bool,
-        named: bool,
-    ) -> Result<Option<Self>, ClientError> {
+    fn prepare(profile: &ProxyProfile, mode: ObserverMode) -> Result<Option<Self>, ClientError> {
         if !graph::needs_observer(profile) {
             return Ok(None);
         }
@@ -61,43 +112,26 @@ impl Prepared {
         graph::validate(provider)?;
         let mut reservations = Vec::new();
         #[cfg(not(target_os = "android"))]
-        let controller = if embedded {
-            None
-        } else {
-            Some(reserve(&mut reservations)?)
-        };
-        #[cfg(target_os = "android")]
-        let _ = embedded;
-        let observatory = provider
-            .observatory
-            .as_ref()
-            .ok_or(ClientError::UnsupportedFeature)?;
-        let mut members = observatory.members.clone();
-        members.sort();
-        let mut endpoints = Vec::new();
-        for tag in members {
-            let outbound = provider
-                .outbounds
-                .iter()
-                .find(|outbound| outbound.tag == tag)
-                .ok_or(ClientError::InvalidInput)?;
-            let proxy = matches!(outbound.kind, GraphOutboundKind::Proxy(_));
-            let address = (proxy && !named)
-                .then(|| reserve(&mut reservations))
-                .transpose()?;
-            let member = (proxy && named)
-                .then(|| graph::member_name(provider, &tag))
-                .transpose()?;
-            endpoints.push(Endpoint {
-                tag,
-                address,
-                member,
-            });
-        }
-        Ok(Some(Self {
-            graph: Arc::new((**provider).clone()),
-            #[cfg(not(target_os = "android"))]
+        let controller = mode.controller(&mut reservations)?;
+        let endpoints = Self::endpoints(provider, mode, &mut reservations)?;
+        let prepared = Self::new(provider, endpoints, reservations);
+        #[cfg(not(target_os = "android"))]
+        let prepared = Self {
             controller,
+            ..prepared
+        };
+        Ok(Some(prepared))
+    }
+
+    fn new(
+        provider: &ProxyGraph,
+        endpoints: Vec<Endpoint>,
+        reservations: Vec<TcpListener>,
+    ) -> Self {
+        Self {
+            graph: Arc::new(provider.clone()),
+            #[cfg(not(target_os = "android"))]
+            controller: None,
             secret: Secret::new(format!(
                 "{}{}",
                 uuid::Uuid::new_v4().simple(),
@@ -106,7 +140,49 @@ impl Prepared {
             endpoints,
             reservations,
             activation: None,
-        }))
+        }
+    }
+
+    fn endpoints(
+        provider: &ProxyGraph,
+        mode: ObserverMode,
+        reservations: &mut Vec<TcpListener>,
+    ) -> Result<Vec<Endpoint>, ClientError> {
+        let observatory = provider
+            .observatory
+            .as_ref()
+            .ok_or(ClientError::UnsupportedFeature)?;
+        let mut members = observatory.members.clone();
+        members.sort();
+        members
+            .into_iter()
+            .map(|tag| Self::endpoint(provider, tag, mode.named(), reservations))
+            .collect()
+    }
+
+    fn endpoint(
+        provider: &ProxyGraph,
+        tag: String,
+        named: bool,
+        reservations: &mut Vec<TcpListener>,
+    ) -> Result<Endpoint, ClientError> {
+        let outbound = provider
+            .outbounds
+            .iter()
+            .find(|outbound| outbound.tag == tag)
+            .ok_or(ClientError::InvalidInput)?;
+        let proxy = matches!(outbound.kind, GraphOutboundKind::Proxy(_));
+        let address = (proxy && !named)
+            .then(|| reserve(reservations))
+            .transpose()?;
+        let member = (proxy && named)
+            .then(|| graph::member_name(provider, &tag))
+            .transpose()?;
+        Ok(Endpoint {
+            tag,
+            address,
+            member,
+        })
     }
 
     #[cfg(not(target_os = "android"))]
@@ -157,29 +233,8 @@ impl Prepared {
         cancel: &Cancellation,
         control: Arc<dyn SelectorControl>,
     ) -> Result<Monitor, ClientError> {
-        let signal = Arc::new(CancellationSignal::default());
-        let stopped = Cancellation::new(Arc::clone(&signal), 1);
-        let status = Arc::new(Mutex::new(None));
-        let finished_status = Arc::clone(&status);
         let (ready, readiness) = mpsc::sync_channel(1);
-        let (done, completion) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("blazer-observatory".into())
-            .spawn(move || {
-                let result = worker::execute(self, control, stopped, ready);
-                if let Ok(mut status) = finished_status.lock() {
-                    *status = Some(result);
-                }
-                let _ = done.send(());
-            })
-            .map_err(|_| ClientError::EngineStart)?;
-        let mut monitor = Monitor {
-            signal,
-            thread: Some(thread),
-            completion,
-            active: None,
-            status,
-        };
+        let mut monitor = self.spawn(control, ready)?;
         if let Err(error) = await_ready(readiness, cancel) {
             monitor.stop()?;
             return Err(error);
@@ -188,15 +243,41 @@ impl Prepared {
     }
 }
 
+type MonitorStatus = Arc<Mutex<Option<Result<(), ClientError>>>>;
+
 pub struct Monitor {
     active: Option<Arc<Mutex<bool>>>,
     signal: Arc<CancellationSignal>,
     thread: Option<JoinHandle<()>>,
     completion: mpsc::Receiver<()>,
-    status: Arc<Mutex<Option<Result<(), ClientError>>>>,
+    status: MonitorStatus,
 }
 
 impl Monitor {
+    fn cancel(&mut self) {
+        self.signal.cancel(1);
+        if let Some(active) = self.active.take()
+            && let Ok(mut enabled) = active.lock()
+        {
+            *enabled = false;
+        }
+    }
+
+    fn new(
+        signal: Arc<CancellationSignal>,
+        thread: JoinHandle<()>,
+        completion: mpsc::Receiver<()>,
+        status: MonitorStatus,
+    ) -> Self {
+        Self {
+            signal,
+            thread: Some(thread),
+            completion,
+            active: None,
+            status,
+        }
+    }
+
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -215,12 +296,7 @@ impl Monitor {
     }
 
     pub fn stop(&mut self) -> Result<(), ClientError> {
-        self.signal.cancel(1);
-        if let Some(active) = self.active.take()
-            && let Ok(mut enabled) = active.lock()
-        {
-            *enabled = false;
-        }
+        self.cancel();
         if self.thread.is_none() {
             return Ok(());
         }

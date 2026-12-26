@@ -112,15 +112,18 @@ impl AndroidPlatform {
                 return Ok(None);
             }
             let reply = JString::cast_local(env, result)?;
-            let units = env
-                .call_method(&reply, jni_str!("length"), jni_sig!("()I"), &[])?
-                .i()?;
-            if units < 0 || units as usize > runtime_protocol::MAX_MESSAGE_BYTES {
-                return Ok(None);
-            }
-            let decoded = reply.try_to_string(env)?;
-            Ok((decoded.len() <= runtime_protocol::MAX_MESSAGE_BYTES).then_some(decoded))
+            Self::decode_reply(env, reply)
         })
+    }
+    fn decode_reply(env: &mut Env<'_>, reply: JString<'_>) -> jni::errors::Result<Option<String>> {
+        let units = env
+            .call_method(&reply, jni_str!("length"), jni_sig!("()I"), &[])?
+            .i()?;
+        if units < 0 || units as usize > runtime_protocol::MAX_MESSAGE_BYTES {
+            return Ok(None);
+        }
+        let decoded = reply.try_to_string(env)?;
+        Ok((decoded.len() <= runtime_protocol::MAX_MESSAGE_BYTES).then_some(decoded))
     }
 
     fn tunnel_handle(&self) -> jni::errors::Result<i64> {

@@ -3,7 +3,11 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU16;
+mod profile;
+mod telemetry;
+pub use profile::*;
 use std::sync::Arc;
+pub use telemetry::{TelemetryMode, TelemetrySettings};
 
 mod graph;
 mod probe;
@@ -147,283 +151,6 @@ impl fmt::Debug for SubscriptionHttpError {
         f.debug_struct("SubscriptionHttpError")
             .field("status", &self.status)
             .finish_non_exhaustive()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxyProtocol {
-    Graph(Box<ProxyGraph>),
-    Native(NativeProxy),
-    Socks5 {
-        username: Option<Secret>,
-        password: Option<Secret>,
-    },
-    Http {
-        username: Option<Secret>,
-        password: Option<Secret>,
-    },
-    Vless {
-        user_uuid: Secret,
-        vision: bool,
-        encryption: Option<Secret>,
-    },
-    Vmess {
-        user_uuid: Secret,
-        cipher: String,
-    },
-    Trojan {
-        password: Secret,
-    },
-    Hysteria2 {
-        password: Secret,
-        salamander_password: Option<Secret>,
-        udp_enabled: bool,
-    },
-    Shadowsocks {
-        cipher: String,
-        password: Secret,
-    },
-}
-
-impl ProxyProtocol {
-    pub fn is_wireguard(&self) -> bool {
-        matches!(
-            self,
-            Self::Native(NativeProxy {
-                kind: NativeProxyKind::WireGuard | NativeProxyKind::AmneziaWg,
-                ..
-            })
-        )
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Graph(_) => "Xray graph",
-            Self::Native(proxy) => proxy.kind.name(),
-            Self::Socks5 { .. } => "SOCKS5",
-            Self::Http { .. } => "HTTP",
-            Self::Vless { .. } => "VLESS",
-            Self::Vmess { .. } => "VMess",
-            Self::Trojan { .. } => "Trojan",
-            Self::Hysteria2 { .. } => "Hysteria2",
-            Self::Shadowsocks { .. } => "Shadowsocks",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeProxy {
-    pub kind: NativeProxyKind,
-    pub settings: Secret,
-    pub dns_servers: Vec<std::net::IpAddr>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeProxyKind {
-    WireGuard,
-    AmneziaWg,
-    Hysteria2,
-    Tuic,
-    Http,
-    Socks5,
-    Shadowsocks,
-    Snell,
-    Vless,
-    Vmess,
-    Trojan,
-    AnyTls,
-    NaiveProxy,
-    PortForward,
-}
-
-impl NativeProxyKind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::WireGuard => "WireGuard",
-            Self::AmneziaWg => "AmneziaWG",
-            Self::Hysteria2 => "Hysteria2",
-            Self::Tuic => "TUIC",
-            Self::Http => "HTTP",
-            Self::Socks5 => "SOCKS5",
-            Self::Shadowsocks => "Shadowsocks",
-            Self::Snell => "Snell",
-            Self::Vless => "VLESS",
-            Self::Vmess => "VMess",
-            Self::Trojan => "Trojan",
-            Self::AnyTls => "AnyTLS",
-            Self::NaiveProxy => "NaiveProxy",
-            Self::PortForward => "Port forward",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxyTransport {
-    Tcp,
-    Udp,
-    WebSocket {
-        path: String,
-        host: Option<String>,
-        early_data: Option<WebSocketEarlyData>,
-    },
-    Xhttp {
-        path: String,
-        host: Option<String>,
-        mode: XhttpMode,
-        metadata: XhttpMetadata,
-        packet: XhttpPacketOptions,
-    },
-    Quic {
-        certificate_sha256: Option<String>,
-    },
-}
-
-impl ProxyTransport {
-    pub const fn has_tcp_endpoint(&self) -> bool {
-        !matches!(self, Self::Udp | Self::Quic { .. })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebSocketEarlyData {
-    pub max_bytes: NonZeroU16,
-    pub header_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum XhttpMode {
-    Auto,
-    PacketUp,
-    StreamUp,
-    StreamOne,
-}
-
-impl XhttpMode {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::PacketUp => "packet-up",
-            Self::StreamUp => "stream-up",
-            Self::StreamOne => "stream-one",
-        }
-    }
-}
-
-impl std::str::FromStr for XhttpMode {
-    type Err = ClientError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "packet-up" => Ok(Self::PacketUp),
-            "stream-up" => Ok(Self::StreamUp),
-            "stream-one" => Ok(Self::StreamOne),
-            _ => Err(ClientError::UnsupportedFeature),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxySecurity {
-    None,
-    Tls {
-        server_name: String,
-        allow_insecure: bool,
-        alpn: AlpnProtocols,
-        fingerprint: Option<TlsFingerprint>,
-    },
-    Reality {
-        server_name: String,
-        public_key: String,
-        short_id: String,
-        fingerprint: Option<TlsFingerprint>,
-    },
-}
-
-impl ProxySecurity {
-    pub fn fingerprint(&self) -> Option<&TlsFingerprint> {
-        match self {
-            Self::Tls { fingerprint, .. } | Self::Reality { fingerprint, .. } => {
-                fingerprint.as_ref()
-            }
-            Self::None => None,
-        }
-    }
-}
-
-/// An opaque TLS fingerprint identifier. The connection adapter checks support.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsFingerprint(Arc<str>);
-
-impl TlsFingerprint {
-    pub fn parse(identifier: &str) -> Result<Self, ClientError> {
-        if identifier.is_empty()
-            || identifier.len() > 64
-            || !identifier.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-            })
-        {
-            return Err(ClientError::InvalidInput);
-        }
-        Ok(Self(Arc::from(identifier)))
-    }
-
-    pub fn name(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AlpnProtocols(Vec<String>);
-
-impl AlpnProtocols {
-    pub fn new(protocols: Vec<String>) -> Result<Self, ClientError> {
-        // TLS ALPN names have a one-byte length within a two-byte length-prefixed list.
-        let encoded_len = protocols.iter().try_fold(2usize, |total, protocol| {
-            if !(1..=usize::from(u8::MAX)).contains(&protocol.len()) {
-                return Err(ClientError::InvalidInput);
-            }
-            Ok(total + 1 + protocol.len())
-        })?;
-        if encoded_len > usize::from(u16::MAX) {
-            return Err(ClientError::InvalidInput);
-        }
-        Ok(Self(protocols))
-    }
-
-    pub fn as_slice(&self) -> &[String] {
-        &self.0
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyProfile {
-    pub profile_uuid: String,
-    pub name: String,
-    pub source: Option<Secret>,
-    pub host: String,
-    pub port: u16,
-    pub protocol: ProxyProtocol,
-    pub transport: ProxyTransport,
-    pub security: ProxySecurity,
-}
-
-impl ProxyProfile {
-    pub fn same_identity(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.host == other.host
-            && self.port == other.port
-            && self.protocol.name() == other.protocol.name()
-    }
-
-    pub fn same_connection_settings(&self, other: &Self) -> bool {
-        self.protocol == other.protocol
-            && self.transport == other.transport
-            && self.security == other.security
     }
 }
 
@@ -590,89 +317,6 @@ impl Subscription {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TelemetrySettings {
-    pub mode: TelemetryMode,
-    pub endpoint: Option<String>,
-    pub bearer_token: Option<Secret>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum TelemetryMode {
-    #[default]
-    Default,
-    Disabled,
-    Manual,
-}
-
-impl TelemetrySettings {
-    pub fn validate(&self) -> Result<(), ClientError> {
-        if self.mode == TelemetryMode::Manual && self.endpoint.is_none() {
-            return Err(ClientError::InvalidUrl);
-        }
-        if let Some(endpoint) = self.endpoint.as_deref() {
-            Self::validate_endpoint(endpoint)?;
-        }
-        if let Some(bearer) = &self.bearer_token {
-            Self::validate_bearer_token(bearer.expose())?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_bearer_token(token: &str) -> Result<(), ClientError> {
-        if token.is_empty()
-            || token.len() > 4096
-            || !token.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(ClientError::InvalidInput);
-        }
-        Ok(())
-    }
-
-    pub fn validate_transport(endpoint: &str, has_credentials: bool) -> Result<(), ClientError> {
-        let (scheme, location) = endpoint.split_once("://").ok_or(ClientError::InvalidUrl)?;
-        let authority = location.split('/').next().unwrap_or_default();
-        if has_credentials && scheme.eq_ignore_ascii_case("http") && !telemetry_loopback(authority)
-        {
-            return Err(ClientError::InvalidUrl);
-        }
-        Ok(())
-    }
-
-    pub fn validate_endpoint(endpoint: &str) -> Result<(), ClientError> {
-        let (scheme, location) = endpoint.split_once("://").ok_or(ClientError::InvalidUrl)?;
-        let authority = location.split('/').next().unwrap_or_default();
-        if !["http", "https"]
-            .iter()
-            .any(|name| scheme.eq_ignore_ascii_case(name))
-            || authority.is_empty()
-            || authority.contains('@')
-            || endpoint.contains(['?', '#', '\\'])
-            || endpoint.len() > crate::provider::MAX_METADATA_VALUE_BYTES
-            || endpoint
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-        {
-            return Err(ClientError::InvalidUrl);
-        }
-        Ok(())
-    }
-}
-
-fn telemetry_loopback(authority: &str) -> bool {
-    if let Some(ipv6) = authority.strip_prefix('[') {
-        return ipv6
-            .split_once(']')
-            .and_then(|(host, _)| host.parse::<std::net::Ipv6Addr>().ok())
-            .is_some_and(|host| host.is_loopback());
-    }
-    authority
-        .split(':')
-        .next()
-        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
-        .is_some_and(|host| host.is_loopback())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientSettings {
     pub probe: ProbeSettings,
@@ -725,6 +369,18 @@ impl Catalog {
         if self.profile_count() > MAX_PROFILES || self.subscriptions.len() > MAX_SUBSCRIPTIONS {
             return Err(ClientError::PayloadTooLarge);
         }
+        self.validate_endpoints()?;
+        self.validate_subscriptions()?;
+        if let Some(user_agent) = &self.settings.subscription_user_agent {
+            validate_subscription_user_agent(user_agent.expose())?;
+        }
+        self.settings.telemetry.validate()?;
+        self.settings.probe.validate()?;
+        self.validate_local_profile()?;
+        self.routing.validate(&self.subscriptions)
+    }
+
+    fn validate_endpoints(&self) -> Result<(), ClientError> {
         let mut endpoint_count = 0usize;
         for item in &self.profiles {
             let count = if let ProxyProtocol::Graph(graph) = &item.profile.protocol {
@@ -738,6 +394,10 @@ impl Catalog {
         if endpoint_count > MAX_PROFILES {
             return Err(ClientError::PayloadTooLarge);
         }
+        Ok(())
+    }
+
+    fn validate_subscriptions(&self) -> Result<(), ClientError> {
         for subscription in &self.subscriptions {
             Subscription::validate_title(&subscription.title)?;
             subscription.provider.metadata.validate()?;
@@ -745,11 +405,10 @@ impl Catalog {
                 profile.validate()?;
             }
         }
-        if let Some(user_agent) = &self.settings.subscription_user_agent {
-            validate_subscription_user_agent(user_agent.expose())?;
-        }
-        self.settings.telemetry.validate()?;
-        self.settings.probe.validate()?;
+        Ok(())
+    }
+
+    fn validate_local_profile(&self) -> Result<(), ClientError> {
         let mut local = self
             .profiles
             .iter()
@@ -762,7 +421,7 @@ impl Catalog {
         if local.next().is_some() {
             return Err(ClientError::InvalidInput);
         }
-        self.routing.validate(&self.subscriptions)
+        Ok(())
     }
 
     pub fn profile_count(&self) -> usize {

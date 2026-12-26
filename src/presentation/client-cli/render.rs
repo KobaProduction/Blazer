@@ -7,55 +7,7 @@ use client_core::{
 use crate::command::Completion;
 
 pub fn help() {
-    println!("Usage: blazer --cli <command>");
-    println!("  status | profiles | subscriptions | settings | diagnostics");
-    println!("  import");
-    println!("  profile select|remove|test <uuid>");
-    println!("  profiles test [manual] | subscription test <uuid>");
-    println!("  subscription add <title> | edit|rename <uuid> <title>");
-    println!("  subscription refresh|remove|fallback|clear-fallback <uuid>");
-    println!("  subscription approve|reject <uuid> <nonce>");
-    println!("  language en|ru");
-    println!("  mode proxy|system-proxy|tun");
-    println!("  local-proxy-port <0-65535>");
-    println!("  ping-settings");
-    println!(
-        "  ping-settings tun <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
-    );
-    println!(
-        "  ping-settings <auto|tcp|icmp|proxy> <get|head> <timeout-ms> <warmup|cold> <1-5> <last|min|average|median>"
-    );
-    println!("Ping settings updates read the HTTP(S) check URL from stdin until EOF.");
-    println!(
-        "HTTPS probes always warm the connection before recording samples, including when cold is selected."
-    );
-    println!("  runtime select <uuid> | runtime profile <active-uuid> < profile.json");
-    println!("  runtime status | runtime save | runtime rollback | runtime revert");
-    println!(
-        "  runtime anti-dpi <routing-uuid> < policy.json | runtime wireguard <active-uuid> < profile.json"
-    );
-    println!("  wireguard import < profile.conf | wireguard edit <uuid> < profile.json");
-    println!("  wireguard export <uuid> > profile.json (includes private keys)");
-    println!("  anti-dpi export <profile-uuid> > policy.json");
-    println!("  routing source <subscription-uuid> <auto|global|off>");
-    println!("  anti-dpi show <profile-uuid> | anti-dpi set <profile-uuid> < policy.json");
-    println!("  anti-dpi source <subscription-uuid> <auto|off|global|profile-uuid>");
-    println!("  routing | routing show <profile-uuid>");
-    println!("  routing add <title> | routing edit <profile-uuid> <title>");
-    println!("  routing copy <profile-uuid> <title>");
-    println!("  routing remove <profile-uuid>");
-    println!("  routing assign <global|subscription-uuid> <profile-uuid|none> <enabled|disabled>");
-    println!("  routing dns <profile-uuid> <automatic|system|tcp|tls|https> [parameters]");
-    println!("  proxy | system-proxy | tun");
-    println!("Import, subscription add, edit and fallback read their input from stdin until EOF.");
-    println!("Connection commands serve the selected profile until Enter or EOF on stdin.");
-    println!("Routing add and edit read ordered lines from stdin until EOF.");
-    println!("  <proxy|direct|block> <domain|suffix|cidr> <target>");
-    println!("  dns <policy> [parameters] (optional, defaults to automatic)");
-    println!("DNS parameters");
-    println!("  tcp <ip:port>");
-    println!("  tls <ip:port> <server-name>");
-    println!("  https <ip:port> <server-name> <path>");
+    print!("{}", include_str!("help.txt"));
 }
 
 pub fn status(snapshot: &ClientSnapshot, engine_present: bool) {
@@ -69,6 +21,16 @@ pub fn status(snapshot: &ClientSnapshot, engine_present: bool) {
         "connect_enabled={}",
         engine_present && snapshot.selected_profile_uuid.is_some()
     );
+    mode_capabilities(snapshot);
+    let telemetry = if snapshot.telemetry_export_configured {
+        "configured"
+    } else {
+        "not_configured"
+    };
+    println!("telemetry_export={telemetry}");
+}
+
+fn mode_capabilities(snapshot: &ClientSnapshot) {
     println!(
         "local_proxy_supported={}",
         snapshot.mode_capabilities.local_proxy
@@ -82,12 +44,6 @@ pub fn status(snapshot: &ClientSnapshot, engine_present: bool) {
         snapshot.mode_capabilities.system_proxy
     );
     println!("tun_supported={}", snapshot.mode_capabilities.tun);
-    let telemetry = if snapshot.telemetry_export_configured {
-        "configured"
-    } else {
-        "not_configured"
-    };
-    println!("telemetry_export={telemetry}");
 }
 
 pub fn profiles(snapshot: &ClientSnapshot) {
@@ -103,19 +59,17 @@ pub fn profiles(snapshot: &ClientSnapshot) {
             profile.name,
         );
     }
+    unavailable_profiles(snapshot);
+}
+
+fn unavailable_profiles(snapshot: &ClientSnapshot) {
     for subscription in &snapshot.subscriptions {
         let uuid = &subscription.subscription_uuid;
         let Some(profiles) = snapshot.unavailable_profiles.get(uuid) else {
             continue;
         };
         for profile in profiles {
-            let reason = match profile.reason {
-                ProfileUnavailableReason::Unsupported => "unsupported",
-                ProfileUnavailableReason::UnsupportedXhttpUploadMethod => {
-                    "unsupported_xhttp_upload_method"
-                }
-                ProfileUnavailableReason::Invalid => "invalid",
-            };
+            let reason = unavailable_reason(profile.reason);
             let name = if profile.name.is_empty() {
                 "Unnamed server"
             } else {
@@ -126,6 +80,14 @@ pub fn profiles(snapshot: &ClientSnapshot) {
                 "profile_unavailable={reason} protocol={protocol} subscription={uuid} name={name:?}"
             );
         }
+    }
+}
+
+fn unavailable_reason(reason: ProfileUnavailableReason) -> &'static str {
+    match reason {
+        ProfileUnavailableReason::Unsupported => "unsupported",
+        ProfileUnavailableReason::UnsupportedXhttpUploadMethod => "unsupported_xhttp_upload_method",
+        ProfileUnavailableReason::Invalid => "invalid",
     }
 }
 
@@ -164,6 +126,10 @@ pub fn subscriptions(snapshot: &ClientSnapshot) {
             );
         }
     }
+    provider_changes(snapshot);
+}
+
+fn provider_changes(snapshot: &ClientSnapshot) {
     for provider in &snapshot.provider_subscriptions {
         for preview in &provider.pending {
             println!(
@@ -196,16 +162,8 @@ pub fn settings(snapshot: &ClientSnapshot) {
 
 pub fn ping_settings(snapshot: &ClientSnapshot) {
     let settings = &snapshot.probe_settings;
-    let http_method = match settings.http_method {
-        ProbeHttpMethod::Get => "get",
-        ProbeHttpMethod::Head => "head",
-    };
-    let strategy = match settings.strategy {
-        ProbeStrategy::Last => "last",
-        ProbeStrategy::Minimum => "min",
-        ProbeStrategy::Average => "average",
-        ProbeStrategy::Median => "median",
-    };
+    let http_method = http_method_label(settings.http_method);
+    let strategy = strategy_label(settings.strategy);
     println!("ping_method={}", probe_method_label(settings.method));
     println!(
         "ping_tun_method={}",
@@ -222,6 +180,22 @@ pub fn ping_settings(snapshot: &ClientSnapshot) {
     println!("ping_strategy={strategy}");
     println!("ping_url={}", settings.url);
     println!("ping_icmp_target={}", settings.icmp_target);
+}
+
+fn http_method_label(method: ProbeHttpMethod) -> &'static str {
+    match method {
+        ProbeHttpMethod::Get => "get",
+        ProbeHttpMethod::Head => "head",
+    }
+}
+
+fn strategy_label(strategy: ProbeStrategy) -> &'static str {
+    match strategy {
+        ProbeStrategy::Last => "last",
+        ProbeStrategy::Minimum => "min",
+        ProbeStrategy::Average => "average",
+        ProbeStrategy::Median => "median",
+    }
 }
 
 fn probe_method_label(method: ProbeMethod) -> &'static str {
@@ -244,37 +218,51 @@ pub fn diagnostics(snapshot: &ClientSnapshot) {
 }
 
 pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), ClientError> {
-    let routing = &snapshot.routing;
     if let Some(uuid) = uuid {
-        let profile = routing
-            .catalog
-            .lookup(uuid)
-            .ok_or(ClientError::RoutingProfileMissing)?;
-        println!(
-            "routing_profile={} revision={} title={:?}",
-            profile.uuid, profile.revision, profile.input.title
-        );
-        dns(&profile.input.dns);
-        if !profile.input.anti_dpi.is_empty() {
-            println!("anti_dpi={}", profile.input.anti_dpi);
-        }
-        for rule in &profile.input.rules {
-            let action = match rule.action {
-                RouteAction::Proxy => "proxy",
-                RouteAction::Direct => "direct",
-                RouteAction::Block => "block",
-            };
-            let (kind, value) = match &rule.target {
-                RouteTarget::Domain(value) => ("domain", value),
-                RouteTarget::DomainSuffix(value) => ("suffix", value),
-                RouteTarget::Cidr(value) => ("cidr", value),
-                RouteTarget::Predicate(value) => ("json", value),
-            };
-            println!("{action} {kind} {value}");
-        }
-        return Ok(());
+        return routing_profile(snapshot, uuid);
     }
+    routing_status(snapshot);
+    routing_catalog(&snapshot.routing.catalog);
+    Ok(())
+}
 
+fn routing_profile(snapshot: &ClientSnapshot, uuid: &str) -> Result<(), ClientError> {
+    let profile = snapshot
+        .routing
+        .catalog
+        .lookup(uuid)
+        .ok_or(ClientError::RoutingProfileMissing)?;
+    println!(
+        "routing_profile={} revision={} title={:?}",
+        profile.uuid, profile.revision, profile.input.title
+    );
+    dns(&profile.input.dns);
+    if !profile.input.anti_dpi.is_empty() {
+        println!("anti_dpi={}", profile.input.anti_dpi);
+    }
+    for rule in &profile.input.rules {
+        render_rule(rule);
+    }
+    Ok(())
+}
+
+fn render_rule(rule: &client_core::RouteRule) {
+    let action = match rule.action {
+        RouteAction::Proxy => "proxy",
+        RouteAction::Direct => "direct",
+        RouteAction::Block => "block",
+    };
+    let (kind, value) = match &rule.target {
+        RouteTarget::Domain(value) => ("domain", value),
+        RouteTarget::DomainSuffix(value) => ("suffix", value),
+        RouteTarget::Cidr(value) => ("cidr", value),
+        RouteTarget::Predicate(value) => ("json", value),
+    };
+    println!("{action} {kind} {value}");
+}
+
+fn routing_status(snapshot: &ClientSnapshot) {
+    let routing = &snapshot.routing;
     println!(
         "routing_local_proxy_supported={}",
         routing.local_proxy_available
@@ -290,13 +278,16 @@ pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), Clie
     );
     routing_selection("routing_saved", routing.saved.as_ref());
     routing_selection("routing_active", routing.active.as_ref());
-    for profile in &routing.catalog.profiles {
+}
+
+fn routing_catalog(catalog: &client_core::RoutingCatalog) {
+    for profile in &catalog.profiles {
         println!(
             "routing_profile={} revision={} title={:?}",
             profile.uuid, profile.revision, profile.input.title
         );
     }
-    for (uuid, assignment) in &routing.catalog.assignments {
+    for (uuid, assignment) in &catalog.assignments {
         println!(
             "routing_subscription={} profile={} enabled={} ignore_provider={} anti_dpi_source={}",
             uuid,
@@ -306,7 +297,6 @@ pub fn routing(snapshot: &ClientSnapshot, uuid: Option<&str>) -> Result<(), Clie
             assignment.anti_dpi_source.as_deref().unwrap_or("auto")
         );
     }
-    Ok(())
 }
 
 fn dns(policy: &DnsPolicy) {
@@ -342,18 +332,7 @@ pub fn completion(completion: Completion, snapshot: &ClientSnapshot) -> Result<(
     match completion {
         Completion::Imported => println!("import=ok"),
         Completion::Updated => println!("command=ok"),
-        Completion::RoutingSaved => {
-            let routing = &snapshot.routing;
-            let profile = routing
-                .last_saved_profile_uuid
-                .as_deref()
-                .and_then(|uuid| routing.catalog.lookup(uuid))
-                .ok_or(ClientError::RoutingProfileMissing)?;
-            println!(
-                "routing_profile_saved={} revision={}",
-                profile.uuid, profile.revision
-            );
-        }
+        Completion::RoutingSaved => saved_routing(snapshot)?,
         Completion::Probe(uuid) => {
             let result = snapshot
                 .profile_latencies
@@ -363,6 +342,20 @@ pub fn completion(completion: Completion, snapshot: &ClientSnapshot) -> Result<(
         }
         Completion::ProbeProfiles => probe_results(snapshot),
     }
+    Ok(())
+}
+
+fn saved_routing(snapshot: &ClientSnapshot) -> Result<(), ClientError> {
+    let routing = &snapshot.routing;
+    let profile = routing
+        .last_saved_profile_uuid
+        .as_deref()
+        .and_then(|uuid| routing.catalog.lookup(uuid))
+        .ok_or(ClientError::RoutingProfileMissing)?;
+    println!(
+        "routing_profile_saved={} revision={}",
+        profile.uuid, profile.revision
+    );
     Ok(())
 }
 

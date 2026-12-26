@@ -27,7 +27,7 @@ pub trait ClientSession: Send {
     fn shutdown(&mut self) -> Result<(), ClientError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DiagnosticSummary {
     pub buffered: usize,
     pub dropped: u64,
@@ -422,88 +422,5 @@ impl From<&TelemetrySettings> for TelemetrySettingsSummary {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ClientSnapshot {
-    pub revision: u64,
-    pub completed_request: Option<RequestId>,
-    pub subscriptions: Vec<SubscriptionSummary>,
-    pub subscription_usage: HashMap<String, SubscriptionUsage>,
-    pub provider_subscriptions: Vec<ProviderSubscriptionSummary>,
-    pub profiles: Vec<ProfileSummary>,
-    pub unavailable_profiles: HashMap<String, Vec<UnavailableProfile>>,
-    pub profile_latencies: HashMap<String, ProfileLatency>,
-    pub profile_probes: HashMap<String, ProfileProbeStatus>,
-    pub probe_batches: Vec<ProbeBatchProgress>,
-    pub probe_completions: Vec<ProbeCompletion>,
-    pub anti_dpi_failures: u64,
-    pub profile_probe_available: bool,
-    pub probe_settings: ProbeSettings,
-    pub selected_profile_uuid: Option<String>,
-    pub active_profile_uuid: Option<String>,
-    pub connection: ConnectionStatus,
-    pub selected_mode: ConnectionMode,
-    pub active_mode: Option<ConnectionMode>,
-    pub mode_capabilities: ModeCapabilities,
-    pub cleanup_required: bool,
-    pub local_proxy: Option<String>,
-    pub local_proxy_port: u16,
-    pub send_subscription_hwid: bool,
-    pub subscription_user_agent: Option<Secret>,
-    pub subscription_hwid: Option<Secret>,
-    pub http_proxy: Option<String>,
-    pub busy: bool,
-    pub last_error: Option<ClientError>,
-    pub language: Language,
-    pub component_versions: ComponentVersions,
-    pub diagnostics: DiagnosticSummary,
-    pub telemetry_export_configured: bool,
-    pub telemetry_settings: TelemetrySettingsSummary,
-    pub diagnostic_events: Vec<ClientEvent>,
-    pub routing: RoutingSnapshot,
-}
-
-impl Default for ClientSnapshot {
-    fn default() -> Self {
-        Self {
-            revision: 0,
-            completed_request: None,
-            subscriptions: Vec::new(),
-            subscription_usage: HashMap::new(),
-            provider_subscriptions: Vec::new(),
-            profiles: Vec::new(),
-            unavailable_profiles: HashMap::new(),
-            profile_latencies: HashMap::new(),
-            profile_probes: HashMap::new(),
-            probe_batches: Vec::new(),
-            probe_completions: Vec::new(),
-            anti_dpi_failures: 0,
-            profile_probe_available: false,
-            probe_settings: ProbeSettings::default(),
-            selected_profile_uuid: None,
-            active_profile_uuid: None,
-            connection: ConnectionStatus::Disconnected,
-            selected_mode: ConnectionMode::default(),
-            active_mode: None,
-            mode_capabilities: ModeCapabilities::default(),
-            cleanup_required: false,
-            local_proxy: None,
-            local_proxy_port: 0,
-            send_subscription_hwid: true,
-            subscription_user_agent: None,
-            subscription_hwid: None,
-            http_proxy: None,
-            busy: true,
-            last_error: None,
-            language: Language::Russian,
-            component_versions: ComponentVersions::default(),
-            diagnostics: DiagnosticSummary {
-                buffered: 0,
-                dropped: 0,
-            },
-            telemetry_export_configured: false,
-            telemetry_settings: TelemetrySettingsSummary::default(),
-            diagnostic_events: Vec::new(),
-            routing: RoutingSnapshot::default(),
-        }
-    }
-}
+mod snapshot;
+pub use snapshot::ClientSnapshot;

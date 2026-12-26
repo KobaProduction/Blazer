@@ -105,25 +105,7 @@ fn packet_range(value: ValueRef<'_>) -> Result<Option<XhttpPacketRange>, ClientE
 }
 
 fn parse_options<'a>(get: impl Fn(&str) -> Option<ValueRef<'a>>) -> Result<Options, ClientError> {
-    let text = |aliases: &[&str]| unique_alias(&get, aliases)?.map(ValueRef::text).transpose();
-    let placement = |aliases: &[&str]| text(aliases)?.unwrap_or_default().parse();
-    let key = |aliases: &[&str]| {
-        Ok::<_, ClientError>(
-            text(aliases)?
-                .filter(|key| !key.is_empty())
-                .map(str::to_owned),
-        )
-    };
-    let metadata = XhttpMetadata {
-        session_id_placement: placement(SESSION_PLACEMENT)?,
-        session_id_key: key(SESSION_KEY)?,
-        seq_placement: placement(SEQ_PLACEMENT)?,
-        seq_key: key(SEQ_KEY)?,
-    };
-    metadata.validate().map_err(|error| match error {
-        ClientError::InvalidInput => ClientError::InvalidSubscription,
-        _ => error,
-    })?;
+    let metadata = parse_metadata(&get)?;
     let range = |aliases: &[&str]| {
         Ok::<_, ClientError>(
             unique_alias(&get, aliases)?
@@ -141,19 +123,49 @@ fn parse_options<'a>(get: impl Fn(&str) -> Option<ValueRef<'a>>) -> Result<Optio
         },
     })
 }
-
-pub(super) fn transport(
-    path: &str,
-    host: Option<&str>,
-    mode: Option<&str>,
-    options: Options,
-) -> Result<ProxyTransport, ClientError> {
+fn parse_metadata<'a>(
+    get: impl Fn(&str) -> Option<ValueRef<'a>>,
+) -> Result<XhttpMetadata, ClientError> {
+    let text = |aliases: &[&str]| unique_alias(&get, aliases)?.map(ValueRef::text).transpose();
+    let placement = |aliases: &[&str]| text(aliases)?.unwrap_or_default().parse();
+    let key = |aliases: &[&str]| {
+        Ok::<_, ClientError>(
+            text(aliases)?
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned),
+        )
+    };
+    let metadata = XhttpMetadata {
+        session_id_placement: placement(SESSION_PLACEMENT)?,
+        session_id_key: key(SESSION_KEY)?,
+        seq_placement: placement(SEQ_PLACEMENT)?,
+        seq_key: key(SEQ_KEY)?,
+    };
+    validate_metadata(metadata)
+}
+fn validate_metadata(metadata: XhttpMetadata) -> Result<XhttpMetadata, ClientError> {
+    metadata.validate().map_err(|error| match error {
+        ClientError::InvalidInput => ClientError::InvalidSubscription,
+        _ => error,
+    })?;
+    Ok(metadata)
+}
+fn validate_path(path: &str) -> Result<(), ClientError> {
     if path.len() > 4096
         || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         || path.contains('#')
     {
         return Err(ClientError::InvalidSubscription);
     }
+    Ok(())
+}
+pub(super) fn transport(
+    path: &str,
+    host: Option<&str>,
+    mode: Option<&str>,
+    options: Options,
+) -> Result<ProxyTransport, ClientError> {
+    validate_path(path)?;
     let mode = mode
         .filter(|value| !value.is_empty())
         .unwrap_or("auto")

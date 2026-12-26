@@ -26,6 +26,7 @@ Application применяет их правила при обновлении �
 
 | Пакет | Ответственность | Разрешённые внутренние зависимости |
 | --- | --- | --- |
+| `blazer-metrics` | Локальный анализ Rust-кода в `scripts/metrics`, вне сборки клиента | Нет |
 | `vpn-domain` | Предметные значения и инварианты | Нет |
 | `vpn-application` | Сценарии, правила автообновления, import guard, engine/normalizer ports, типизированные ошибки | `vpn-domain` |
 | `vpn-infrastructure` | Реализации внешних портов | `vpn-application`, `vpn-domain` |

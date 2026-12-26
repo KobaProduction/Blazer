@@ -17,185 +17,196 @@ pub(super) fn parse_outbound(value: &Value) -> Result<ProxyProfile, ClientError>
         return super::hysteria2::parse_sing_box(value);
     }
     let protocol = parse_protocol(value, kind)?;
-    if let Some(mux) = value.get("multiplex") {
-        default_disabled(mux)?;
-    }
-    check_empty(value, "network", |option| option.as_str() == Some(""))?;
+    check_network(value)?;
     let host = string(value, "server")?;
     let server_port = port(value, "server_port")?;
-    let transport = match value.get("transport") {
-        Some(value) => parse_transport(value, host, server_port)?,
-        None => ProxyTransport::Tcp,
-    };
-    let security = match value.get("tls") {
-        Some(value) => parse_tls(value, host)?,
-        None => ProxySecurity::None,
-    };
+    let (transport, security) = connection_settings(value, host, server_port)?;
     make_profile(
         optional_str(value, "tag")?.unwrap_or(""),
-        host,
-        server_port,
+        (host, server_port),
         protocol,
         transport,
         security,
     )
 }
+fn connection_settings(
+    value: &Value,
+    host: &str,
+    server_port: u16,
+) -> Result<(ProxyTransport, ProxySecurity), ClientError> {
+    let transport = value
+        .get("transport")
+        .map(|v| parse_transport(v, host, server_port))
+        .transpose()?
+        .unwrap_or(ProxyTransport::Tcp);
+    let security = value
+        .get("tls")
+        .map(|v| parse_tls(v, host))
+        .transpose()?
+        .unwrap_or(ProxySecurity::None);
+    Ok((transport, security))
+}
 
+fn check_network(value: &Value) -> Result<(), ClientError> {
+    if let Some(mux) = value.get("multiplex") {
+        default_disabled(mux)?;
+    }
+    check_empty(value, "network", |option| option.as_str() == Some(""))
+}
 fn parse_protocol(value: &Value, kind: &str) -> Result<ProxyProtocol, ClientError> {
     match kind {
-        "socks" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "version",
-                    "username",
-                    "password",
-                    "network",
-                    "udp_over_tcp",
-                ],
-            )?;
-            check_empty(value, "version", |option| option.as_str() == Some("5"))?;
-            check_empty(value, "udp_over_tcp", |option| {
-                option.as_bool() == Some(false)
-            })?;
-            parse_auth(value, kind)
-        }
-        "http" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "username",
-                    "password",
-                    "tls",
-                    "version",
-                    "path",
-                    "headers",
-                    "disable_version_fallback",
-                ],
-            )?;
-            check_empty(value, "version", |option| option.as_u64() == Some(1))?;
-            check_empty(value, "path", |option| option.as_str() == Some(""))?;
-            check_empty(value, "headers", |option| {
-                option.as_object().is_some_and(serde_json::Map::is_empty)
-            })?;
-            check_empty(value, "disable_version_fallback", |option| {
-                option.as_bool() == Some(false)
-            })?;
-            parse_auth(value, kind)
-        }
-        "vless" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "uuid",
-                    "flow",
-                    "network",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                    "packet_encoding",
-                ],
-            )?;
-            check_empty(value, "packet_encoding", |option| {
-                option.as_str() == Some("xudp")
-            })?;
-            vless(
-                string(value, "uuid")?,
-                optional_str(value, "flow")?.unwrap_or(""),
-                "none",
-            )
-        }
-        "vmess" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "uuid",
-                    "security",
-                    "alter_id",
-                    "global_padding",
-                    "authenticated_length",
-                    "network",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                    "packet_encoding",
-                ],
-            )?;
-            check_empty(value, "alter_id", zero)?;
-            check_empty(value, "global_padding", |option| {
-                option.as_bool() == Some(false)
-            })?;
-            check_empty(value, "authenticated_length", |option| {
-                option.as_bool() == Some(false)
-            })?;
-            check_empty(value, "packet_encoding", |option| {
-                option.as_str() == Some("")
-            })?;
-            vmess(
-                string(value, "uuid")?,
-                optional_str(value, "security")?.unwrap_or("auto"),
-            )
-        }
-        "trojan" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "password",
-                    "network",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                ],
-            )?;
-            trojan(string(value, "password")?)
-        }
-        "shadowsocks" => {
-            fields(
-                value,
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "method",
-                    "password",
-                    "plugin",
-                    "plugin_opts",
-                    "network",
-                    "udp_over_tcp",
-                    "multiplex",
-                ],
-            )?;
-            for field in ["plugin", "plugin_opts"] {
-                check_empty(value, field, |option| option.as_str() == Some(""))?;
-            }
-            check_empty(value, "udp_over_tcp", |option| {
-                option.as_bool() == Some(false)
-            })?;
-            shadowsocks(string(value, "method")?, string(value, "password")?)
-        }
+        "socks" => parse_socks(value),
+        "http" => parse_http(value),
+        "vless" => parse_vless(value),
+        "vmess" => parse_vmess(value),
+        "trojan" => parse_trojan(value),
+        "shadowsocks" => parse_shadowsocks(value),
         _ => Err(ClientError::UnsupportedFeature),
     }
+}
+const SOCKS_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "version",
+    "username",
+    "password",
+    "network",
+    "udp_over_tcp",
+];
+fn parse_socks(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, SOCKS_FIELDS)?;
+    check_empty(value, "version", |option| option.as_str() == Some("5"))?;
+    check_empty(value, "udp_over_tcp", |option| {
+        option.as_bool() == Some(false)
+    })?;
+    parse_auth(value, "socks")
+}
+
+const HTTP_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "username",
+    "password",
+    "tls",
+    "version",
+    "path",
+    "headers",
+    "disable_version_fallback",
+];
+fn parse_http(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, HTTP_FIELDS)?;
+    check_empty(value, "version", |option| option.as_u64() == Some(1))?;
+    check_empty(value, "path", |option| option.as_str() == Some(""))?;
+    check_empty(value, "headers", |option| {
+        option.as_object().is_some_and(serde_json::Map::is_empty)
+    })?;
+    check_empty(value, "disable_version_fallback", |option| {
+        option.as_bool() == Some(false)
+    })?;
+    parse_auth(value, "http")
+}
+
+const VLESS_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "uuid",
+    "flow",
+    "network",
+    "tls",
+    "transport",
+    "multiplex",
+    "packet_encoding",
+];
+fn parse_vless(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, VLESS_FIELDS)?;
+    check_empty(value, "packet_encoding", |option| {
+        option.as_str() == Some("xudp")
+    })?;
+    vless(
+        string(value, "uuid")?,
+        optional_str(value, "flow")?.unwrap_or(""),
+        "none",
+    )
+}
+
+const VMESS_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "uuid",
+    "security",
+    "alter_id",
+    "global_padding",
+    "authenticated_length",
+    "network",
+    "tls",
+    "transport",
+    "multiplex",
+    "packet_encoding",
+];
+fn parse_vmess(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, VMESS_FIELDS)?;
+    check_empty(value, "alter_id", zero)?;
+    check_empty(value, "global_padding", |option| {
+        option.as_bool() == Some(false)
+    })?;
+    check_empty(value, "authenticated_length", |option| {
+        option.as_bool() == Some(false)
+    })?;
+    check_empty(value, "packet_encoding", |option| {
+        option.as_str() == Some("")
+    })?;
+    vmess(
+        string(value, "uuid")?,
+        optional_str(value, "security")?.unwrap_or("auto"),
+    )
+}
+
+const TROJAN_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "password",
+    "network",
+    "tls",
+    "transport",
+    "multiplex",
+];
+fn parse_trojan(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, TROJAN_FIELDS)?;
+    trojan(string(value, "password")?)
+}
+
+const SHADOWSOCKS_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "method",
+    "password",
+    "plugin",
+    "plugin_opts",
+    "network",
+    "udp_over_tcp",
+    "multiplex",
+];
+fn parse_shadowsocks(value: &Value) -> Result<ProxyProtocol, ClientError> {
+    fields(value, SHADOWSOCKS_FIELDS)?;
+    for field in ["plugin", "plugin_opts"] {
+        check_empty(value, field, |option| option.as_str() == Some(""))?;
+    }
+    check_empty(value, "udp_over_tcp", |option| {
+        option.as_bool() == Some(false)
+    })?;
+    shadowsocks(string(value, "method")?, string(value, "password")?)
 }
 
 fn parse_auth(value: &Value, kind: &str) -> Result<ProxyProtocol, ClientError> {
@@ -211,22 +222,29 @@ fn default_disabled(value: &Value) -> Result<(), ClientError> {
     check_empty(value, "enabled", |option| option.as_bool() == Some(false))
 }
 
+const WS_FIELDS: &[&str] = &[
+    "type",
+    "path",
+    "headers",
+    "max_early_data",
+    "early_data_header_name",
+];
+const TLS_FIELDS: &[&str] = &[
+    "enabled",
+    "server_name",
+    "insecure",
+    "disable_sni",
+    "utls",
+    "reality",
+    "alpn",
+];
 fn parse_transport(value: &Value, server: &str, port: u16) -> Result<ProxyTransport, ClientError> {
     match string(value, "type")? {
         "xhttp" => return super::xhttp::json_transport(value, "type"),
         "ws" => {}
         _ => return Err(ClientError::UnsupportedFeature),
     }
-    fields(
-        value,
-        &[
-            "type",
-            "path",
-            "headers",
-            "max_early_data",
-            "early_data_header_name",
-        ],
-    )?;
+    fields(value, WS_FIELDS)?;
     let path = optional_str(value, "path")?
         .filter(|path| !path.is_empty())
         .unwrap_or("/");
@@ -265,18 +283,7 @@ pub(super) fn parse_tls(value: &Value, host: &str) -> Result<ProxySecurity, Clie
         default_disabled(value)?;
         return Ok(ProxySecurity::None);
     }
-    fields(
-        value,
-        &[
-            "enabled",
-            "server_name",
-            "insecure",
-            "disable_sni",
-            "utls",
-            "reality",
-            "alpn",
-        ],
-    )?;
+    fields(value, TLS_FIELDS)?;
     check_empty(value, "disable_sni", |option| {
         option.as_bool() == Some(false)
     })?;

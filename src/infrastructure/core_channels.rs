@@ -98,6 +98,13 @@ fn numeric_version(value: &str) -> bool {
         && !value.ends_with(".0")
 }
 
+fn release_version(tag: &str) -> Result<String, &'static str> {
+    Ok(tag
+        .strip_prefix('v')
+        .filter(|v| numeric_version(v))
+        .ok_or("CoreCatalog: invalid release tag")?
+        .to_owned())
+}
 fn pin(channel: ReleaseChannel) -> Result<Pin, &'static str> {
     let mut catalog: Catalog =
         serde_json::from_str(PINS).map_err(|_| "CoreCatalog: invalid JSON")?;
@@ -105,11 +112,7 @@ fn pin(channel: ReleaseChannel) -> Result<Pin, &'static str> {
         ReleaseChannel::Stable => catalog.channels.stable,
         ReleaseChannel::Nightly => catalog.channels.nightly,
     };
-    let version = tag
-        .strip_prefix('v')
-        .filter(|v| numeric_version(v))
-        .ok_or("CoreCatalog: invalid release tag")?
-        .to_owned();
+    let version = release_version(&tag)?;
     let release = catalog
         .releases
         .remove(&tag)

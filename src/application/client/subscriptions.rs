@@ -7,12 +7,9 @@ use super::{
     NormalizedSubscription, ProfileUnavailableReason, ProxyProfile, Subscription,
     UnavailableProfile,
 };
-use crate::provider::{
-    FetchOutcome, check_security, fetch_update, record_success, resolve_pending, stage_provider,
-};
-use vpn_domain::client::{
-    Secret, TcpProbeEndpoint, preserve_profile_uuids, validate_subscription_user_agent,
-};
+use crate::provider::{check_security, resolve_pending};
+mod fetch;
+use vpn_domain::client::{Secret, preserve_profile_uuids, validate_subscription_user_agent};
 use vpn_domain::provider::{ProviderChangeKind, ProviderState};
 
 struct SubscriptionUpdate {
@@ -33,28 +30,43 @@ impl ClientApplication {
             return Err(ClientError::PayloadTooLarge);
         }
         let update = self.fetch_subscription_update(url, ProviderState::default(), cancel)?;
-        let NormalizedSubscription {
-            routing,
-            profiles,
-            mut unavailable_profiles,
-        } = update.profiles.ok_or(ClientError::Network)?;
-        self.assign_probe_ids(&mut unavailable_profiles, &[]);
+        let candidate = self.new_subscription(title, update)?;
+        cancel.check()?;
+        self.commit(candidate)
+    }
+
+    fn new_subscription(
+        &self,
+        title: &str,
+        update: SubscriptionUpdate,
+    ) -> Result<Catalog, ClientError> {
+        let mut entries = update.profiles.ok_or(ClientError::Network)?;
+        self.assign_probe_ids(&mut entries.unavailable_profiles, &[]);
         let auto_title = title.is_empty();
         let title = self.subscription_title(title, &update.url, &update.provider)?;
-        let subscription_uuid = self.services.uuids.new_uuid();
-        let mut candidate = self.catalog.clone();
-        candidate.routing.set_provider(&subscription_uuid, routing);
-        candidate.subscriptions.push(Subscription {
-            subscription_uuid: subscription_uuid.clone(),
+        let subscription = Subscription {
+            subscription_uuid: self.services.uuids.new_uuid(),
             title,
             auto_title,
             url: update.url,
             provider: update.provider,
-            unavailable_profiles,
-        });
+            unavailable_profiles: entries.unavailable_profiles,
+        };
+        self.insert_subscription(subscription, entries.profiles, entries.routing)
+    }
+
+    fn insert_subscription(
+        &self,
+        subscription: Subscription,
+        profiles: Vec<ProxyProfile>,
+        routing: Option<crate::session::RoutingInput>,
+    ) -> Result<Catalog, ClientError> {
+        let subscription_uuid = subscription.subscription_uuid.clone();
+        let mut candidate = self.catalog.clone();
+        candidate.routing.set_provider(&subscription_uuid, routing);
+        candidate.subscriptions.push(subscription);
         self.append_profiles(&mut candidate, profiles, Some(&subscription_uuid), None)?;
-        cancel.check()?;
-        self.commit(candidate)
+        Ok(candidate)
     }
 
     pub fn refresh_subscription(
@@ -112,6 +124,18 @@ impl ClientApplication {
             ProviderState::default()
         };
         let update = self.fetch_subscription_update(url, state, cancel)?;
+        let candidate = self.updated_subscription(current, title, update)?;
+        cancel.check()?;
+        self.commit(candidate)
+    }
+
+    fn updated_subscription(
+        &self,
+        current: &Subscription,
+        title: &str,
+        update: SubscriptionUpdate,
+    ) -> Result<Catalog, ClientError> {
+        let subscription_uuid = &current.subscription_uuid;
         let auto_title = title.is_empty();
         let title = self.subscription_title(title, &update.url, &update.provider)?;
         let mut candidate = self.catalog.clone();
@@ -120,31 +144,42 @@ impl ClientApplication {
         subscription.title = title;
         subscription.url = update.url;
         subscription.provider = update.provider;
-        if let Some(mut profiles) = update.profiles {
-            self.assign_probe_ids(
-                &mut profiles.unavailable_profiles,
-                &current.unavailable_profiles,
-            );
-            subscription.unavailable_profiles = profiles.unavailable_profiles;
-            candidate
-                .routing
-                .set_provider(subscription_uuid, profiles.routing);
-            self.replace_subscription_profiles(
-                &mut candidate,
-                subscription_uuid,
-                profiles.profiles,
-            )?;
-            if let Some(active) = self.active_profile_uuid()
-                && !candidate
-                    .profiles
-                    .iter()
-                    .any(|row| row.profile.profile_uuid == active)
-            {
-                return Err(ClientError::DisconnectFirst);
-            }
+        if let Some(profiles) = update.profiles {
+            self.apply_profiles(&mut candidate, current, profiles)?;
         }
-        cancel.check()?;
-        self.commit(candidate)
+        Ok(candidate)
+    }
+
+    fn apply_profiles(
+        &self,
+        candidate: &mut Catalog,
+        current: &Subscription,
+        mut profiles: NormalizedSubscription,
+    ) -> Result<(), ClientError> {
+        let subscription_uuid = &current.subscription_uuid;
+        let subscription = subscription_mut(candidate, subscription_uuid)?;
+        self.assign_probe_ids(
+            &mut profiles.unavailable_profiles,
+            &current.unavailable_profiles,
+        );
+        subscription.unavailable_profiles = profiles.unavailable_profiles;
+        candidate
+            .routing
+            .set_provider(subscription_uuid, profiles.routing);
+        self.replace_subscription_profiles(candidate, subscription_uuid, profiles.profiles)?;
+        self.ensure_active_present(candidate)
+    }
+
+    fn ensure_active_present(&self, candidate: &Catalog) -> Result<(), ClientError> {
+        if let Some(active) = self.active_profile_uuid()
+            && !candidate
+                .profiles
+                .iter()
+                .any(|row| row.profile.profile_uuid == active)
+        {
+            return Err(ClientError::DisconnectFirst);
+        }
+        Ok(())
     }
 
     pub fn rename_subscription(
@@ -183,20 +218,21 @@ impl ClientApplication {
             return Ok(title);
         }
         let endpoint = source.endpoint(url.expose())?;
-        let authority = endpoint
-            .origin
-            .split_once("://")
-            .map_or("", |(_, host)| host);
+        Ok(Self::host_title(&endpoint.origin))
+    }
+
+    fn host_title(origin: &str) -> String {
+        let authority = origin.split_once("://").map_or("", |(_, host)| host);
         let host = if authority.starts_with('[') {
             authority.find(']').map_or("", |end| &authority[..=end])
         } else {
             authority.split(':').next().unwrap_or_default()
         };
-        Ok(if Subscription::validate_title(host).is_ok() {
+        if Subscription::validate_title(host).is_ok() {
             host.to_owned()
         } else {
             "Subscription".to_owned()
-        })
+        }
     }
 
     fn assign_probe_ids(&self, rows: &mut [UnavailableProfile], previous: &[UnavailableProfile]) {
@@ -237,109 +273,6 @@ impl ClientApplication {
             .retain(|item| item.subscription_uuid.as_deref() != Some(subscription_uuid));
         preserve_profile_uuids(&mut profiles, &old_profiles);
         self.append_profiles(candidate, profiles, Some(subscription_uuid), None)
-    }
-
-    fn fetch_subscription_update(
-        &self,
-        url: &str,
-        mut state: ProviderState,
-        cancel: &Cancellation,
-    ) -> Result<SubscriptionUpdate, ClientError> {
-        let source = self.services.source.as_ref();
-        let primary = source.endpoint(url)?;
-        let (outcome, used_fallback) =
-            fetch_update(source, &primary, &state, &self.catalog.settings, cancel)?;
-        let (document, version) = match outcome {
-            FetchOutcome::Modified { document, version } => (document, version),
-            FetchOutcome::Unchanged { retain_version } => {
-                if used_fallback || state.cached_version.is_none() {
-                    return Err(ClientError::Network);
-                }
-                record_success(&mut state, false);
-                if !retain_version {
-                    state.cached_version = None;
-                }
-                return Ok(SubscriptionUpdate {
-                    url: primary.url,
-                    provider: state,
-                    profiles: None,
-                });
-            }
-        };
-        let profiles = self.validate_subscription_profiles(
-            self.services
-                .normalizer
-                .normalize_subscription(&document.body)?,
-        )?;
-        cancel.check()?;
-        self.services.engine.validate_network(
-            &profiles.profiles,
-            profiles.routing.as_ref(),
-            cancel,
-        )?;
-        let request_url = primary.url.clone();
-        let (url, mut state) = stage_provider(
-            source,
-            self.services.uuids.as_ref(),
-            primary,
-            state,
-            document.metadata,
-            used_fallback,
-        )?;
-        state.cached_version = if !used_fallback && url == request_url {
-            version
-        } else {
-            None
-        };
-        Ok(SubscriptionUpdate {
-            url,
-            provider: state,
-            profiles: Some(profiles),
-        })
-    }
-
-    fn validate_subscription_profiles(
-        &self,
-        mut entries: NormalizedSubscription,
-    ) -> Result<NormalizedSubscription, ClientError> {
-        for profile in std::mem::take(&mut entries.profiles) {
-            match self.services.engine.validate_profile(&profile) {
-                Ok(()) => entries.profiles.push(profile),
-                Err(error) => {
-                    let reason = match error {
-                        ClientError::UnsupportedXhttpUploadMethod => {
-                            ProfileUnavailableReason::UnsupportedXhttpUploadMethod
-                        }
-                        ClientError::UnsupportedFeature
-                        | ClientError::UnsupportedFormat
-                        | ClientError::UnsupportedMode => ProfileUnavailableReason::Unsupported,
-                        ClientError::InvalidInput
-                        | ClientError::InvalidSubscription
-                        | ClientError::EngineInvalid => ProfileUnavailableReason::Invalid,
-                        error => return Err(error),
-                    };
-                    let protocol = profile.protocol.name();
-                    let label = if profile.name == format!("{protocol} {}", profile.host) {
-                        ""
-                    } else {
-                        &profile.name
-                    };
-                    let endpoint = if !profile.transport.has_tcp_endpoint() {
-                        None
-                    } else {
-                        TcpProbeEndpoint::new(&profile.host, profile.port)
-                    };
-                    entries.unavailable_profiles.push(
-                        UnavailableProfile::new(label, Some(protocol), reason)
-                            .with_probe_endpoint(endpoint),
-                    );
-                }
-            }
-        }
-        if entries.profiles.is_empty() && entries.unavailable_profiles.is_empty() {
-            return Err(ClientError::InvalidSubscription);
-        }
-        Ok(entries)
     }
 
     pub fn resolve_provider_change(

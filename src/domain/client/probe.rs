@@ -88,6 +88,11 @@ impl ProbeSettings {
         if !(250..=10_000).contains(&self.timeout_ms) || !(1..=5).contains(&self.attempts) {
             return Err(ClientError::InvalidInput);
         }
+        self.validate_url()?;
+        self.icmp_address().map(|_| ())
+    }
+
+    fn validate_url(&self) -> Result<(), ClientError> {
         if self.url.len() > 2048 || self.url.chars().any(char::is_whitespace) {
             return Err(ClientError::InvalidUrl);
         }
@@ -104,8 +109,7 @@ impl ProbeSettings {
         {
             return Err(ClientError::InvalidUrl);
         }
-        validate_authority(authority)?;
-        self.icmp_address().map(|_| ())
+        validate_authority(authority)
     }
 
     pub fn icmp_address(&self) -> Result<std::net::IpAddr, ClientError> {
@@ -145,20 +149,23 @@ impl ProbeSettings {
     }
 }
 
+fn parse_ipv6_authority(bracketed: &str) -> Result<(&str, u16), ClientError> {
+    let (host, suffix) = bracketed.split_once(']').ok_or(ClientError::InvalidUrl)?;
+    host.parse::<std::net::Ipv6Addr>()
+        .map_err(|_| ClientError::InvalidUrl)?;
+    let port = if suffix.is_empty() {
+        80
+    } else {
+        suffix
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .ok_or(ClientError::InvalidUrl)?
+    };
+    Ok((host, port))
+}
 fn validate_authority(authority: &str) -> Result<(), ClientError> {
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, suffix) = bracketed.split_once(']').ok_or(ClientError::InvalidUrl)?;
-        host.parse::<std::net::Ipv6Addr>()
-            .map_err(|_| ClientError::InvalidUrl)?;
-        let port = if suffix.is_empty() {
-            80
-        } else {
-            suffix
-                .strip_prefix(':')
-                .and_then(|port| port.parse().ok())
-                .ok_or(ClientError::InvalidUrl)?
-        };
-        (host, port)
+        parse_ipv6_authority(bracketed)?
     } else {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) => (host, port.parse().map_err(|_| ClientError::InvalidUrl)?),
@@ -223,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_settings_reject_invalid_bounds_and_non_http_resources() {
+    fn probe_settings_reject_invalid_urls() {
         for url in [
             "",
             "https://",
@@ -236,15 +243,15 @@ mod tests {
             "https://host:99999",
             "https://2001:db8::1:443/",
         ] {
-            assert!(
-                ProbeSettings {
-                    url: url.into(),
-                    ..ProbeSettings::default()
-                }
-                .validate()
-                .is_err()
-            );
+            let settings = ProbeSettings {
+                url: url.into(),
+                ..ProbeSettings::default()
+            };
+            assert!(settings.validate().is_err(), "{url}");
         }
+    }
+    #[test]
+    fn probe_settings_reject_invalid_bounds() {
         for (timeout_ms, attempts) in [(0, 1), (10_001, 1), (5000, 0), (5000, 6)] {
             assert!(
                 ProbeSettings {
@@ -256,6 +263,9 @@ mod tests {
                 .is_err()
             );
         }
+    }
+    #[test]
+    fn probe_settings_accept_http_resources() {
         assert!(ProbeSettings::default().validate().is_ok());
         for url in [
             "https://[::1]:8443/status",

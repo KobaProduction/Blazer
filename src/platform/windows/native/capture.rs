@@ -24,20 +24,99 @@ use vpn_presentation::session::{
 use super::native_options;
 
 pub fn capture(path: PathBuf, screen: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
-    let compact_screen = screen
-        .to_str()
-        .and_then(|name| name.strip_suffix("-compact"));
-    let compact = compact_screen.is_some();
-    let screen = match compact_screen {
-        Some("home") => OsStr::new("home-sample"),
-        Some(name) => OsStr::new(name),
-        None => screen,
+    let (name, compact) = capture_name(screen);
+    let screen = capture_screen(name)?;
+    let options = capture_options(name, compact);
+    let name = name.to_owned();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    eframe::run_native(
+        localization::text(Locale::Russian, Key::DemoAppName),
+        options,
+        Box::new(move |creation| {
+            blazer::set_taskbar_icon(creation);
+            let window = preview_window(&creation.egui_ctx, &name, screen, compact);
+            let app = CaptureApp::new(window, (path, sender), selector(&name));
+            Ok(Box::new(app))
+        }),
+    )?;
+    receiver
+        .try_recv()
+        .map_err(|_| io::Error::other("no rendered frame was captured"))??;
+    Ok(())
+}
+
+fn capture_name(screen: &OsStr) -> (&str, bool) {
+    let name = screen.to_str().unwrap_or_default();
+    match name.strip_suffix("-compact") {
+        Some("home") => ("home-sample", true),
+        Some(base) => (base, true),
+        None => (name, false),
+    }
+}
+
+fn capture_options(name: &str, compact: bool) -> eframe::NativeOptions {
+    let size = match Some(name) {
+        Some("home-mobile") => Some([390.0, 760.0]),
+        Some("home-tablet" | "settings-tablet") => Some([768.0, 720.0]),
+        _ if compact => Some([700.0, 520.0]),
+        _ => None,
     };
-    let probe_pending = screen == "home-probe-pending";
-    let probe_idle = screen == "home-probe-idle";
-    let expanded = screen == "home-expanded";
-    let cidr_edit = screen == "excluded-routes-edit";
-    let refresh = match screen.to_str() {
+    let mut options = native_options();
+    options.viewport = options.viewport.with_active(false);
+    if let Some(size) = size {
+        options.viewport = options.viewport.with_inner_size(size);
+    }
+    options
+}
+
+fn selector(name: &str) -> Option<bool> {
+    match name {
+        "mode-picker" => Some(true),
+        "mode-hover" => Some(false),
+        _ => None,
+    }
+}
+
+fn preview_window(
+    context: &egui::Context,
+    name: &str,
+    screen: Screen,
+    compact: bool,
+) -> BlazerView {
+    let mut snapshot = sample_snapshot(name);
+    if matches!(name, "home-probe-idle" | "home-probe-pending") {
+        snapshot.profile_latencies.remove("preview-1");
+    }
+    let refresh = subscription_refresh(&mut snapshot, name);
+    let session = CaptureSession(snapshot.clone());
+    let mut window = BlazerView::new(context, Controller::new(session, Arc::default()), ui_host());
+    context.global_style_mut(|style| style.animation_time = 0.0);
+    window.preview(screen, &snapshot, capture_form(OsStr::new(name)));
+    window.preview_layout(
+        name == "home-expanded" || compact,
+        if compact { 200 } else { 100 },
+    );
+    if let Some((uuid, request)) = refresh {
+        window.preview_subscription_refresh(&uuid, request);
+    }
+    prepare_interaction(&mut window, context, name);
+    window
+}
+
+fn prepare_interaction(window: &mut BlazerView, context: &egui::Context, name: &str) {
+    if name == "home-probe-pending" {
+        window.preview_profile_probe("preview-1", RequestId(1));
+    }
+    if name == "excluded-routes-edit" {
+        window.preview_cidr();
+    }
+    if selector(name).is_some() {
+        context.data_mut(|data| data.insert_temp(selector_capture_id(), "connection-mode"));
+    }
+}
+
+fn subscription_refresh(snapshot: &mut ClientSnapshot, name: &str) -> Option<(String, RequestId)> {
+    let refresh = match Some(name) {
         Some("subscription-refreshing") => Some((true, None)),
         Some("subscription-refresh-success") => Some((false, None)),
         Some("subscription-refresh-error" | "subscription-notification") => {
@@ -45,116 +124,54 @@ pub fn capture(path: PathBuf, screen: &OsStr) -> Result<(), Box<dyn std::error::
         }
         _ => None,
     };
-    let selector = match screen.to_str() {
-        Some("mode-picker") => Some(("connection-mode", true)),
-        Some("mode-hover") => Some(("connection-mode", false)),
-        _ => None,
-    };
-    let sample = match screen.to_str() {
-        Some(
-            "home-sample"
-            | "home-expanded"
-            | "home-probe-idle"
-            | "home-probe-pending"
-            | "home-probe-result"
-            | "home-mobile"
-            | "home-tablet"
-            | "edit-subscription"
-            | "add"
-            | "add-config"
-            | "add-json"
-            | "add-qr"
-            | "server-editor"
-            | "mode-picker"
-            | "mode-hover"
-            | "import-picker"
-            | "subscription-notification"
-            | "subscription-refreshing"
-            | "subscription-refresh-success"
-            | "subscription-refresh-error",
-        ) => Some(sample_catalog()),
-        Some("home-connected") => Some(sample_connection(ConnectionStatus::Connected)),
-        Some("home-connecting") => Some(sample_connection(ConnectionStatus::Connecting)),
-        Some("inbounds") => Some(sample_catalog()),
-        Some("subscription-sample") => Some(sample_provider_settings()),
-        Some("logs-sample") => Some(sample_logs()),
-        Some("anti-dpi" | "anti-dpi-editor") => Some(sample_anti_dpi()),
-        Some("routing" | "routing-editor" | "subscription-routing") => Some(sample_routing()),
-        _ => None,
-    };
-    let size = match screen.to_str() {
-        Some("home-mobile") => Some([390.0, 760.0]),
-        Some("home-tablet" | "settings-tablet") => Some([768.0, 720.0]),
-        _ if compact => Some([700.0, 520.0]),
-        _ => None,
-    };
-    let form = capture_form(screen);
-    let screen = capture_screen(screen)?;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let mut options = native_options();
-    options.viewport = options.viewport.with_active(false);
-    if let Some(size) = size {
-        options.viewport = options.viewport.with_inner_size(size);
+    refresh.map(|(busy, error)| {
+        let request = RequestId(1);
+        snapshot.busy = busy;
+        snapshot.completed_request = (!busy).then_some(request);
+        snapshot.last_error = error;
+        snapshot.subscriptions[0].last_error = error;
+        (snapshot.subscriptions[0].subscription_uuid.clone(), request)
+    })
+}
+
+const CATALOG_SCREENS: &[&str] = &[
+    "home-sample",
+    "home-expanded",
+    "home-probe-idle",
+    "home-probe-pending",
+    "home-probe-result",
+    "home-mobile",
+    "home-tablet",
+    "edit-subscription",
+    "add",
+    "add-config",
+    "add-json",
+    "add-qr",
+    "server-editor",
+    "mode-picker",
+    "mode-hover",
+    "import-picker",
+    "subscription-notification",
+    "subscription-refreshing",
+    "subscription-refresh-success",
+    "subscription-refresh-error",
+];
+
+fn sample_snapshot(name: &str) -> ClientSnapshot {
+    match name {
+        name if CATALOG_SCREENS.contains(&name) => sample_catalog(),
+        "home-connected" => sample_connection(ConnectionStatus::Connected),
+        "home-connecting" => sample_connection(ConnectionStatus::Connecting),
+        "inbounds" => sample_catalog(),
+        "subscription-sample" => sample_provider_settings(),
+        "logs-sample" => sample_logs(),
+        "anti-dpi" | "anti-dpi-editor" => sample_anti_dpi(),
+        "routing" | "routing-editor" | "subscription-routing" => sample_routing(),
+        _ => ClientSnapshot {
+            busy: false,
+            ..Default::default()
+        },
     }
-    eframe::run_native(
-        localization::text(Locale::Russian, Key::DemoAppName),
-        options,
-        Box::new(move |creation| {
-            blazer::set_taskbar_icon(creation);
-            let mut snapshot = sample.unwrap_or_else(|| ClientSnapshot {
-                busy: false,
-                ..Default::default()
-            });
-            if probe_pending || probe_idle {
-                snapshot.profile_latencies.remove("preview-1");
-            }
-            let refresh = refresh.map(|(busy, error)| {
-                let request = RequestId(1);
-                snapshot.busy = busy;
-                snapshot.completed_request = (!busy).then_some(request);
-                snapshot.last_error = error;
-                snapshot.subscriptions[0].last_error = error;
-                (snapshot.subscriptions[0].subscription_uuid.clone(), request)
-            });
-            let session = CaptureSession(snapshot.clone());
-            let mut window = BlazerView::new(
-                &creation.egui_ctx,
-                Controller::new(session, Arc::default()),
-                ui_host(),
-            );
-            creation
-                .egui_ctx
-                .global_style_mut(|style| style.animation_time = 0.0);
-            window.preview(screen, &snapshot, form);
-            window.preview_layout(expanded || compact, if compact { 200 } else { 100 });
-            if let Some((uuid, request)) = refresh {
-                window.preview_subscription_refresh(&uuid, request);
-            }
-            if probe_pending {
-                window.preview_profile_probe("preview-1", RequestId(1));
-            }
-            if cidr_edit {
-                window.preview_cidr();
-            }
-            if let Some((target, _)) = selector {
-                creation
-                    .egui_ctx
-                    .data_mut(|data| data.insert_temp(selector_capture_id(), target));
-            }
-            Ok(Box::new(CaptureApp {
-                window,
-                request: Some((path, sender)),
-                deadline: Instant::now() + Duration::from_secs(8),
-                warmup_frames: if selector.is_some() { 8 } else { 2 },
-                selector_click: selector.map(|_| 0),
-                open_selector: selector.is_some_and(|(_, open)| open),
-            }))
-        }),
-    )?;
-    receiver
-        .try_recv()
-        .map_err(|_| io::Error::other("no rendered frame was captured"))??;
-    Ok(())
 }
 
 struct CaptureSession(ClientSnapshot);
@@ -173,65 +190,47 @@ impl ClientSession for CaptureSession {
     }
 }
 
-fn capture_screen(screen: &OsStr) -> Result<Screen, io::Error> {
-    let screen = match screen.to_str() {
-        Some(
-            "home"
-            | "home-sample"
-            | "home-expanded"
-            | "home-probe-idle"
-            | "home-probe-pending"
-            | "home-probe-result"
-            | "home-mobile"
-            | "home-tablet"
-            | "subscriptions"
-            | "home-connected"
-            | "home-connecting"
-            | "profiles"
-            | "add"
-            | "add-config"
-            | "add-json"
-            | "add-qr"
-            | "edit-subscription"
-            | "server-editor"
-            | "mode-picker"
-            | "mode-hover"
-            | "import-picker"
-            | "subscription-notification"
-            | "subscription-refreshing"
-            | "subscription-refresh-success"
-            | "subscription-refresh-error",
-        ) => Screen::Home,
-        Some("anti-dpi") => Screen::Settings(SettingsPage::AntiDpi),
-        Some("routing") => Screen::Settings(SettingsPage::Routing),
-        Some("routing-profile" | "routing-editor" | "anti-dpi-editor") => {
-            Screen::Settings(SettingsPage::RoutingProfile)
+fn capture_screen(name: &str) -> io::Result<Screen> {
+    match name {
+        name if CATALOG_SCREENS.contains(&name) => Ok(Screen::Home),
+        "home" | "subscriptions" | "profiles" | "home-connected" | "home-connecting" => {
+            Ok(Screen::Home)
         }
-        Some("subscription-routing") => Screen::Settings(SettingsPage::SubscriptionRouting),
-        Some("logs" | "logs-sample") => Screen::Settings(SettingsPage::Logs),
-        Some("statistics") => Screen::Statistics,
-        Some("settings" | "settings-tablet") => Screen::Settings(SettingsPage::Index),
-        Some("general" | "interface") => Screen::Settings(SettingsPage::Index),
-        Some("advanced" | "vpn" | "network") => Screen::Settings(SettingsPage::Advanced),
-        Some("inbounds") => Screen::Settings(SettingsPage::Inbounds),
-        Some("excluded-routes" | "excluded-routes-edit") => {
-            Screen::Settings(SettingsPage::ExcludedRoutes)
-        }
-        Some("url-schemes") => Screen::Settings(SettingsPage::UrlSchemes),
-        Some("per-app-proxy") => Screen::Settings(SettingsPage::PerAppProxy),
-        Some("subscription-settings") => Screen::Settings(SettingsPage::Subscriptions),
-        Some("subscription-sample") => Screen::Settings(SettingsPage::Subscription),
-        Some("ping") => Screen::Settings(SettingsPage::Ping),
-        Some("telemetry") => Screen::Settings(SettingsPage::Telemetry),
-        Some("about") => Screen::Settings(SettingsPage::About),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown screenshot screen",
-            ));
-        }
-    };
-    Ok(screen)
+        "statistics" => Ok(Screen::Statistics),
+        _ => settings_screen(name).map(Screen::Settings).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unknown screenshot screen")
+        }),
+    }
+}
+
+fn settings_screen(name: &str) -> Option<SettingsPage> {
+    use SettingsPage::*;
+    Some(match name {
+        "routing" => Routing,
+        "anti-dpi" => AntiDpi,
+        "routing-profile" | "routing-editor" | "anti-dpi-editor" => RoutingProfile,
+        "subscription-routing" => SubscriptionRouting,
+        "logs" | "logs-sample" => Logs,
+        "settings" | "settings-tablet" | "general" | "interface" => Index,
+        "advanced" | "vpn" | "network" => Advanced,
+        "inbounds" => Inbounds,
+        "excluded-routes" | "excluded-routes-edit" => ExcludedRoutes,
+        _ => return preferences_screen(name),
+    })
+}
+
+fn preferences_screen(name: &str) -> Option<SettingsPage> {
+    use SettingsPage::*;
+    Some(match name {
+        "url-schemes" => UrlSchemes,
+        "per-app-proxy" => PerAppProxy,
+        "subscription-settings" => Subscriptions,
+        "subscription-sample" => Subscription,
+        "ping" => Ping,
+        "telemetry" => Telemetry,
+        "about" => About,
+        _ => return None,
+    })
 }
 
 fn capture_form(screen: &OsStr) -> Option<ConfigurationPreview> {
@@ -246,142 +245,6 @@ fn capture_form(screen: &OsStr) -> Option<ConfigurationPreview> {
     Some(ConfigurationPreview::Add(kind))
 }
 
-pub(super) fn sample_catalog() -> ClientSnapshot {
-    let source = "preview-subscription";
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let profiles = [
-        ("preview-1", "🇩🇪 Франкфурт", "VLESS"),
-        (
-            "preview-2",
-            "🇳🇱 Амстердам · резервный сервер с длинным названием",
-            "Shadowsocks",
-        ),
-        ("preview-3", "🇫🇮 Хельсинки", "SOCKS5"),
-        ("preview-4", "🇯🇵 Токио (вручную)", "VMess"),
-        ("preview-5", "Сервер без страны", "SOCKS5"),
-    ];
-    ClientSnapshot {
-        profiles: profiles
-            .into_iter()
-            .map(|(uuid, name, protocol)| ProfileSummary {
-                profile_uuid: uuid.to_owned(),
-                name: name.to_owned(),
-                protocol: protocol.to_owned(),
-                server: "203.0.113.1:443".to_owned(),
-                source: (uuid == "preview-1").then(|| Secret::new(
-                    "vless://b3d0b458-169c-411a-8b11-df426441a001@203.0.113.1:443?security=tls#Sample"
-                )),
-                subscription_uuid: (uuid != "preview-4" && uuid != "preview-5")
-                    .then(|| source.to_owned()),
-            })
-            .collect(),
-        subscriptions: vec![SubscriptionSummary {
-            subscription_uuid: source.to_owned(),
-            title: "Пример подписки".to_owned(),
-            auto_title: false,
-            url: Secret::new("https://provider.example/subscription"),
-            profile_count: 3,
-            last_error: None,
-        }],
-        subscription_usage: [(
-            source.to_owned(),
-            vpn_presentation::session::SubscriptionUsage {
-                used_bytes: Some(27_000_000_000),
-                total_bytes: Some(100_000_000_000),
-                expires_at: vpn_presentation::session::SubscriptionExpiry::from_unix_seconds(
-                    now + 14 * 86_400,
-                ),
-            },
-        )]
-        .into(),
-        provider_subscriptions: vec![ProviderSubscriptionSummary {
-            subscription_uuid: source.to_owned(),
-            raw_config_hidden: false,
-            has_committed_fallback: false,
-            last_success_unix: Some(now.saturating_sub(3 * 3600)),
-            last_update_used_fallback: false,
-            pending: Vec::new(),
-            recognized_keys: Vec::new(),
-            display: ProviderDisplay {
-                info: Some(ProviderNotice {
-                    text: "У подписки обновились адреса серверов".to_owned(),
-                    color: ProviderNoticeColor::Blue,
-                    button: Some(ProviderNoticeButton {
-                        label: "Подробнее".to_owned(),
-                        url: "https://support.example/news".to_owned(),
-                    }),
-                }),
-                announcement: Some("Если сервер недоступен, выберите другой из списка.".to_owned()),
-                support_url: Some("https://support.example/".to_owned()),
-                ..ProviderDisplay::default()
-            },
-        }],
-        selected_profile_uuid: Some("preview-1".to_owned()),
-        profile_latencies: [
-            (
-                "preview-1".to_owned(),
-                ProfileLatency::Reachable { milliseconds: 73 },
-            ),
-            (
-                "preview-2".to_owned(),
-                ProfileLatency::Reachable { milliseconds: 224 },
-            ),
-            ("preview-3".to_owned(), ProfileLatency::TimedOut),
-            (
-                "preview-4".to_owned(),
-                ProfileLatency::Reachable { milliseconds: 368 },
-            ),
-        ]
-        .into(),
-        profile_probe_available: true,
-        mode_capabilities: ModeCapabilities {
-            local_proxy: true,
-            local_http_proxy: true,
-            tun: true,
-            ..ModeCapabilities::default()
-        },
-        busy: false,
-        ..ClientSnapshot::default()
-    }
-}
-
-fn sample_connection(status: ConnectionStatus) -> ClientSnapshot {
-    let mut snapshot = sample_catalog();
-    snapshot.connection = status;
-    snapshot.active_profile_uuid = snapshot.selected_profile_uuid.clone();
-    snapshot.active_mode = Some(ConnectionMode::LocalProxy);
-    snapshot
-}
-
-fn sample_logs() -> ClientSnapshot {
-    ClientSnapshot {
-        diagnostic_events: sample_log_events(),
-        busy: false,
-        ..ClientSnapshot::default()
-    }
-}
-
-pub(super) fn sample_log_events() -> Vec<ClientEvent> {
-    let kinds = [
-        ClientEventKind::Started,
-        ClientEventKind::ProfilesImported,
-        ClientEventKind::SubscriptionUpdated,
-        ClientEventKind::ProfileSelected,
-        ClientEventKind::SettingsSaved,
-    ];
-    kinds
-        .into_iter()
-        .enumerate()
-        .map(|(index, kind)| ClientEvent {
-            sequence: index as u64 + 1,
-            kind,
-        })
-        .collect()
-}
-
 fn sample_anti_dpi() -> ClientSnapshot {
     let mut snapshot = sample_routing();
     let catalog = &mut snapshot.routing.catalog;
@@ -392,52 +255,44 @@ fn sample_anti_dpi() -> ClientSnapshot {
     snapshot
 }
 
-fn sample_routing() -> ClientSnapshot {
-    let mut snapshot = sample_catalog();
-    let profile = RoutingProfile {
-        overlay: None,
-        uuid: "preview-routing-profile".to_owned(),
-        revision: 1,
-        input: RoutingInput {
-            anti_dpi: String::new(),
-            title: "Пример правил".to_owned(),
-            rules: vec![RouteRule {
-                target: RouteTarget::DomainSuffix("example.org".to_owned()),
-                action: RouteAction::Direct,
-            }],
-            ..Default::default()
-        },
-    };
-    snapshot.routing.catalog.assignments.insert(
-        snapshot.subscriptions[0].subscription_uuid.clone(),
-        RoutingAssignment {
-            enabled: true,
-            profile_uuid: Some(profile.uuid.clone()),
-            ..Default::default()
-        },
-    );
-    snapshot.routing.saved = Some((&profile).into());
-    snapshot.routing.catalog.profiles.push(profile);
-    snapshot.routing.local_proxy_available = true;
-    snapshot
+#[path = "capture/samples.rs"]
+mod samples;
+use samples::*;
+pub(super) use samples::{sample_catalog, sample_log_events};
+
+type CaptureRequest = (PathBuf, SyncSender<image::ImageResult<()>>);
+
+impl CaptureApp {
+    fn new(window: BlazerView, request: CaptureRequest, selector: Option<bool>) -> Self {
+        Self {
+            window,
+            request: Some(request),
+            deadline: Instant::now() + Duration::from_secs(8),
+            warmup_frames: if selector.is_some() { 8 } else { 2 },
+            selector_click: selector.map(|_| 0),
+            open_selector: selector.unwrap_or(false),
+        }
+    }
+
+    fn request_capture(&mut self, ui: &egui::Ui) {
+        if let Some((path, sender)) = self.request.take() {
+            let context = ui.ctx().clone();
+            context.request_repaint_after(self.deadline.saturating_duration_since(Instant::now()));
+            ui.ctx().request_screenshot(move |image| {
+                let _ = sender.send(write_png(&path, &image));
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
+        }
+    }
 }
 
-fn sample_provider_settings() -> ClientSnapshot {
-    let mut snapshot = sample_catalog();
-    let provider = &mut snapshot.provider_subscriptions[0];
-    provider.raw_config_hidden = true;
-    provider.pending.push(ProviderChangePreview {
-        kind: ProviderChangeKind::Migration,
-        nonce: "preview-only".to_owned(),
-        from_origin: "https://primary.example".to_owned(),
-        target_origin: "https://new.example".to_owned(),
-    });
-    snapshot
+fn selector_position(context: &egui::Context) -> Option<egui::Pos2> {
+    context.data(|data| data.get_temp(selector_capture_id().with("position")))
 }
 
 struct CaptureApp {
     window: BlazerView,
-    request: Option<(PathBuf, SyncSender<image::ImageResult<()>>)>,
+    request: Option<CaptureRequest>,
     deadline: Instant,
     warmup_frames: usize,
     selector_click: Option<u8>,
@@ -452,9 +307,7 @@ impl eframe::App for CaptureApp {
         let Some(phase) = self.selector_click else {
             return;
         };
-        let Some(pos) = context
-            .data(|data| data.get_temp::<egui::Pos2>(selector_capture_id().with("position")))
-        else {
+        let Some(pos) = selector_position(context) else {
             return;
         };
         input.events.push(egui::Event::PointerMoved(pos));
@@ -483,14 +336,7 @@ impl eframe::App for CaptureApp {
             ui.ctx().request_repaint_after(Duration::from_millis(25));
             return;
         }
-        if let Some((path, sender)) = self.request.take() {
-            let context = ui.ctx().clone();
-            context.request_repaint_after(self.deadline.saturating_duration_since(Instant::now()));
-            ui.ctx().request_screenshot(move |image| {
-                let _ = sender.send(write_png(&path, &image));
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            });
-        }
+        self.request_capture(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
