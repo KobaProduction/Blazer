@@ -94,7 +94,7 @@ class SigningTests(unittest.TestCase):
         self.args.helper_sha256 = hashlib.sha256(binary()).hexdigest()
         self.make_archive()
 
-    def make_archive(self, extra=None):
+    def make_archive(self, extra=None, app_platforms=None):
         ios = self.args.lane == "ios-device"
         files, code, _ = bundle.bundle_layout(ios)
         with tarfile.open(self.args.bundle, "w:gz") as archive:
@@ -104,6 +104,10 @@ class SigningTests(unittest.TestCase):
                     content = binary(name.endswith(("BlazerObserver", ".dylib")))
                 elif name.endswith(".plist"):
                     content = metadata(name, ios, self.args.channel)
+                if name == "Info.plist" and app_platforms is not None:
+                    info = plistlib.loads(content)
+                    info["CFBundleSupportedPlatforms"] = app_platforms
+                    content = plistlib.dumps(info)
                 info = tarfile.TarInfo("Blazer.app/" + name)
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
@@ -240,6 +244,18 @@ class SigningTests(unittest.TestCase):
         self.failure = "--verify"
         with self.assertRaises(PackageError):
             self.invoke()
+        self.assertEqual(self.outputs(), [])
+
+    def test_device_rejects_simulator_metadata_before_keychain_creation(self):
+        for internal in (False, True):
+            if internal:
+                self.internal_nightly()
+            for platforms in (["iPhoneSimulator"], ["iPhoneOS", "iPhoneSimulator"]):
+                with self.subTest(internal=internal, platforms=platforms):
+                    self.make_archive(app_platforms=platforms)
+                    with self.assertRaisesRegex(PackageError, "CFBundleSupportedPlatforms"):
+                        self.invoke()
+        self.assertFalse(any("create-keychain" in command for command in self.calls))
         self.assertEqual(self.outputs(), [])
 
     def test_nightly_ipa_and_cleanup(self):

@@ -131,8 +131,11 @@ def check_metadata(app: Path, args: argparse.Namespace, commit: str) -> None:
             expected.update(BlazerCommit=commit, BlazeCoreCommit=args.core_commit, BlazerChannel=args.channel)
         if ios:
             expected["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
-        if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
-            raise PackageError("Apple bundle metadata does not match the release.")
+        if not isinstance(info, dict):
+            raise PackageError(f"{identifier} Info.plist must be a dictionary.")
+        for key, value in expected.items():
+            if info.get(key) != value:
+                raise PackageError(f"{identifier} {key} does not match the release.")
 
 
 def prepare_input(args: argparse.Namespace, stage: Path, commit: str) -> Path:

@@ -22,6 +22,7 @@ case "$lane" in
         ;;
     ios-simulator)
         sdk=iphonesimulator
+        ios_platform=iPhoneSimulator
         package=blazer-ios
         executable=blazer-ios
         target="${architecture}-apple-ios"
@@ -29,6 +30,7 @@ case "$lane" in
         ;;
     ios-device)
         sdk=iphoneos
+        ios_platform=iPhoneOS
         package=blazer-ios
         executable=blazer-ios
         target=aarch64-apple-ios
@@ -209,7 +211,7 @@ fi
 mkdir -p -- "$bundle"
 install -m 0755 "$binary" "$bundle/blazer"
 ios_icons "$bundle"
-cat > "$bundle/Info.plist" <<'PLIST'
+cat > "$bundle/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -225,7 +227,7 @@ cat > "$bundle/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleSupportedPlatforms</key>
-  <array><string>iPhoneSimulator</string></array>
+  <array><string>$ios_platform</string></array>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>UIApplicationSceneManifest</key>
@@ -272,7 +274,6 @@ plutil -insert CFBundleShortVersionString -string "$version.0" "$bundle/Info.pli
 plutil -insert CFBundleVersion -string "$build_number" "$bundle/Info.plist"
 plutil -insert MinimumOSVersion -string "$IPHONEOS_DEPLOYMENT_TARGET" "$bundle/Info.plist"
 if [[ "$sdk" == iphoneos ]]; then
-    plutil -replace CFBundleSupportedPlatforms.0 -string iPhoneOS "$bundle/Info.plist"
     source scripts/package-ios-tunnel.sh
     package_ios_tunnel "$bundle" "$version.0" "$build_number"
 else
