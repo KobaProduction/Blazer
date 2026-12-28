@@ -266,6 +266,14 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/apple-release.yml
+    secrets:
+      BLAZER_MACOS_P12_BASE64: ${{ secrets.BLAZER_MACOS_P12_BASE64 }}
+      BLAZER_MACOS_P12_PASSWORD: ${{ secrets.BLAZER_MACOS_P12_PASSWORD }}
+      BLAZER_MACOS_SIGN_IDENTITY: ${{ secrets.BLAZER_MACOS_SIGN_IDENTITY }}
+      BLAZER_IOS_P12_BASE64: ${{ secrets.BLAZER_IOS_P12_BASE64 }}
+      BLAZER_IOS_P12_PASSWORD: ${{ secrets.BLAZER_IOS_P12_PASSWORD }}
+      BLAZER_IOS_SIGN_IDENTITY: ${{ secrets.BLAZER_IOS_SIGN_IDENTITY }}
+      BLAZER_IOS_ARCHIVE_PASSWORD: ${{ secrets.BLAZER_IOS_ARCHIVE_PASSWORD }}
     with:
       channel: nightly
       lane: ${{ matrix.lane }}
@@ -284,6 +292,21 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/apple-release.yml
+    secrets:
+      BLAZER_MACOS_P12_BASE64: ${{ secrets.BLAZER_MACOS_P12_BASE64 }}
+      BLAZER_MACOS_P12_PASSWORD: ${{ secrets.BLAZER_MACOS_P12_PASSWORD }}
+      BLAZER_MACOS_SIGN_IDENTITY: ${{ secrets.BLAZER_MACOS_SIGN_IDENTITY }}
+      BLAZER_IOS_P12_BASE64: ${{ secrets.BLAZER_IOS_P12_BASE64 }}
+      BLAZER_IOS_P12_PASSWORD: ${{ secrets.BLAZER_IOS_P12_PASSWORD }}
+      BLAZER_IOS_SIGN_IDENTITY: ${{ secrets.BLAZER_IOS_SIGN_IDENTITY }}
+      BLAZER_IOS_ARCHIVE_PASSWORD: ${{ secrets.BLAZER_IOS_ARCHIVE_PASSWORD }}
+      BLAZER_MACOS_APP_PROFILE_BASE64: ${{ secrets.BLAZER_MACOS_APP_PROFILE_BASE64 }}
+      BLAZER_MACOS_TUNNEL_PROFILE_BASE64: ${{ secrets.BLAZER_MACOS_TUNNEL_PROFILE_BASE64 }}
+      BLAZER_IOS_APP_PROFILE_BASE64: ${{ secrets.BLAZER_IOS_APP_PROFILE_BASE64 }}
+      BLAZER_IOS_TUNNEL_PROFILE_BASE64: ${{ secrets.BLAZER_IOS_TUNNEL_PROFILE_BASE64 }}
+      BLAZER_NOTARY_KEY_BASE64: ${{ secrets.BLAZER_NOTARY_KEY_BASE64 }}
+      BLAZER_NOTARY_KEY_ID: ${{ secrets.BLAZER_NOTARY_KEY_ID }}
+      BLAZER_NOTARY_ISSUER_ID: ${{ secrets.BLAZER_NOTARY_ISSUER_ID }}
     with:
       channel: ${{ needs.preflight.outputs.channel }}
       lane: ${{ matrix.lane }}

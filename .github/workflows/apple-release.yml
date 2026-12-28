@@ -15,6 +15,35 @@ on:
       self-signed:
         type: boolean
         default: false
+    secrets:
+      BLAZER_MACOS_P12_BASE64:
+        required: true
+      BLAZER_MACOS_P12_PASSWORD:
+        required: true
+      BLAZER_MACOS_SIGN_IDENTITY:
+        required: true
+      BLAZER_IOS_P12_BASE64:
+        required: true
+      BLAZER_IOS_P12_PASSWORD:
+        required: true
+      BLAZER_IOS_SIGN_IDENTITY:
+        required: true
+      BLAZER_IOS_ARCHIVE_PASSWORD:
+        required: true
+      BLAZER_MACOS_APP_PROFILE_BASE64:
+        required: false
+      BLAZER_MACOS_TUNNEL_PROFILE_BASE64:
+        required: false
+      BLAZER_IOS_APP_PROFILE_BASE64:
+        required: false
+      BLAZER_IOS_TUNNEL_PROFILE_BASE64:
+        required: false
+      BLAZER_NOTARY_KEY_BASE64:
+        required: false
+      BLAZER_NOTARY_KEY_ID:
+        required: false
+      BLAZER_NOTARY_ISSUER_ID:
+        required: false
 
 permissions:
   actions: read
