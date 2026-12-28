@@ -6,11 +6,11 @@ import NetworkExtension
 final class PhysicalInterface: @unchecked Sendable {
     static let shared = PhysicalInterface()
     private let lock = NSLock()
-    private var index: UInt32 = 0
+    private var selectedIndex: UInt32 = 0
 
-    static func index(on path: NWPath) -> UInt32 {
+    static func index(on path: Network.NWPath) -> UInt32 {
         guard path.status == .satisfied else { return 0 }
-        let physical: [NWInterface.InterfaceType] = [.wifi, .wiredEthernet, .cellular]
+        let physical: [Network.NWInterface.InterfaceType] = [.wifi, .wiredEthernet, .cellular]
         guard let interface = path.availableInterfaces.first(where: {
             physical.contains($0.type) && path.usesInterfaceType($0.type)
         }) else { return 0 }
@@ -19,13 +19,13 @@ final class PhysicalInterface: @unchecked Sendable {
 
     func store(_ value: UInt32) {
         lock.lock()
-        index = value
+        selectedIndex = value
         lock.unlock()
     }
 
     func bind(_ fd: Int32) -> Bool {
         lock.lock()
-        var interfaceIndex = index
+        var interfaceIndex = selectedIndex
         lock.unlock()
         guard interfaceIndex != 0 else { return false }
 
