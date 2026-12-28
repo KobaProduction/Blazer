@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import apple_bundle as bundle
-from apple_package import PackageError, archive_iphone, entitlements, identity_hash, verify_pair
+from apple_package import (
+    PackageError, archive_iphone, entitlements, identity_hash, verify_pair, write_iphone_archive,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -60,6 +62,8 @@ def validate_release(args: argparse.Namespace, runner: Path) -> None:
         raise PackageError("Unexpected signing repository.")
     if not re.fullmatch("[0-9a-f]{40}", args.core_commit):
         raise PackageError("Expected the pinned BlazeCore commit.")
+    if args.self_signed and args.channel != "nightly":
+        raise PackageError("Internal signing is restricted to Nightly.")
     ref = os.environ["GITHUB_REF"]
     stable = re.fullmatch(r"refs/tags/v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))", ref)
     if args.channel == "stable":
@@ -81,17 +85,19 @@ def validate_release(args: argparse.Namespace, runner: Path) -> None:
     check_checkout(ROOT, os.environ["GITHUB_SHA"])
 
 
-def signing_inputs(lane: str) -> dict[str, str]:
+def signing_inputs(lane: str, *, self_signed: bool) -> dict[str, str]:
     keys = ["BLAZER_APPLE_" + key for key in (
         "P12_BASE64", "P12_PASSWORD", "SIGN_IDENTITY",
     )]
-    if lane != "macos-helper":
+    if not self_signed and lane != "macos-helper":
         keys.extend(["BLAZER_APPLE_APP_PROFILE_BASE64", "BLAZER_APPLE_TUNNEL_PROFILE_BASE64"])
-    if lane == "macos-tunnel":
+    if not self_signed and lane == "macos-tunnel":
         keys.extend(["BLAZER_NOTARY_KEY_BASE64", "BLAZER_NOTARY_KEY_ID", "BLAZER_NOTARY_ISSUER_ID"])
     # Do this before starting even Git, so child processes never inherit the secrets.
     values = {key: os.environ.pop(key) for key in tuple(os.environ)
               if key.startswith(("BLAZER_APPLE_", "BLAZER_NOTARY_"))}
+    if self_signed and any(values[key] for key in values.keys() - set(keys)):
+        raise PackageError("Unexpected additional Apple inputs for internal signing.")
     for key in keys:
         if not values.get(key):
             raise PackageError(f"Missing signing input {key}.")
@@ -214,19 +220,65 @@ def notarize(stage: Path, values: dict[str, str]) -> Path:
     return result
 
 
+def verify_internal_signature(path: Path, fingerprint: str) -> None:
+    requirement = f'-R=certificate leaf = H"{fingerprint}" and certificate root = H"{fingerprint}"'
+    run("Verifying Nightly certificate", "/usr/bin/codesign", "--verify", "--strict", requirement, path)
+
+
+def internal_identity(keychain: Path, fingerprint: str, ios: bool) -> None:
+    # Self-signed identities may be absent from the trusted-only (-v) listing.
+    listing = run("Checking Nightly identity", SECURITY, "find-identity", "-p", "codesigning", keychain)
+    platform = "iOS" if ios else "macOS"
+    name = f"Blazer Nightly Internal {platform}"
+    entries = re.findall(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"([^"]+)"', listing, re.M)
+    if (fingerprint, name) not in {(digest.upper(), cn) for digest, cn in entries}:
+        raise PackageError("Expected the configured internal Nightly certificate for this platform.")
+
+
+def sign_internal(payload: Path, lane: str, stage: Path, values: dict[str, str]) -> Path:
+    ios = lane == "ios-device"
+    fingerprint = values["BLAZER_APPLE_SIGN_IDENTITY"].upper()
+    if lane == "macos-tunnel":
+        # The app already embeds this signed helper's SHA-256. Never re-sign it here.
+        verify_internal_signature(payload / bundle.MAC_HELPER, fingerprint)
+    keychain = stage / "signing.keychain-db"
+    with temporary_keychain(stage, values):
+        internal_identity(keychain, fingerprint, ios)
+        command = ["/usr/bin/codesign", "--force", "--sign", fingerprint,
+                   "--keychain", str(keychain), "--timestamp=none"]
+        if lane == "macos-helper":
+            run("Signing Nightly helper", *command, "--identifier", "blazecore", payload)
+            verify_internal_signature(payload, fingerprint)
+            return payload
+        observer = payload / (bundle.IOS_OBSERVER if ios else bundle.MAC_OBSERVER)
+        extension = payload / (bundle.IOS_TUNNEL if ios else bundle.MAC_TUNNEL)
+        for component in (observer, extension, payload):
+            run("Signing Nightly component", *command, component)
+            verify_internal_signature(component, fingerprint)
+    run("Verifying Nightly bundle", "/usr/bin/codesign", "--verify", "--deep", "--strict", payload)
+    if ios:
+        return write_iphone_archive(payload)
+    archive = stage / "Blazer.zip"
+    run("Archiving Nightly app", "ditto", "-c", "-k", "--keepParent", payload, archive)
+    return archive
+
+
 def sign(args: argparse.Namespace) -> None:
-    values = signing_inputs(args.lane)
+    values = signing_inputs(args.lane, self_signed=args.self_signed)
     runner = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     validate_release(args, runner)
     with tempfile.TemporaryDirectory(dir=runner, prefix="blazer-sign-") as directory:
         stage = Path(directory)
         payload = bundle.prepare_input(args, stage, os.environ["GITHUB_SHA"])
-        sign_payload(payload, args.lane, stage, values)
-        artifact = payload
-        if args.lane == "ios-device":
-            artifact = archive_iphone(payload)
-        elif args.lane == "macos-tunnel":
-            artifact = notarize(stage, values)
+        if args.self_signed:
+            artifact = sign_internal(payload, args.lane, stage, values)
+        else:
+            sign_payload(payload, args.lane, stage, values)
+            artifact = payload
+            if args.lane == "ios-device":
+                artifact = archive_iphone(payload)
+            elif args.lane == "macos-tunnel":
+                artifact = notarize(stage, values)
         if not artifact.is_file() or artifact.is_symlink() or artifact.stat().st_size == 0:
             raise PackageError("Missing signed package.")
         artifact.chmod(0o600)
@@ -237,6 +289,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lane", choices=("ios-device", "macos-tunnel", "macos-helper"))
     parser.add_argument("--channel", choices=("nightly", "stable"), required=True)
+    parser.add_argument("--self-signed", action="store_true", help="Internal Nightly artifacts only")
     parser.add_argument("--version", default="")
     parser.add_argument("--build-number", default="")
     parser.add_argument("--bundle", type=Path, required=True)

@@ -5,9 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      apple-only:
+        description: Build Apple Nightly only from main, without publishing a release
+        type: boolean
+        default: false
 
 concurrency:
-  group: blazer-release-${{ github.ref_type == 'tag' && 'stable' || 'nightly' }}
+  group: blazer-release-${{ inputs.apple-only && 'apple-check' || github.ref_type == 'tag' && 'stable' || 'nightly' }}
   queue: max
   cancel-in-progress: false
 
@@ -25,6 +30,7 @@ jobs:
       channel: ${{ steps.candidate.outputs.channel }}
       core-commit: ${{ steps.pin.outputs.commit }}
       apple-signing: ${{ steps.apple.outputs.enabled }}
+      apple-self-signing: ${{ steps.apple.outputs.self-signed }}
     steps:
       - name: Select a current release candidate
         id: candidate
@@ -81,24 +87,40 @@ jobs:
           CHANNEL: ${{ steps.candidate.outputs.channel }}
           NIGHTLY: ${{ vars.BLAZER_APPLE_NIGHTLY_SIGNING }}
           STABLE: ${{ vars.BLAZER_APPLE_STABLE_SIGNING }}
+          SELF_SIGNING: ${{ vars.BLAZER_APPLE_NIGHTLY_SELF_SIGNING }}
+          APPLE_ONLY: ${{ inputs.apple-only }}
         run: |
-          case "$CHANNEL" in
-            nightly) enabled="$NIGHTLY" ;;
-            stable) enabled="$STABLE" ;;
+          case "${CHANNEL}" in
+            nightly) enabled="${NIGHTLY}" ;;
+            stable)
+              if [[ "${APPLE_ONLY}" == true ]]; then
+                echo 'Apple-only builds require the main branch.' >&2
+                exit 1
+              fi
+              enabled="${STABLE}"
+              ;;
             *) exit 1 ;;
           esac
           case "$enabled" in
-            true) echo 'enabled=true' >> "$GITHUB_OUTPUT" ;;
-            false|'')
-              echo 'enabled=false' >> "$GITHUB_OUTPUT"
-              echo "Apple signing disabled for $CHANNEL." >> "$GITHUB_STEP_SUMMARY"
-              ;;
+            true|false) ;;
+            '') enabled=false ;;
             *) echo 'Apple signing must be true, false or unset.' >&2; exit 1 ;;
           esac
+          temporary=false
+          if [[ "${CHANNEL}" == nightly && "$enabled" == false ]]; then
+            case "${SELF_SIGNING}" in
+              true) temporary=true ;;
+              false|'') ;;
+              *) echo 'Apple self-signing must be true, false or unset.' >&2; exit 1 ;;
+            esac
+          fi
+          echo "enabled=$enabled" >> "${GITHUB_OUTPUT}"
+          echo "self-signed=$temporary" >> "${GITHUB_OUTPUT}"
+          echo "Apple signing for ${CHANNEL} (distribution=$enabled, self-signed=$temporary)." >> "${GITHUB_STEP_SUMMARY}"
 
   windows:
     needs: preflight
-    if: needs.preflight.outputs.channel != ''
+    if: needs.preflight.outputs.channel != '' && !inputs.apple-only
     permissions:
       contents: read
     uses: ./.github/workflows/windows.yml
@@ -107,7 +129,7 @@ jobs:
 
   linux:
     needs: preflight
-    if: needs.preflight.outputs.channel != ''
+    if: needs.preflight.outputs.channel != '' && !inputs.apple-only
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -153,7 +175,7 @@ jobs:
 
   android:
     needs: preflight
-    if: needs.preflight.outputs.channel != ''
+    if: needs.preflight.outputs.channel != '' && !inputs.apple-only
     runs-on: windows-2025
     timeout-minutes: 120
     env:
@@ -219,15 +241,36 @@ jobs:
           retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
           compression-level: 0
 
-  # Experimental unsigned bundles report failures independently of the release publisher.
+  # Experimental bundles report failures independently of the release publisher.
   apple-unsigned:
     needs: preflight
-    if: needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.apple-signing == 'false'
+    if: >-
+      needs.preflight.outputs.channel == 'nightly' &&
+      needs.preflight.outputs.apple-signing == 'false' &&
+      needs.preflight.outputs.apple-self-signing == 'false'
     permissions:
       contents: read
     uses: ./.github/workflows/apple.yml
     with:
       nightly: true
+  # Test identities must not block other platforms or enter the public manifest.
+  apple-self-signed:
+    name: Apple ${{ matrix.lane }} (self-signed Nightly)
+    needs: preflight
+    if: needs.preflight.outputs.apple-self-signing == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [macos-tunnel, ios-device]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/apple-release.yml
+    with:
+      channel: nightly
+      lane: ${{ matrix.lane }}
+      core-commit: ${{ needs.preflight.outputs.core-commit }}
+      self-signed: true
 
   apple:
     name: Apple ${{ matrix.lane }} (${{ needs.preflight.outputs.channel }})

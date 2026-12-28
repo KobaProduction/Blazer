@@ -1,15 +1,48 @@
 # Подпись Apple для Nightly и Stable
 
-До выдачи сертификатов и профилей Apple оставьте подпись выключенной.
-[Выпуски Blazer](../.github/workflows/releases.yml) автоматически собирают
-[неподписанные Nightly](../README.md#сборка-для-iphone-и-mac) без настройки
-секретов Apple. Для Stable при выключенной подписи сборок Apple нет.
-Работу с реальными ключами, нотариализацию и установку ещё нужно проверить.
+[Выпуски Blazer](../.github/workflows/releases.yml) выбирают режим по переменным
+репозитория в **Settings → Secrets and variables → Actions → Variables**.
 
-| Канал | GitHub Environment | Разрешённый источник | Repository variable |
+| Режим | GitHub Environment | Разрешённый источник | Переменная со значением `true` |
 | --- | --- | --- | --- |
-| Nightly | `apple-nightly` | только ветка `main` | `BLAZER_APPLE_NIGHTLY_SIGNING` |
-| Stable | `apple-stable` | только теги `v*`, workflow принимает `vX.Y` | `BLAZER_APPLE_STABLE_SIGNING` |
+| Nightly с сертификатами Apple | `apple-nightly` | ветка `main` | `BLAZER_APPLE_NIGHTLY_SIGNING` |
+| Nightly с внутренней подписью | `apple-nightly-local` | ветка `main` | `BLAZER_APPLE_NIGHTLY_SELF_SIGNING` |
+| Stable с сертификатами Apple | `apple-stable` | теги `v*`, workflow принимает `vX.Y` | `BLAZER_APPLE_STABLE_SIGNING` |
+
+Если в Nightly включены оба режима, приоритет у сертификатов Apple.
+При ошибке подписи CI останавливает выбранный процесс без перехода к другому
+режиму. Если обе переменные выключены, Nightly создаёт [архивы без подписи](../README.md#сборка-для-iphone-и-mac).
+При выключенной подписи Stable не собирает пакеты Apple.
+
+## Внутренняя подпись Nightly
+
+Этот режим проверяет подпись приложения и вложенных компонентов без профилей
+Apple и нотариализации. Самоподписанный сертификат не позволяет установить
+IPA на iPhone или активировать VPN-расширение на Mac.
+
+1. В **Settings → Environments** создайте `apple-nightly-local`. В **Deployment
+   branches and tags** разрешите только ветку `main`.
+2. Для каждой платформы подготовьте самоподписанный сертификат с `CA=false`,
+   `digitalSignature` и `Code Signing`. Для Mac укажите CN `Blazer Nightly Internal macOS`,
+   для iPhone — `Blazer Nightly Internal iOS`. Экспортируйте каждый сертификат
+   с ключом в отдельный защищённый паролем PKCS#12.
+3. В этом окружении задайте семь секретов. Возьмите первые три строки
+   [таблицы секретов](#2-заполните-github-environments) для обеих платформ
+   и добавьте `BLAZER_IOS_ARCHIVE_PASSWORD` для шифрования IPA.
+4. Включите `BLAZER_APPLE_NIGHTLY_SELF_SIGNING`, оставив штатную подпись
+   выключенной. Для отдельной проверки откройте [Actions → Run workflow](https://github.com/KobaProduction/Blazer/actions/workflows/releases.yml),
+   выберите `main` и отметьте `apple-only`. Остальные платформы и публикация
+   в GitHub Releases при таком запуске пропускаются.
+
+В разделе **Artifacts** доступны два пакета со сроком хранения 7 дней.
+
+- `Blazer-nightly-macos-tunnel-self-signed-<попытка>` содержит `Blazer-macos-arm64-self-signed.zip`.
+- `Blazer-nightly-ios-device-self-signed-<попытка>` содержит `Blazer-ios-arm64-self-signed.ipa.gpg`.
+
+**Переход на сертификаты Apple.** Выполните шаги 1–3 ниже для `apple-nightly`.
+Включите `BLAZER_APPLE_NIGHTLY_SIGNING` и выключите
+`BLAZER_APPLE_NIGHTLY_SELF_SIGNING`. Запустите проверку с `apple-only`
+и убедитесь, что получены пакеты из шага 4.
 
 ## 1. Получите сертификаты и профили
 
@@ -54,7 +87,7 @@ App Store Connect API** создайте командный ключ с дост
 
 ## 2. Заполните GitHub Environments
 
-В **Settings → Environments** создайте окружения из таблицы и ограничьте
+В **Settings → Environments** создайте `apple-nightly` или `apple-stable` и ограничьте
 ветки и теги через **Deployment branches and tags**. В каждом окружении
 создайте **Environment secrets** с одинаковыми именами и значениями своего канала.
 Храните ключи, пароли и профили вне файлов репозитория, включая YAML.
@@ -104,9 +137,9 @@ python3 -B scripts/test-apple-signing.py
 не создаёт установочный IPA и не проверяет подпись, нотариализацию или VPN.
 
 Когда готовы обе платформы, в **Settings → Secrets and variables → Actions →
-Variables** задайте переменной нужного канала `true`. Пустое значение и
-`false` отключают подпись. Другие значения вызывают ошибку. Запуск происходит
-при push в соответствующую ветку или тег либо вручную на том же источнике
+Variables** задайте переменной штатной подписи нужного канала `true`.
+Пустое значение и `false` отключают этот режим. Другие значения вызывают ошибку.
+Сборка запускается при push в соответствующую ветку или тег либо вручную на том же источнике
 после предварительных проверок. Версия берётся из `Cargo.toml` для Nightly
 и из тега для Stable, номер сборки задаёт `github.run_number`.
 
@@ -120,7 +153,7 @@ Variables** задайте переменной нужного канала `tru
 - **iOS, два задания.** Сборка приложения с расширением, затем подпись
   и шифрование IPA.
 
-## 4. Скачайте подписанные пакеты
+## 4. Скачайте пакеты с сертификатами Apple
 
 Откройте [Actions → запуск выпуска → Artifacts](https://github.com/KobaProduction/Blazer/actions/workflows/releases.yml).
 Подставьте `nightly` или `stable` и номер попытки запуска. Распакуйте внешний архив Actions.

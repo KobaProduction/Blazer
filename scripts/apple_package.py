@@ -151,6 +151,10 @@ def archive_iphone(app: Path) -> Path:
         if verify_bundle(root, APP_ID + suffix, binary, kind) != version:
             raise PackageError(f"Version mismatch in {binary}.")
 
+    return write_iphone_archive(app)
+
+
+def write_iphone_archive(app: Path) -> Path:
     output = app.parent / "Blazer.ipa"
     with zipfile.ZipFile(output, "x", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(app.rglob("*")):

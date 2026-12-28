@@ -52,7 +52,7 @@ def profile(ios, app):
     })
 
 
-def metadata(name, ios):
+def metadata(name, ios, channel):
     identifier, executable, kind = APP_ID, "blazer", "APPL"
     if name.startswith(bundle.IOS_OBSERVER):
         identifier, executable, kind = APP_ID + ".observer", "BlazerObserver", "FMWK"
@@ -64,7 +64,7 @@ def metadata(name, ios):
         "CFBundleIdentifier": identifier, "CFBundleExecutable": executable, "CFBundlePackageType": kind,
         "CFBundleVersion": "7", "CFBundleShortVersionString": "0.2.0",
         "CFBundleSupportedPlatforms": ["iPhoneOS" if ios else "MacOSX"],
-        "BlazerCommit": SHA, "BlazeCoreCommit": CORE, "BlazerChannel": "nightly" if ios else "stable",
+        "BlazerCommit": SHA, "BlazeCoreCommit": CORE, "BlazerChannel": channel,
     })
 
 
@@ -74,7 +74,7 @@ class SigningTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.runner = Path(directory.name).resolve()
         self.args = argparse.Namespace(
-            channel="nightly", lane="ios-device", version="0.2", build_number="7",
+            channel="nightly", self_signed=False, lane="ios-device", version="0.2", build_number="7",
             core_commit=CORE, output=self.runner / "Blazer.ipa",
         )
         self.env = {
@@ -103,7 +103,7 @@ class SigningTests(unittest.TestCase):
                 if name in code:
                     content = binary(name.endswith(("BlazerObserver", ".dylib")))
                 elif name.endswith(".plist"):
-                    content = metadata(name, ios)
+                    content = metadata(name, ios, self.args.channel)
                 info = tarfile.TarInfo("Blazer.app/" + name)
                 info.size = len(content)
                 archive.addfile(info, io.BytesIO(content))
@@ -131,7 +131,11 @@ class SigningTests(unittest.TestCase):
             command[-1].touch()
         elif command[1] == "find-identity":
             name = "Apple Distribution" if ios else "Developer ID Application"
-            stdout = f'  1) {FINGERPRINT} "{name}: Test"'.encode()
+            if "-v" not in command:
+                platform = "iOS" if ios else "macOS"
+                stdout = f'  1) {FINGERPRINT} "Blazer Nightly Internal {platform}"'.encode()
+            else:
+                stdout = f'  1) {FINGERPRINT} "{name}: Test"'.encode()
         elif command[1] == "cms":
             stdout = profile(ios, command[-1].name == "APP.profile")
         elif "--sign" in command and command[-1].is_dir():
@@ -167,6 +171,76 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(self.calls[index + 1][1:], (
             "list-keychains", "-d", "user", "-s", "/original/login keychain-db", "/other",
         ))
+
+    def internal_nightly(self):
+        self.args.self_signed = True
+        self.env = {k: v for k, v in self.env.items() if "PROFILE" not in k and "NOTARY" not in k}
+
+    def assert_internal_signatures(self, signed, verified):
+        self.assert_restored()
+        self.assertEqual(self.outputs(), [self.args.output])
+        commands = [cmd for cmd in self.calls if "--sign" in cmd]
+        self.assertEqual(len(commands), signed)
+        for command in commands:
+            self.assertIn("--keychain", command)
+            self.assertIn("--timestamp=none", command)
+            self.assertNotIn("--entitlements", command)
+            self.assertEqual(command[command.index("--sign") + 1], FINGERPRINT)
+        rule = f'-R=certificate leaf = H"{FINGERPRINT}" and certificate root = H"{FINGERPRINT}"'
+        self.assertEqual(sum(rule in cmd for cmd in self.calls), verified)
+        for command in self.calls:
+            for forbidden in ("cms", "notarytool", "stapler", "spctl", "add-trusted-cert"):
+                self.assertNotIn(forbidden, command)
+
+    def test_internal_iphone_signs_without_provisioning(self):
+        self.internal_nightly()
+        self.invoke()
+        self.assert_internal_signatures(3, 3)
+        with zipfile.ZipFile(self.args.output) as ipa:
+            self.assertFalse(any(name.endswith("mobileprovision") for name in ipa.namelist()))
+            self.assertEqual(sum(name.endswith("_CodeSignature/CodeResources") for name in ipa.namelist()), 3)
+
+    def test_internal_macos_helper_signed_once(self):
+        self.internal_nightly()
+        self.args.lane = "macos-helper"
+        self.args.output = self.runner / "blazecore-signed"
+        self.args.bundle.write_bytes(binary())
+        self.args.sha256 = self.args.helper_sha256
+        self.invoke()
+        self.assert_internal_signatures(1, 1)
+
+    def test_internal_macos_preserves_signed_helper(self):
+        self.internal_nightly()
+        self.args.lane = "macos-tunnel"
+        self.args.output = self.runner / "Blazer.zip"
+        self.make_archive()
+        self.invoke()
+        self.assert_internal_signatures(3, 4)
+        helper = [cmd for cmd in self.calls if str(cmd[-1]).endswith("blazecore")]
+        self.assertEqual(len(helper), 1)
+        self.assertIn("--verify", helper[0])
+
+    def test_internal_signing_denies_release_inputs_and_stable(self):
+        self.args.self_signed = True
+        with self.assertRaises(PackageError):
+            self.invoke()
+        self.internal_nightly()
+        self.macos()
+        with self.assertRaises(PackageError):
+            self.invoke()
+        self.assertEqual(self.calls, [])
+
+    def test_internal_signing_denies_wrong_certificate_and_verification_failure(self):
+        self.internal_nightly()
+        self.env["BLAZER_APPLE_SIGN_IDENTITY"] = "D" * 40
+        with self.assertRaises(PackageError):
+            self.invoke()
+        self.assertFalse(any("--sign" in command for command in self.calls))
+        self.env["BLAZER_APPLE_SIGN_IDENTITY"] = FINGERPRINT
+        self.failure = "--verify"
+        with self.assertRaises(PackageError):
+            self.invoke()
+        self.assertEqual(self.outputs(), [])
 
     def test_nightly_ipa_and_cleanup(self):
         self.invoke()

@@ -147,17 +147,17 @@ bash scripts/build-apple.sh ios-device --unsigned-check
 ```
 
 Проверочные пакеты сохраняются в `target/apple/<target>/unsigned/Blazer.app`.
-Пока подпись выключена, скачайте сборки Nightly в [GitHub Actions](https://github.com/KobaProduction/Blazer/actions/workflows/releases.yml).
-Откройте запуск для `main` и раздел **Artifacts**. В течение 7 дней там доступны
-два архива с `Blazer.app`.
+Сборки Nightly для Mac и iPhone доступны 7 дней в [GitHub Actions](https://github.com/KobaProduction/Blazer/actions/workflows/releases.yml).
+Откройте запуск для `main` и раздел **Artifacts**. Если оба режима подписи
+выключены, там будут два архива с `Blazer.app`.
 
 - Mac с Apple Silicon — `Blazer-nightly-X.Y.N-macos-tunnel-arm64-unsigned.tar.gz`.
 - iPhone — `Blazer-nightly-X.Y.N-ios-device-arm64-unsigned.tar.gz`.
 
-Эти архивы позволяют проверить состав пакета. Неподписанное приложение нельзя
-установить на iPhone даже в режиме разработчика. Для проверки VPN на Mac
-тоже нужна подпись. [Инструкция для Nightly и Stable](docs/apple-signing.md)
-описывает подключение подписи и получение установочных пакетов.
+Для проверки внутренней подписи доступны пакеты `self-signed`.
+Они не дают права установить приложение на iPhone или активировать VPN на Mac.
+Для этого нужны сертификаты и профили Apple. [Инструкция для Nightly и Stable](docs/apple-signing.md)
+описывает выбор режима, получение архивов и переход на сертификаты Apple.
 
 Для локальной установки на iPhone с iOS 16 или новее подготовьте
 сертификат Apple Development и два [профиля разработки](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
