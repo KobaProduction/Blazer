@@ -23,6 +23,7 @@ jobs:
       contents: read
     outputs:
       channel: ${{ steps.candidate.outputs.channel }}
+      apple-signing: ${{ steps.apple.outputs.enabled }}
     steps:
       - name: Select a current release candidate
         id: candidate
@@ -70,6 +71,28 @@ jobs:
           foreach ($platform in 'windows-x86_64', 'linux-x86_64', 'android-arm64') {
             Get-BlazeCorePin $env:BLAZER_RELEASE_CHANNEL $platform | Out-Null
           }
+      - name: Select the Apple signing policy for this channel
+        id: apple
+        if: steps.candidate.outputs.channel != ''
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.candidate.outputs.channel }}
+          NIGHTLY: ${{ vars.BLAZER_APPLE_NIGHTLY_SIGNING }}
+          STABLE: ${{ vars.BLAZER_APPLE_STABLE_SIGNING }}
+        run: |
+          case "$CHANNEL" in
+            nightly) enabled="$NIGHTLY" ;;
+            stable) enabled="$STABLE" ;;
+            *) exit 1 ;;
+          esac
+          case "$enabled" in
+            true) echo 'enabled=true' >> "$GITHUB_OUTPUT" ;;
+            false|'')
+              echo 'enabled=false' >> "$GITHUB_OUTPUT"
+              echo "Apple signing disabled for $CHANNEL." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) echo 'Apple signing must be true, false or unset.' >&2; exit 1 ;;
+          esac
 
   windows:
     needs: preflight
@@ -225,8 +248,39 @@ jobs:
           retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
           compression-level: 0
 
+  # Experimental unsigned bundles report failures independently of the release publisher.
+  apple-unsigned:
+    needs: preflight
+    if: needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.apple-signing == 'false'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/apple.yml
+    with:
+      nightly: true
+
+  apple:
+    name: Apple ${{ matrix.lane }} (${{ needs.preflight.outputs.channel }})
+    needs: preflight
+    if: needs.preflight.outputs.apple-signing == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [macos-tunnel, ios-device]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/apple-release.yml
+    with:
+      channel: ${{ needs.preflight.outputs.channel }}
+      lane: ${{ matrix.lane }}
+
   publish:
-    needs: [windows, linux, android]
+    needs: [preflight, windows, linux, android, apple]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+          needs.windows.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' &&
+          ((needs.preflight.outputs.apple-signing == 'false' && needs.apple.result == 'skipped') ||
+           (needs.preflight.outputs.apple-signing == 'true' && needs.apple.result == 'success')) }}
     runs-on: windows-2025
     timeout-minutes: 25
     permissions:

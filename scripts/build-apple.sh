@@ -62,7 +62,31 @@ if [[ "${2:-}" == --unsigned-check ]]; then
     fi
     unsigned_check=true
 fi
-case "${2:-}" in
+version_source="${2:-}"
+presigned_proxy=false
+if [[ -n "${BLAZER_APPLE_UNSIGNED_NIGHTLY:-}" ]]; then
+    if [[ "$BLAZER_APPLE_UNSIGNED_NIGHTLY" != 1 || "${CHANNEL:-}" != nightly || -z "${BLAZER_APPLE_CI_VERSION:-}" ]]; then
+        echo 'Unsigned Nightly requires the Nightly release metadata.' >&2
+        exit 1
+    fi
+elif [[ "$sdk" == macosx && -n "${BLAZER_APPLE_CI_VERSION:-}" ]]; then
+    presigned_proxy=true
+fi
+if [[ -n "${BLAZER_APPLE_CI_VERSION:-}" ]]; then
+    [[ "$unsigned_check" == true ]] || { echo 'CI compilation must be unsigned.' >&2; exit 1; }
+    [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA:?}" && "$(git -C ../BlazeCore rev-parse HEAD)" == "${CORE_COMMIT:?}" ]] ||
+        { echo 'Unexpected Blazer or BlazeCore revision.' >&2; exit 1; }
+    export BLAZER_RELEASE_COMMIT="$GITHUB_SHA"
+    case "${CHANNEL:?}" in
+        nightly)
+            [[ "${BLAZER_NIGHTLY_REVISION:-}" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing Nightly revision.' >&2; exit 1; }
+            export BLAZER_NIGHTLY_BUILD=1
+            ;;
+        stable) version_source=--tagged-version; unset BLAZER_NIGHTLY_BUILD BLAZER_NIGHTLY_REVISION ;;
+        *) echo 'Unknown release channel.' >&2; exit 1 ;;
+    esac
+fi
+case "$version_source" in
     ''|--workspace-core|--unsigned-check)
         identity="$(rustup run 1.95.0 cargo pkgid --locked -p "$package")"
         version="${identity##*#}"
@@ -71,7 +95,6 @@ case "${2:-}" in
         ;;
     --tagged-version)
         version="$(release_version)" || { printf '%s\n' 'A tagged build needs a clean checkout and one stable vX.Y tag at HEAD.' >&2; exit 1; }
-        export BLAZER_RELEASE_VERSION="$version" BLAZER_RELEASE_USER_AGENT="Blazer/$version"
         ;;
     *) printf '%s\n' 'Unknown version option.' >&2; exit 2 ;;
 esac
@@ -83,8 +106,17 @@ if [[ ! "$version" =~ $version_pattern || ! "$build_number" =~ $build_pattern ]]
     exit 1
 fi
 
+if [[ -n "${BLAZER_APPLE_CI_VERSION:-}" || "${2:-}" == --tagged-version ]]; then
+    export BLAZER_RELEASE_VERSION="$version" BLAZER_RELEASE_USER_AGENT="Blazer/$version"
+fi
 target_dir="$PWD/target"
 output="$target_dir/apple/$target"
+if [[ -n "${BLAZER_APPLE_CI_VERSION:-}" ]]; then
+    if [[ "$version" != "${BLAZER_APPLE_CI_VERSION:?Missing release version}" ]]; then
+        echo 'The Apple release version does not match the checkout.' >&2
+        exit 1
+    fi
+fi
 if [[ "$unsigned_check" == true ]]; then
     output+="/unsigned"
 elif [[ "$lane" == macos-tunnel ]]; then
@@ -162,6 +194,7 @@ PLIST
     plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$contents/Info.plist"
     plutil -insert CFBundleShortVersionString -string "$version.0" "$contents/Info.plist"
     plutil -insert CFBundleVersion -string "$build_number" "$contents/Info.plist"
+    stamp_ci_release "$contents/Info.plist"
     plutil -lint "$contents/Info.plist" >/dev/null
     if [[ "$lane" == macos-tunnel ]]; then
         package_macos_tunnel "$bundle" "$version.0" "$build_number" "$(uname -m)"
@@ -245,6 +278,7 @@ if [[ "$sdk" == iphoneos ]]; then
 else
     codesign --force --sign - "$bundle"
 fi
+stamp_ci_release "$bundle/Info.plist"
 plutil -lint "$bundle/Info.plist" >/dev/null
 if [[ "$sdk" == iphoneos && "$unsigned_check" == false ]]; then
     python3 scripts/apple_package.py ipa "$bundle"

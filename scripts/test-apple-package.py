@@ -43,6 +43,23 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(package.PackageError):
             package.identity_hash(FINGERPRINT, listing, False)
 
+    def test_distribution_rejects_development_and_device_lists_on_mac(self):
+        listing = f'  1) {FINGERPRINT} "Apple Development: Test"\n'
+        with self.assertRaises(package.PackageError):
+            package.identity_hash(FINGERPRINT, listing, True, distribution=True)
+        distribution = listing.replace("Development", "Distribution")
+        self.assertEqual(package.identity_hash(FINGERPRINT, distribution, True, True), FINGERPRINT)
+        app, tunnel = profile(""), profile(".tunnel")
+        package.verify_pair(app, tunnel, FINGERPRINT, True, distribution=True)
+        app["Entitlements"]["get-task-allow"] = True
+        with self.assertRaises(package.PackageError):
+            package.verify_pair(app, tunnel, FINGERPRINT, True, distribution=True)
+        app, tunnel = profile("", False), profile(".packet-tunnel", False)
+        with self.assertRaises(package.PackageError):
+            package.verify_pair(app, tunnel, FINGERPRINT, False, distribution=True)
+        del app["ProvisionedDevices"], tunnel["ProvisionedDevices"]
+        package.verify_pair(app, tunnel, FINGERPRINT, False, distribution=True)
+
     def test_ios_pair_authorizes_only_bundle_specific_keys(self):
         app, tunnel = profile(""), profile(".tunnel")
         package.verify_pair(app, tunnel, FINGERPRINT, True)

@@ -7,12 +7,16 @@ build_workspace_core() {
         echo 'The simulator runs the UI only. Use ios-device for Packet Tunnel.' >&2
         return 2
     fi
-    (
-        cd "$core"
-        unset CARGO_TARGET_DIR BLAZECORE_DISTRIBUTION_VERSION BLAZECORE_RELEASE_TAG BLAZECORE_BUILD_REVISION
-        pwsh -NoProfile -File downstream/scripts/build.ps1 -Target "$target" -Release
-    )
-    artifacts="$core/downstream/artifacts/$target/release"
+    if [[ "$presigned_proxy" == true ]]; then
+        artifacts="${BLAZER_APPLE_CORE_DIR:?Missing macOS core artifacts}"
+    else
+        (
+            cd "$core"
+            unset CARGO_TARGET_DIR BLAZECORE_DISTRIBUTION_VERSION BLAZECORE_RELEASE_TAG BLAZECORE_BUILD_REVISION
+            pwsh -NoProfile -File downstream/scripts/build.ps1 -Target "$target" -Release
+        )
+        artifacts="$core/downstream/artifacts/$target/release"
+    fi
     (cd "$artifacts" && shasum -a 256 -c SHA256SUMS >/dev/null)
     manifest_hash="$(awk '$2 == "libblazecore.a" {print $1}' "$artifacts/SHA256SUMS")"
     if [[ "$sdk" == iphoneos ]]; then
@@ -25,6 +29,10 @@ build_workspace_core() {
         BLAZER_MACOS_TUNNEL_CORE_SHA256="$manifest_hash"
         BLAZER_MACOS_CORE_BIN="$artifacts/blazecore"
         BLAZER_MACOS_CORE_SHA256="$(awk '$2 == "blazecore" {print $1}' "$artifacts/SHA256SUMS")"
+        if [[ "$presigned_proxy" == true ]]; then
+            BLAZER_MACOS_CORE_BIN="${BLAZER_APPLE_SIGNED_HELPER:?Missing signed BlazeCore executable}"
+            BLAZER_MACOS_CORE_SHA256="${BLAZER_APPLE_HELPER_SHA256:?Missing signed BlazeCore digest}"
+        fi
         BLAZER_MACOS_CORE_VERSION=''
     fi
     local notices="$bundle/BlazeCoreLicenses"
@@ -52,6 +60,9 @@ prepare_macos_proxy() {
     elif [[ "$unsigned_check" == false ]]; then
         codesign --force --sign - "$proxy"
     fi
+    if [[ "$presigned_proxy" == true ]]; then
+        codesign --verify --strict "$proxy"
+    fi
     version="$("$proxy" -V)"
     if [[ "$version" != "BlazeCore "?* ]]; then echo 'Invalid BlazeCore CLI version.' >&2; return 1; fi
     if [[ "$workspace_core" == true ]]; then BLAZER_MACOS_CORE_VERSION="${version#BlazeCore }"; fi
@@ -62,6 +73,17 @@ prepare_macos_proxy() {
     fi
     read -r BLAZER_MACOS_CORE_SHA256 _ < <(shasum -a 256 "$proxy")
     export BLAZER_MACOS_CORE_VERSION BLAZER_MACOS_CORE_SHA256
+}
+
+stamp_ci_release() {
+    if [[ -n "${BLAZER_APPLE_CI_VERSION:-}" ]]; then
+        plutil -insert BlazerCommit -string "$GITHUB_SHA" "$1"
+        plutil -insert BlazeCoreCommit -string "$CORE_COMMIT" "$1"
+        plutil -insert BlazerChannel -string "$CHANNEL" "$1"
+        if [[ "$CHANNEL" == nightly ]]; then
+            plutil -insert BlazerNightlyRevision -string "$BLAZER_NIGHTLY_REVISION" "$1"
+        fi
+    fi
 }
 
 resize_icon() {

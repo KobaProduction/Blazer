@@ -16,9 +16,10 @@
 | --- | --- |
 | Android, APK с GitHub | Nightly собирается из текущего коммита, Stable — из тега `vX.Y` в GitHub Actions. Клиент скачивает APK своего канала, сверяет идентификатор приложения и подпись, затем передаёт установку Android для подтверждения. |
 | Android, Google Play | Установки с `com.android.vending` и сборки с метаданными `google-play` открывают карточку приложения в Google Play. Скачивание и установка идут через Play. Для выпуска через магазин требуются AAB, Play App Signing и настройка треков. |
+| iOS, Ad Hoc | IPA из [артефактов Nightly и Stable](apple-signing.md) расшифровывают и устанавливают вручную на зарегистрированные устройства. |
 | iOS, App Store / TestFlight | App Store Connect получает `CFBundleShortVersionString` в формате `X.Y.0` и отдельный `CFBundleVersion`. Обновление выполняет App Store или TestFlight. |
 
-В списке приложений Stable отображается как Blazer (`com.kobaproduction.blazer`),
+В списке приложений Android Stable отображается как Blazer (`com.kobaproduction.blazer`),
 а Nightly — как Blazer Nightly (`com.kobaproduction.blazer.nightly`). У каждого
 приложения свой ключ подписи и каталог данных. При обновлении Android проверяет
 сертификат подписи, а Blazer требует возрастающий `versionCode`. Установки из Google Play
@@ -145,14 +146,24 @@ BlazeCore и локальный HTTP CONNECT. Wayland и системный TUN 
 `--tagged-version`. Для обычной сборки без `--workspace-core` укажите собственные
 проверенные артефакты, перечисленные ниже.
 
-[Apple builds](../.github/workflows/apple.yml) запускается при пуше в `main`
-и вручную. Для Mac на Apple Silicon и iPhone режим `--unsigned-check`
-собирает приложение, расширение Packet Tunnel и наблюдатель с соседним
-BlazeCore. В CI коммит ядра закреплён в самом workflow. Архивы `Blazer.app`
-доступны в артефактах Actions отдельно от Nightly и Stable. Проверка
-охватывает компиляцию, линковку и структуру пакета. Для неё не создаются
-IPA и профили подписи. Активация и сетевые проверки требуют установки
-подписанных пакетов.
+[Подпись Apple для Nightly и Stable](apple-signing.md) включается отдельно
+для каждого канала. Оба канала используют одни и те же идентификаторы
+приложения и расширений. Реальную подпись и установку ещё нужно проверить
+после выдачи сертификатов и профилей Apple.
+
+Если `BLAZER_APPLE_NIGHTLY_SIGNING` не задана или равна `false`,
+[выпуск Nightly](../.github/workflows/releases.yml) после предварительных проверок
+запускает задание `apple-unsigned`. Ошибка сборки Apple видна в Actions и
+не блокирует публикацию четырёх пакетов для Windows, Linux и Android.
+[Архивы для Mac и iPhone](../README.md#сборка-для-iphone-и-mac) хранятся
+в Actions 7 дней. Для Nightly `X.Y.N` в приложении указаны версия `X.Y.0`,
+номер сборки `github.run_number` и ревизия `BlazerNightlyRevision=N`.
+
+[Apple builds](../.github/workflows/apple.yml) можно запустить и вручную.
+Режим `--unsigned-check` проверяет компиляцию, линковку и структуру
+`Blazer.app` с Packet Tunnel и наблюдателем. CI использует закреплённый
+коммит BlazeCore. Для установки на iPhone нужен подписанный IPA, а для
+активации расширения на Mac — подписанное приложение.
 
 Скрипт `scripts/build-apple.sh` предназначен для Mac с Xcode и
 Rust 1.95.0 с соответствующим Apple target. Аргумент `macos` собирает

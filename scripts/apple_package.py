@@ -23,12 +23,13 @@ class PackageError(ValueError):
     pass
 
 
-def identity_hash(requested: str, identities: str, ios: bool) -> str:
+def identity_hash(requested: str, identities: str, ios: bool, distribution: bool = False) -> str:
     available = re.findall(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"([^"]+)"', identities, re.M)
     matches = [
         digest.upper() for digest, name in available
         if (digest.upper() == requested.upper() or name == requested)
         and (ios or name.startswith("Developer ID Application:"))
+        and (not ios or not distribution or name.startswith("Apple Distribution:"))
     ]
     if len(matches) != 1:
         raise PackageError("Choose one valid signing identity by full name or fingerprint.")
@@ -61,11 +62,23 @@ def verify_profile(profile: dict, digest: str, identifier: str, ios: bool) -> st
     return team
 
 
-def verify_pair(app: dict, tunnel: dict, digest: str, ios: bool) -> None:
+def verify_pair(
+    app: dict, tunnel: dict, digest: str, ios: bool, distribution: bool = False
+) -> None:
     extension = APP_ID + (".tunnel" if ios else ".packet-tunnel")
     team = verify_profile(app, digest, APP_ID, ios)
     if team != verify_profile(tunnel, digest, extension, ios):
         raise PackageError("The application and Packet Tunnel must share one team.")
+    if distribution:
+        for profile in (app, tunnel):
+            if profile["Entitlements"].get("get-task-allow") or profile["Entitlements"].get(
+                "com.apple.security.get-task-allow"
+            ):
+                raise PackageError("Distribution profiles must disable debugging.")
+            if ios and profile.get("ProvisionsAllDevices"):
+                raise PackageError("iOS requires Ad Hoc profiles for registered devices.")
+            if not ios and profile.get("ProvisionedDevices"):
+                raise PackageError("Refusing to publish a macOS profile with device identifiers.")
     if ios and not set(app.get("ProvisionedDevices", [])).intersection(
         tunnel.get("ProvisionedDevices", [])
     ):

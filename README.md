@@ -147,10 +147,20 @@ bash scripts/build-apple.sh ios-device --unsigned-check
 ```
 
 Проверочные пакеты сохраняются в `target/apple/<target>/unsigned/Blazer.app`.
-Их также можно скачать из [GitHub Actions](https://github.com/KobaProduction/Blazer/actions/workflows/apple.yml).
-Для установки нужны подписанные сборки.
+Пока подпись выключена, скачайте сборки Nightly в [GitHub Actions](https://github.com/KobaProduction/Blazer/actions/workflows/releases.yml).
+Откройте запуск для `main` и раздел **Artifacts**. В течение 7 дней там доступны
+два архива с `Blazer.app`.
 
-Для установки на iPhone с iOS 16 или новее подготовьте [профили Apple](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
+- Mac с Apple Silicon — `Blazer-nightly-X.Y.N-macos-tunnel-arm64-unsigned.tar.gz`.
+- iPhone — `Blazer-nightly-X.Y.N-ios-device-arm64-unsigned.tar.gz`.
+
+Эти архивы позволяют проверить состав пакета. Неподписанное приложение нельзя
+установить на iPhone даже в режиме разработчика. Для проверки VPN на Mac
+тоже нужна подпись. [Инструкция для Nightly и Stable](docs/apple-signing.md)
+описывает подключение подписи и получение установочных пакетов.
+
+Для локальной установки на iPhone с iOS 16 или новее подготовьте
+сертификат Apple Development и два [профиля разработки](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
 для `com.kobaproduction.blazer` и `com.kobaproduction.blazer.tunnel`.
 В обоих включите Network Extensions с Packet Tunnel, один сертификат и
 нужное устройство. Укажите полный отпечаток сертификата из вывода
@@ -283,8 +293,9 @@ TUN использует защищённую поставку Windows Setup.
 свойства EXE и экран «О программе». В Linux версия доступна через `blazer-linux --version`.
 Для обычных локальных сборок версия берётся из `Cargo.toml`. Android использует
 Nightly и Stable как каналы выпуска и выбирает GitHub или Google Play по способу
-установки. iOS использует версию тега и отдельный
-номер сборки, а обновления поставляются через App Store или TestFlight.
+установки. В GitHub Actions можно включить подпись iOS для установки
+на зарегистрированные устройства по схеме Ad Hoc. Поставка через App Store или TestFlight требует
+отдельной настройки.
 
 `-Configuration Release -StableInstaller` собирает Windows Setup из чистого checkout
 тега для [GitHub Releases](https://github.com/KobaProduction/Blazer/releases).

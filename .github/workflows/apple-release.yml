@@ -1,0 +1,279 @@
+name: Apple release package
+
+on:
+  workflow_call:
+    inputs:
+      lane:
+        required: true
+        type: string
+      channel:
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CORE_COMMIT: ae79ec132b9261d01f79be01162097b999461483
+  CHANNEL: ${{ inputs.channel }}
+  APPLE_TARGET: ${{ inputs.lane == 'ios-device' && 'aarch64-apple-ios' || 'aarch64-apple-darwin' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: Blazer
+
+jobs:
+  # The Mac client embeds the digest of the signed helper at compile time.
+  core:
+    if: inputs.lane == 'macos-tunnel'
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: BlazeCore
+          repository: KobaProduction/BlazeCore
+          ref: ${{ env.CORE_COMMIT }}
+          persist-credentials: false
+      - name: Build BlazeCore without signing credentials
+        id: digest
+        working-directory: BlazeCore
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component llvm-tools --target "$APPLE_TARGET"
+          pwsh -NoProfile -File downstream/scripts/build.ps1 -Target "$APPLE_TARGET" -Release
+          cd "downstream/artifacts/$APPLE_TARGET/release"
+          shasum -a 256 -c SHA256SUMS
+          shasum -a 256 blazecore | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - name: Preserve macos-core for this run
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apple-macos-core-${{ github.run_attempt }}
+          path: BlazeCore/downstream/artifacts/aarch64-apple-darwin/release/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  helper:
+    needs: core
+    runs-on: macos-15
+    timeout-minutes: 15
+    environment: apple-${{ inputs.channel }}
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: Blazer
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the exact macOS core
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.core.outputs.artifact-id || '0' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/core
+      - name: Sign only the macOS proxy helper
+        env:
+          EXPECTED_SHA256: ${{ needs.core.outputs.sha256 }}
+          BLAZER_APPLE_P12_BASE64: ${{ secrets.BLAZER_MACOS_P12_BASE64 }}
+          BLAZER_APPLE_P12_PASSWORD: ${{ secrets.BLAZER_MACOS_P12_PASSWORD }}
+          BLAZER_APPLE_SIGN_IDENTITY: ${{ secrets.BLAZER_MACOS_SIGN_IDENTITY }}
+        run: |
+          python3 -B scripts/sign-apple-ci.py macos-helper --channel "$CHANNEL" --core-commit "$CORE_COMMIT" \
+            --bundle "$RUNNER_TEMP/core/blazecore" --sha256 "$EXPECTED_SHA256" --output "$RUNNER_TEMP/blazecore-signed"
+      - name: Record the signed helper digest
+        id: digest
+        run: shasum -a 256 "$RUNNER_TEMP/blazecore-signed" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - name: Preserve macos-helper for this run
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apple-macos-helper-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/blazecore-signed
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  compile:
+    needs: [core, helper]
+    if: >-
+      ${{ !cancelled() &&
+          ((inputs.lane == 'ios-device' && needs.core.result == 'skipped' && needs.helper.result == 'skipped') ||
+           (inputs.lane == 'macos-tunnel' && needs.core.result == 'success' && needs.helper.result == 'success')) }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: Blazer
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: BlazeCore
+          repository: KobaProduction/BlazeCore
+          ref: ${{ env.CORE_COMMIT }}
+          persist-credentials: false
+      - name: Fetch the original macOS static library and notices
+        if: inputs.lane == 'macos-tunnel'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.core.outputs.artifact-id || '0' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/core
+      - name: Fetch the signed macOS helper
+        if: inputs.lane == 'macos-tunnel'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.helper.outputs.artifact-id || '0' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/helper
+      - name: Prepare Apple toolchains
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target "$APPLE_TARGET"
+          rustup toolchain install 1.99.1 --profile minimal --component llvm-tools --target "$APPLE_TARGET"
+      - name: Check Apple packaging and signing contracts
+        if: inputs.lane == 'ios-device'
+        run: |
+          python3 -B scripts/test-apple-package.py
+          python3 -B scripts/test-apple-signing.py
+      - name: Resolve release version and revision
+        id: metadata
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+        run: |
+          . ./scripts/release-version.ps1
+          $sequence = git rev-list --first-parent --count HEAD
+          if ($LASTEXITCODE -ne 0 -or $sequence -notmatch '^[1-9][0-9]*$') { throw 'Invalid release sequence.' }
+          if ($env:CHANNEL -ceq 'nightly') {
+            $version = Get-WorkspaceAppVersion $PWD.Path 'blazer'
+            $revision = Get-NightlyRevision $PWD.Path $version
+            Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_NIGHTLY_REVISION=$revision"
+          } else {
+            $version = Get-ReleaseVersion $PWD.Path
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_RELEASE_SEQUENCE=$sequence"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT "version=$version"
+      - name: Compile the release without signing credentials
+        id: package
+        env:
+          BLAZER_APPLE_CI_VERSION: ${{ steps.metadata.outputs.version }}
+          BLAZER_APPLE_BUILD_NUMBER: ${{ github.run_number }}
+          BLAZER_APPLE_HELPER_SHA256: ${{ needs.helper.outputs.sha256 }}
+          LANE: ${{ inputs.lane }}
+        run: |
+          if [[ "$LANE" == macos-tunnel ]]; then
+            export BLAZER_APPLE_CORE_DIR="$RUNNER_TEMP/core"
+            export BLAZER_APPLE_SIGNED_HELPER="$RUNNER_TEMP/helper/blazecore-signed"
+          fi
+          bash scripts/build-apple.sh "$LANE" --unsigned-check
+          archive="$RUNNER_TEMP/Blazer.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "target/apple/$APPLE_TARGET/unsigned" Blazer.app
+          shasum -a 256 "$archive" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - name: Preserve unsigned-${{ inputs.lane }} for this run
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apple-unsigned-${{ inputs.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/Blazer.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  sign:
+    needs: [helper, compile]
+    if: ${{ !cancelled() && needs.compile.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: apple-${{ inputs.channel }}
+    env:
+      APPLE_VERSION: ${{ needs.compile.outputs.version }}
+      BUNDLE_SHA256: ${{ needs.compile.outputs.sha256 }}
+      HELPER_SHA256: ${{ needs.helper.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: Blazer
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the exact unsigned bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.compile.outputs.artifact-id || '0' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/input
+      - name: Check encryption tools before signing for registered devices
+        if: inputs.lane == 'ios-device'
+        run: |
+          command -v gpg
+          gpg --version
+          command -v gpgconf
+      - name: Sign and notarize the macOS app and system extension
+        if: inputs.lane == 'macos-tunnel'
+        env:
+          BLAZER_APPLE_P12_BASE64: ${{ secrets.BLAZER_MACOS_P12_BASE64 }}
+          BLAZER_APPLE_P12_PASSWORD: ${{ secrets.BLAZER_MACOS_P12_PASSWORD }}
+          BLAZER_APPLE_SIGN_IDENTITY: ${{ secrets.BLAZER_MACOS_SIGN_IDENTITY }}
+          BLAZER_APPLE_APP_PROFILE_BASE64: ${{ secrets.BLAZER_MACOS_APP_PROFILE_BASE64 }}
+          BLAZER_APPLE_TUNNEL_PROFILE_BASE64: ${{ secrets.BLAZER_MACOS_TUNNEL_PROFILE_BASE64 }}
+          BLAZER_NOTARY_KEY_BASE64: ${{ secrets.BLAZER_NOTARY_KEY_BASE64 }}
+          BLAZER_NOTARY_KEY_ID: ${{ secrets.BLAZER_NOTARY_KEY_ID }}
+          BLAZER_NOTARY_ISSUER_ID: ${{ secrets.BLAZER_NOTARY_ISSUER_ID }}
+        run: |
+          python3 -B scripts/sign-apple-ci.py macos-tunnel --channel "$CHANNEL" --version "$APPLE_VERSION" \
+            --build-number "$GITHUB_RUN_NUMBER" --core-commit "$CORE_COMMIT" \
+            --bundle "$RUNNER_TEMP/input/Blazer.app.tar.gz" --sha256 "$BUNDLE_SHA256" \
+            --helper-sha256 "$HELPER_SHA256" --output "$RUNNER_TEMP/Blazer-macos-arm64.zip"
+      - name: Sign the iOS app and Packet Tunnel extension for registered devices
+        if: inputs.lane == 'ios-device'
+        env:
+          BLAZER_APPLE_P12_BASE64: ${{ secrets.BLAZER_IOS_P12_BASE64 }}
+          BLAZER_APPLE_P12_PASSWORD: ${{ secrets.BLAZER_IOS_P12_PASSWORD }}
+          BLAZER_APPLE_SIGN_IDENTITY: ${{ secrets.BLAZER_IOS_SIGN_IDENTITY }}
+          BLAZER_APPLE_APP_PROFILE_BASE64: ${{ secrets.BLAZER_IOS_APP_PROFILE_BASE64 }}
+          BLAZER_APPLE_TUNNEL_PROFILE_BASE64: ${{ secrets.BLAZER_IOS_TUNNEL_PROFILE_BASE64 }}
+        run: |
+          python3 -B scripts/sign-apple-ci.py ios-device --channel "$CHANNEL" --version "$APPLE_VERSION" \
+            --build-number "$GITHUB_RUN_NUMBER" --core-commit "$CORE_COMMIT" \
+            --bundle "$RUNNER_TEMP/input/Blazer.app.tar.gz" --sha256 "$BUNDLE_SHA256" --output "$RUNNER_TEMP/Blazer-ios-arm64.ipa"
+      - name: Protect embedded device identifiers and verify the encrypted IPA
+        if: inputs.lane == 'ios-device'
+        env:
+          BLAZER_IOS_ARCHIVE_PASSWORD: ${{ secrets.BLAZER_IOS_ARCHIVE_PASSWORD }}
+        run: bash scripts/encrypt-apple-ipa.sh
+      - name: Remove the plaintext IPA even on cancellation
+        if: always() && inputs.lane == 'ios-device'
+        run: rm -f -- "$RUNNER_TEMP/Blazer-ios-arm64.ipa"
+      - name: Preserve the notarized ZIP or encrypted IPA
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Blazer-${{ env.CHANNEL }}-${{ inputs.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ inputs.lane == 'ios-device' && 'Blazer-ios-arm64.ipa.gpg' || 'Blazer-macos-arm64.zip' }}
+          if-no-files-found: error
+          retention-days: ${{ env.CHANNEL == 'stable' && 30 || 7 }}
+          compression-level: 0

@@ -1,8 +1,11 @@
 name: Apple builds
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -13,6 +16,8 @@ jobs:
     name: ${{ matrix.lane }} (ARM64, unsigned)
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      CORE_COMMIT: ae79ec132b9261d01f79be01162097b999461483
     strategy:
       fail-fast: false
       matrix:
@@ -29,27 +34,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: Blazer
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.nightly && '0' || '1' }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: KobaProduction/BlazeCore
-          ref: ae79ec132b9261d01f79be01162097b999461483
+          ref: ${{ env.CORE_COMMIT }}
           path: BlazeCore
           persist-credentials: false
       - name: Test Apple packaging
         if: matrix.lane == 'ios-device'
-        run: python3 scripts/test-apple-package.py
+        run: python3 -B scripts/test-apple-package.py
       - name: Install Rust targets for Blazer and BlazeCore
         run: |
           rustup toolchain install 1.95.0 --profile minimal --target "${{ matrix.target }}"
           rustup toolchain install 1.99.1 --profile minimal --component llvm-tools --target "${{ matrix.target }}"
+      - name: Resolve Nightly version from the release commit
+        id: nightly
+        if: inputs.nightly
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: 1.95.0
+          LANE: ${{ matrix.lane }}
+        run: |
+          . ./scripts/release-version.ps1
+          $version = Get-WorkspaceAppVersion $PWD.Path 'blazer'
+          $revision = Get-NightlyRevision $PWD.Path $version
+          $prefix = Get-NightlyPackagePrefix $version $revision
+          $sequence = git rev-list --first-parent --count HEAD
+          if ($LASTEXITCODE -ne 0 -or $sequence -notmatch '^[1-9][0-9]*$') { throw 'Invalid release sequence.' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT "archive=$prefix-$env:LANE-arm64-unsigned"
+          Add-Content -LiteralPath $env:GITHUB_ENV 'CHANNEL=nightly'
+          Add-Content -LiteralPath $env:GITHUB_ENV 'BLAZER_APPLE_UNSIGNED_NIGHTLY=1'
+          Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_APPLE_CI_VERSION=$version"
+          Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_APPLE_BUILD_NUMBER=$env:GITHUB_RUN_NUMBER"
+          Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_NIGHTLY_REVISION=$revision"
+          Add-Content -LiteralPath $env:GITHUB_ENV "BLAZER_RELEASE_SEQUENCE=$sequence"
       - name: Build app and Packet Tunnel extension
         run: bash scripts/build-apple.sh "${{ matrix.lane }}" --unsigned-check
       - name: Archive unsigned bundle with executable permissions
-        run: tar -czf Blazer.tar.gz -C "target/apple/${{ matrix.target }}/unsigned" Blazer.app
+        env:
+          ARCHIVE: ${{ steps.nightly.outputs.archive || 'Blazer' }}
+        run: COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" -C "target/apple/${{ matrix.target }}/unsigned" Blazer.app
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: Blazer-${{ matrix.lane }}-arm64-unsigned
-          path: Blazer/Blazer.tar.gz
+          name: ${{ steps.nightly.outputs.archive || format('Blazer-{0}-arm64-unsigned', matrix.lane) }}
+          path: Blazer/${{ steps.nightly.outputs.archive || 'Blazer' }}.tar.gz
+          retention-days: ${{ inputs.nightly && 7 || 0 }}
           if-no-files-found: error
           compression-level: 0
