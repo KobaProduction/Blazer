@@ -66,28 +66,6 @@ pub use apple_tunnel::render_apple_tunnel;
 #[cfg(target_os = "android")]
 pub use config::{render_android_routed, render_android_tunnel, render_android_tunnel_document};
 
-#[cfg(all(
-    target_os = "android",
-    feature = "android-acceptance",
-    debug_assertions
-))]
-pub fn render_stored_tunnel(
-    directory: PathBuf,
-    protection: crate::android::AndroidProtection,
-) -> Result<String, ClientError> {
-    use crate::client_store::SealedCatalogStore;
-    use vpn_application::client::StateStorePort;
-
-    let store = SealedCatalogStore::with_protection(directory, Box::new(protection))?;
-    let catalog = store.load()?.ok_or(ClientError::StorageCorrupt)?;
-    let [entry] = catalog.profiles.as_slice() else {
-        return Err(ClientError::InvalidInput);
-    };
-    validate_android_profile(&entry.profile, true)?;
-    // Offline validation only. The core never starts or acquires this descriptor.
-    render_android_tunnel(&entry.profile, 42, 1080)
-}
-
 pub fn validate_profile(profile: &ProxyProfile) -> Result<(), ClientError> {
     config::validate(profile)
 }

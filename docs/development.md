@@ -117,25 +117,15 @@ Windows проверяет полную версию CLI и SHA-256 собран
 --runtime-config`, заменив номер порта при необходимости. Проверяется смена
 сервера и откат в активном TUN. Это не проверка физического Android-устройства.
 
-### Проверка импорта профиля на Android
+### Проверка профиля XHTTP
 
-В сборке `-Acceptance` инструмент `ProfileImportInstrumentation` импортирует
-один ручной профиль, читает его из изолированного зашифрованного каталога и
-передаёт конфигурацию TUN в `validateConfig` загруженной библиотеки BlazeCore.
-Для этой проверки VPN не запускается. Используйте синтетический профиль
-без личных адресов и ключей, потому что аргументы видны в списке процессов.
-Параметр `-e config` принимает UTF-8 в Base64.
+Обычные тесты `vpn-infrastructure` в Windows импортируют синтетический профиль
+`packet-up`, сохраняют его в каталоге с защитой DPAPI и заново открывают каталог.
+Они проверяют параметры профиля в конфигурации Android TUN без APK и эмулятора.
 
-Для установленного на эмуляторе APK с `-AcceptanceSuffix xhttp`
-команда в PowerShell выглядит так
-
-```powershell
-$fixture = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\fixture.json)))
-adb -s emulator-5556 shell am instrument -w -r -e config $fixture com.kobaproduction.blazer.acceptance.xhttp/com.kobaproduction.blazer.ProfileImportInstrumentation
-```
-
-Успешная проверка выводит `PASS profile import, sealed catalog, TUN render and JNI validation`.
-Серийный номер и окончание имени пакета должны соответствовать установленной сборке.
+После упаковки Windows CI использует комплектный `blazecore.exe` для проверки
+конфигурации прокси и передачи данных по XHTTP через loopback. Проверку JNI
+и трафика на Android проводят отдельно.
 
 ### WireGuard и anti-DPI
 

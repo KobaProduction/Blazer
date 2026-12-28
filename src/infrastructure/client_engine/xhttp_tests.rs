@@ -8,8 +8,7 @@ use super::{android_profile, apple_tunnel, config, routing};
 use crate::client_normalize::SubscriptionNormalizer;
 
 const ID: &str = "a5c41b77-fc31-4ab0-a275-1c67aa9aab31";
-
-const PROFILE: &str = include_str!("../../../tests/android-native/fixtures/xhttp-packet-up.json");
+const PROFILE: &str = include_str!("fixtures/xhttp-packet-up.json");
 
 pub(super) fn xray_outbound() -> Value {
     serde_json::from_str(PROFILE).unwrap()
@@ -78,9 +77,31 @@ fn check_outbound(document: &Value) {
     assert_eq!(tls["protocol"], expected_packet());
 }
 
+#[cfg(windows)]
+#[test]
+fn xhttp_packet_up_reopens_sealed_catalog_and_renders_android_tunnel() {
+    use crate::client_store::SealedCatalogStore;
+    use vpn_application::client::StateStorePort;
+    use vpn_domain::client::{Catalog, CatalogProfile};
+
+    let directory = tempfile::tempdir().unwrap();
+    let open = || SealedCatalogStore::new(directory.path().to_owned()).unwrap();
+    let mut profile = imported(PROFILE);
+    profile.profile_uuid = uuid::Uuid::new_v4().to_string();
+    let mut catalog = Catalog::default();
+    catalog.profiles.push(CatalogProfile {
+        profile,
+        subscription_uuid: None,
+    });
+    open().save(&catalog).unwrap();
+    let restored = open().load().unwrap().unwrap();
+    assert_eq!(restored.profiles, catalog.profiles);
+    check_renderers(&restored.profiles[0].profile);
+}
+
 #[test]
 fn xhttp_native_outbound_can_be_imported_again() {
-    let profile = imported(&xray_outbound().to_string());
+    let profile = imported(PROFILE);
     let android = config::render_android_tunnel_document(&profile, 42, 1080).unwrap();
     let native = json!({"version":1,"outbounds":android["outbounds"]});
     check_renderers(&imported(&native.to_string()));

@@ -7,24 +7,6 @@ const _: NativeMethod = native_method! {
     static extern fn execute(operation: JString, payload: JString) -> JString,
 };
 
-const _: NativeMethod = native_method! {
-    java_type = "com.kobaproduction.blazer.AcceptanceBridge",
-    name = "renderStoredProfile",
-    static extern fn render_stored_profile(directory: JString) -> JString,
-};
-
-fn render_stored_profile<'local>(
-    env: &mut Env<'local>,
-    _: JClass<'local>,
-    directory: JString<'local>,
-) -> jni::errors::Result<JString<'local>> {
-    let directory = PathBuf::from(directory.mutf8_chars(env)?.to_string());
-    let hooks = env.find_class(jni_str!("com/kobaproduction/blazer/NativeSession"))?;
-    let protection = AndroidProtection(Arc::new(AndroidPlatform::new(env, &hooks)?));
-    let config = vpn_infrastructure::client_engine::render_stored_tunnel(directory, protection);
-    env.new_string(config.unwrap_or_default())
-}
-
 fn execute<'local>(
     env: &mut Env<'local>,
     _: JClass<'local>,

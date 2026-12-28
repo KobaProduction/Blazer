@@ -54,15 +54,12 @@ jobs:
         shell: pwsh
         run: |
           $env:BLAZER_TEST_BLAZECORE_EXE = (Resolve-Path "$env:RUNNER_TEMP/blazer-release-output/client/blazecore.exe").Path
-          $tests = @(
-            'client_engine::import_tests::approved_blazecore_checks_imported_protocol_and_transport_mappings'
-            'client_engine::import_tests::transports::xray_xhttp_modes_carry_exact_loopback_payload'
-            'client_engine::import_tests::transports::imported_xray_xhttp_packet_up_uses_configured_sequence_metadata'
-          )
-          cargo test --locked --target x86_64-pc-windows-msvc -p vpn-infrastructure --lib -- --ignored --exact --test-threads=1 @tests |
+          $filters = 'approved_blazecore_checks_imported_protocol_and_transport_mappings', 'xray_xhttp'
+          cargo test --workspace --features blazer/demo --locked --target x86_64-pc-windows-msvc --lib -- --ignored --test-threads=1 @filters |
             Tee-Object -Variable results
-          if ($LASTEXITCODE -ne 0 -or -not ($results -match "test result: ok\. $($tests.Count) passed;")) {
-            throw 'Not all packaged BlazeCore tests passed.'
+          if ($LASTEXITCODE) { throw 'Packaged BlazeCore tests failed.' }
+          foreach ($filter in $filters) {
+            if (-not ($results -like "test *$filter* ... ok")) { throw "No passing test matched $filter." }
           }
       - name: Preserve Windows release bytes for retry
         if: github.event_name != 'pull_request'
