@@ -238,7 +238,8 @@ fn xhttp_profile_survives_catalog_serialization() {
     });
     let mut tuned = named.clone();
     tuned["transport"]["packet"] = serde_json::json!({
-        "max_post_bytes":[128000,256000], "min_post_interval_ms":[5,15]
+        "max_post_bytes":[128000,256000], "min_post_interval_ms":[5,15],
+        "wire":{"no_grpc_header":true}
     });
     for stored in [original, named, tuned] {
         let profile = serde_json::from_value::<StoredProfile>(stored.clone())

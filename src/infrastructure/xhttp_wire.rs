@@ -57,6 +57,7 @@ type Parser = fn(Input<'_>) -> Result<Option<XhttpWireValue>, ClientError>;
 type Field = (XhttpWireField, &'static str, &'static str, Parser);
 
 const FIELDS: &[Field] = &[
+    (NoGrpcHeader, "no_grpc_header", "noGRPCHeader", flag),
     (
         UplinkMethod,
         "uplink_http_method",

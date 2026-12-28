@@ -189,7 +189,7 @@ fn approved_blazecore_checks_imported_protocol_and_transport_mappings() {
     let profiles = SubscriptionNormalizer
         .normalize(&serde_json::to_vec(&input).unwrap())
         .expect("normalize mapped protocol/transport fixtures");
-    assert_eq!(profiles.len(), 12);
+    assert_eq!(profiles.len(), 13);
     let root = FixtureRoot::new();
     let directory = private::PrivateDirectory::create(&root.0).expect("private check directory");
     let file = directory.0.join("profile.json");
@@ -206,7 +206,7 @@ fn protocol_matrix() -> Value {
             "socks5://fixture-user:fixture-password@[::1]:1080",
             "https://fixture-user:fixture-password@127.0.0.1:18443?sni=localhost&alpn=http%2F1.1",
             format!("vless://{ID}@127.0.0.1:1443?type=raw"),
-    xray_vless(),sing_box_vless(&key),
+    xray_vless(),sing_box_vless(&key),super::xhttp_tests::xray_outbound(),
             {"protocol":"vmess","settings":{"address":"localhost","port":4443,"id":ID},
              "streamSettings":{"method":"websocket","wsSettings":{"path":WS_PATH,"host":HOST_HEADER},
              "security":"tls","tlsSettings":{"serverName":"localhost"}}},

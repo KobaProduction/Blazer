@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-acceptance = []
+acceptance = ["vpn-infrastructure/android-acceptance"]
 
 [lib]
 name = "blazer_android"

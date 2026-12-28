@@ -1,0 +1,105 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+use vpn_application::client::ClientNormalizerPort;
+use vpn_domain::client::ProxyProfile;
+
+use super::{android_profile, apple_tunnel, config, routing};
+use crate::client_normalize::SubscriptionNormalizer;
+
+const ID: &str = "a5c41b77-fc31-4ab0-a275-1c67aa9aab31";
+
+const PROFILE: &str = include_str!("../../../tests/android-native/fixtures/xhttp-packet-up.json");
+
+pub(super) fn xray_outbound() -> Value {
+    serde_json::from_str(PROFILE).unwrap()
+}
+
+fn expected_packet() -> Value {
+    json!({
+        "type":"xhttp", "host":"localhost", "mode":"packet-up", "path":"/uploadFile2/data.js",
+        "protocol":{"type":"vless", "user_id":ID},
+        "no_grpc_header":true, "sc_max_each_post_bytes":"4096-6144", "sc_min_posts_interval_ms":100,
+        "seq_key":"chunk_id", "seq_placement":"query", "session_id_length":"16-32",
+        "session_id_placement":"cookie", "session_id_table":"Base62", "uplink_chunk_size":"512-1024",
+        "uplink_data_placement":"cookie", "uplink_http_method":"GET", "x_padding_bytes":"50-200",
+        "x_padding_header":"X-Client-Version", "x_padding_key":"hash", "x_padding_method":"tokenish",
+        "x_padding_obfs_mode":true, "x_padding_placement":"query"
+    })
+}
+
+fn imported(source: &str) -> ProxyProfile {
+    SubscriptionNormalizer
+        .normalize(source.as_bytes())
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn xhttp_packet_up_reaches_android_and_desktop_from_xray_subscription_and_uri() {
+    let outbound = xray_outbound();
+    let extra = outbound["streamSettings"]["xhttpSettings"]["extra"].to_string();
+    let source = json!({"remarks":"Fixture", "outbounds":[outbound]}).to_string();
+    let subscription = SubscriptionNormalizer
+        .normalize_subscription(STANDARD.encode(&source).as_bytes())
+        .unwrap();
+    assert!(subscription.unavailable_profiles.is_empty());
+    assert_eq!(subscription.profiles.len(), 1);
+    let extra = utf8_percent_encode(&extra, NON_ALPHANUMERIC);
+    let link = format!(
+        "vless://{ID}@localhost:443?type=xhttp&mode=packet-up&path=%2FuploadFile2%2Fdata.js&security=tls&alpn=h2&fp=firefox&extra={extra}"
+    );
+    let profile = &subscription.profiles[0];
+    check_renderers(profile);
+    check_renderers(&imported(&source));
+    check_renderers(&imported(&link));
+    check_renderers(&imported(profile.source.as_ref().unwrap().expose()));
+}
+
+fn check_renderers(profile: &ProxyProfile) {
+    android_profile::validate_android_profile(profile, false).unwrap();
+    let android = config::render_android_tunnel_document(profile, 42, 1080).unwrap();
+    check_outbound(&android);
+    let proxy = config::render(profile, 1080, None).unwrap();
+    check_outbound(&serde_json::from_slice(&proxy).unwrap());
+    let apple = apple_tunnel::render_apple_tunnel(profile, None).unwrap();
+    check_outbound(&serde_json::from_slice::<Value>(&apple).unwrap()["configuration"]);
+    #[cfg(any(windows, target_os = "linux"))]
+    check_outbound(&super::managed_tunnel::document(profile, None).unwrap());
+}
+
+fn check_outbound(document: &Value) {
+    let tls = &document["outbounds"][routing::PROXY_OUTBOUND]["protocol"];
+    assert_eq!(tls["type"], "tls");
+    assert_eq!(tls["verify"], true);
+    assert_eq!(tls["sni_hostname"], "localhost");
+    assert_eq!(tls["alpn_protocols"], json!(["h2"]));
+    assert_eq!(tls["fingerprint"], "firefox-148");
+    assert_eq!(tls["protocol"], expected_packet());
+}
+
+#[test]
+fn xhttp_native_outbound_can_be_imported_again() {
+    let profile = imported(&xray_outbound().to_string());
+    let android = config::render_android_tunnel_document(&profile, 42, 1080).unwrap();
+    let native = json!({"version":1,"outbounds":android["outbounds"]});
+    check_renderers(&imported(&native.to_string()));
+}
+
+#[test]
+fn xhttp_no_grpc_header_rejects_duplicates_and_invalid_values() {
+    let uri = format!("vless://{ID}@localhost:443?type=xhttp");
+    for invalid in ["noGRPCHeader=1", "noGRPCHeader=true&no_grpc_header=false"] {
+        assert!(
+            SubscriptionNormalizer
+                .normalize(format!("{uri}&{invalid}").as_bytes())
+                .is_err()
+        );
+    }
+    let profile = imported(&format!("{uri}&noGRPCHeader=false"));
+    let android = config::render_android_tunnel_document(&profile, 42, 1080).unwrap();
+    assert_eq!(
+        android["outbounds"][routing::PROXY_OUTBOUND]["protocol"]["no_grpc_header"],
+        false
+    );
+}

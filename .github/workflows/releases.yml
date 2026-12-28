@@ -97,42 +97,11 @@ jobs:
   windows:
     needs: preflight
     if: needs.preflight.outputs.channel != ''
-    runs-on: windows-2025
-    timeout-minutes: 35
-    env:
-      CARGO_TARGET_DIR: target
     permissions:
       contents: read
-    outputs:
-      artifact-id: ${{ steps.package.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install project toolchain
-        shell: pwsh
-        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: blazer-windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Windows installer
-        shell: pwsh
-        run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
-      - name: Preserve Windows release bytes for retry
-        id: package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: blazer-windows-release-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-setup.exe
-            ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-update.json
-          if-no-files-found: error
-          retention-days: ${{ needs.preflight.outputs.channel == 'stable' && 30 || 7 }}
-          compression-level: 0
+    uses: ./.github/workflows/windows.yml
+    with:
+      channel: ${{ needs.preflight.outputs.channel }}
 
   linux:
     needs: preflight

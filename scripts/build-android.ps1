@@ -185,10 +185,12 @@ function Write-BuildManifest {
         elseif ($nightly) { 'Blazer Nightly' } else { 'Blazer' }
     $null = $application.SetAttribute('label', $namespace, $label)
     if ($Acceptance) {
-        $instrumentation = $xml.CreateElement('instrumentation')
-        $null = $instrumentation.SetAttribute('name', $namespace, 'com.kobaproduction.blazer.AcceptanceInstrumentation')
-        $null = $instrumentation.SetAttribute('targetPackage', $namespace, $applicationId)
-        $null = $xml.DocumentElement.AppendChild($instrumentation)
+        foreach ($runner in 'AcceptanceInstrumentation', 'ProfileImportInstrumentation') {
+            $instrumentation = $xml.CreateElement('instrumentation')
+            $null = $instrumentation.SetAttribute('name', $namespace, "com.kobaproduction.blazer.$runner")
+            $null = $instrumentation.SetAttribute('targetPackage', $namespace, $applicationId)
+            $null = $xml.DocumentElement.AppendChild($instrumentation)
+        }
     }
     if ($channel) { Add-ReleaseIdentity $xml $namespace }
     if ($delivery -eq 'github') {

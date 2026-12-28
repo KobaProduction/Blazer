@@ -1,0 +1,78 @@
+name: Windows checks
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+    outputs:
+      artifact-id:
+        value: ${{ jobs.windows.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: target
+    outputs:
+      artifact-id: ${{ steps.package.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install project toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: blazer-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check architecture, formatting, Rust metrics, Clippy, types and tests
+        shell: pwsh
+        run: |
+          foreach ($stage in 'Architecture', 'Format', 'Lint', 'Check', 'Test') {
+            ./scripts/verify.ps1 -Stage $stage
+          }
+      - name: Build Windows release client for pull request
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -Configuration Release -OutputDirectory "$env:RUNNER_TEMP/blazer-release-output"
+      - name: Build Windows installer
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
+      - name: Check XHTTP imports and loopback with the packaged BlazeCore
+        shell: pwsh
+        run: |
+          $env:BLAZER_TEST_BLAZECORE_EXE = (Resolve-Path "$env:RUNNER_TEMP/blazer-release-output/client/blazecore.exe").Path
+          $tests = @(
+            'client_engine::import_tests::approved_blazecore_checks_imported_protocol_and_transport_mappings'
+            'client_engine::import_tests::transports::xray_xhttp_modes_carry_exact_loopback_payload'
+            'client_engine::import_tests::transports::imported_xray_xhttp_packet_up_uses_configured_sequence_metadata'
+          )
+          cargo test --locked --target x86_64-pc-windows-msvc -p vpn-infrastructure --lib -- --ignored --exact --test-threads=1 @tests |
+            Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0 -or -not ($results -match "test result: ok\. $($tests.Count) passed;")) {
+            throw 'Not all packaged BlazeCore tests passed.'
+          }
+      - name: Preserve Windows release bytes for retry
+        if: github.event_name != 'pull_request'
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: blazer-windows-release-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-setup.exe
+            ${{ runner.temp }}/blazer-release-output/Blazer-*-windows-x86_64-update.json
+          if-no-files-found: error
+          retention-days: ${{ inputs.channel == 'stable' && 30 || 7 }}
+          compression-level: 0

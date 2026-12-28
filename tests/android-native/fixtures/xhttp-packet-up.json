@@ -1,0 +1,51 @@
+{
+  "protocol": "vless",
+  "tag": "proxy",
+  "settings": {
+    "vnext": [
+      {
+        "address": "localhost",
+        "port": 443,
+        "users": [
+          {
+            "id": "a5c41b77-fc31-4ab0-a275-1c67aa9aab31",
+            "encryption": "none"
+          }
+        ]
+      }
+    ]
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "tls",
+    "tlsSettings": {
+      "alpn": [
+        "h2"
+      ],
+      "fingerprint": "firefox"
+    },
+    "xhttpSettings": {
+      "extra": {
+        "noGRPCHeader": true,
+        "scMaxEachPostBytes": "4096-6144",
+        "scMinPostsIntervalMs": "100",
+        "seqKey": "chunk_id",
+        "seqPlacement": "query",
+        "sessionIDLength": "16-32",
+        "sessionIDPlacement": "cookie",
+        "sessionIDTable": "Base62",
+        "uplinkChunkSize": "512-1024",
+        "uplinkDataPlacement": "cookie",
+        "uplinkHTTPMethod": "GET",
+        "xPaddingBytes": "50-200",
+        "xPaddingHeader": "X-Client-Version",
+        "xPaddingKey": "hash",
+        "xPaddingMethod": "tokenish",
+        "xPaddingObfsMode": true,
+        "xPaddingPlacement": "query"
+      },
+      "mode": "packet-up",
+      "path": "/uploadFile2/data.js"
+    }
+  }
+}

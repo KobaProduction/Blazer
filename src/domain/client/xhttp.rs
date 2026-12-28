@@ -12,6 +12,7 @@ pub struct XhttpPacketOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum XhttpWireField {
+    NoGrpcHeader,
     UplinkMethod,
     UplinkPlacement,
     UplinkKey,

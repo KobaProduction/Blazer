@@ -49,10 +49,16 @@ unsafe внутри third-party GUI/SDK dependencies.
 Пакетировать изменения и проверять только затронутое поведение. Например,
 для import guard запускать `cargo test --locked -p vpn-application`, для
 ядро клиента и диагностика — соответствующий пакет. Не повторять успешные проверки
-без изменения, сбоя или новой причины. После стабилизации выполнить один
-полный финальный gate перед commit/отправкой изменений.
+без изменения, сбоя или новой причины. Перед commit и push полную сборку
+и тесты локально не запускать.
 
-Проверки выполняются локально, включая обязательный pre-push.
+[Проверки Windows](../.github/workflows/windows.yml) выполняются в pull request
+и в составе [workflow выпусков](../.github/workflows/releases.yml).
+CI запускает этапы `verify.ps1` до `Test` включительно. Сборку Release выполняет
+упаковщик один раз. В PR он собирает клиент без публикации и ключей подписи,
+для Nightly и Stable — установщик. С комплектным `blazecore.exe` CI проверяет
+импорт XHTTP и передачу данных через loopback. Ошибка блокирует публикацию.
+
 GitHub Actions собирает релизные пакеты Windows, Linux и Android. Пуш в `main`
 обновляет prerelease `nightly`, пуш тега `vX.Y` выпускает Stable.
 Издатель проверяет пакеты всех платформ и формирует один манифест `release-manifest.json` для выпуска.
@@ -110,6 +116,26 @@ Windows проверяет полную версию CLI и SHA-256 собран
 эмулятор в `python scripts/test-android-leastping.py --serial emulator-5556
 --runtime-config`, заменив номер порта при необходимости. Проверяется смена
 сервера и откат в активном TUN. Это не проверка физического Android-устройства.
+
+### Проверка импорта профиля на Android
+
+В сборке `-Acceptance` инструмент `ProfileImportInstrumentation` импортирует
+один ручной профиль, читает его из изолированного зашифрованного каталога и
+передаёт конфигурацию TUN в `validateConfig` загруженной библиотеки BlazeCore.
+Для этой проверки VPN не запускается. Используйте синтетический профиль
+без личных адресов и ключей, потому что аргументы видны в списке процессов.
+Параметр `-e config` принимает UTF-8 в Base64.
+
+Для установленного на эмуляторе APK с `-AcceptanceSuffix xhttp`
+команда в PowerShell выглядит так
+
+```powershell
+$fixture = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\fixture.json)))
+adb -s emulator-5556 shell am instrument -w -r -e config $fixture com.kobaproduction.blazer.acceptance.xhttp/com.kobaproduction.blazer.ProfileImportInstrumentation
+```
+
+Успешная проверка выводит `PASS profile import, sealed catalog, TUN render and JNI validation`.
+Серийный номер и окончание имени пакета должны соответствовать установленной сборке.
 
 ### WireGuard и anti-DPI
 
@@ -324,8 +350,9 @@ snapshot без новых событий и отказ экспорта. Headle
 ## Локальные hooks и публикация
 
 После clone установить `git config --local core.hooksPath .githooks`.
-`.githooks/pre-push` должен быть executable и запускать тот же local gate.
-Ошибка блокирует push; не использовать `--no-verify`.
+`.githooks/pre-push` должен быть исполняемым. Он проверяет через Git новые
+строки на ошибки в пробелах и маркеры конфликтов. Ошибка блокирует push.
+Не использовать `--no-verify`.
 Credentials/подписки/ключи не должны попадать в Git, логи или артефакты.
 
 GUI/runtime и performance evidence собираются отдельно от build/test.

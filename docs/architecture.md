@@ -367,11 +367,15 @@ XHTTP и прежнее имя SplitHTTP распознаются в Xray JSON, 
 передаётся в `packet-up`. Размещение по умолчанию — `path`.
 Нестандартное размещение сохраняется общим валидатором и рендерером Windows и Android.
 Диапазоны Xray `scMaxEachPostBytes` и `scMinPostsIntervalMs` задают размер
-порции и интервал отправки. Клиент также передаёт поддержанные packet wire-параметры,
-включая `uplinkHTTPMethod=GET`. Android использует [закреплённое ядро](development.md#источник-blazecore).
-Регрессионные тесты
-подтверждают валидацию и сохранение этих полей в TUN-конфигурации; они не заменяют
-отдельную сетевую проверку XHTTP на каждой платформе.
+порции и интервал отправки. В `packet-up` клиент сохраняет сочетание
+`uplinkHTTPMethod=GET`, `uplinkDataPlacement=cookie` и `uplinkChunkSize`,
+параметры генерации идентификатора сессии и настройки `xPadding*`.
+Флаг `noGRPCHeader` из Xray, включая блок `extra`, передаётся в BlazeCore
+как `no_grpc_header`. Общий адаптер сохраняет и явное значение `false`.
+Android использует [закреплённое ядро](development.md#источник-blazecore).
+[Тесты импорта и рендера](../src/infrastructure/client_engine/xhttp_tests.rs)
+проверяют параметры профиля в конфигурациях прокси и TUN. Передачу данных
+по XHTTP проверяют отдельно на каждой платформе.
 Blazer сохраняет поддерживаемый профиль из `fp`, `tlsSettings.fingerprint`
 или `realitySettings.fingerprint` и передаёт версию в конфигурацию BlazeCore.
 `TlsFingerprint` проверяет синтаксис идентификатора. Нормализатор разрешает

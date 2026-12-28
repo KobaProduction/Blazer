@@ -315,7 +315,11 @@ Stable публикуется по тегу `vX.Y`. В каждом выпуск
 [Контракт выпусков](docs/architecture.md#версионирование-и-выпуски) ·
 [Обновления Linux и Android](docs/platforms.md)
 
-## Локальные проверки Windows
+## Проверки Windows
+
+GitHub Actions выполняет проверки в pull request и перед публикацией
+Nightly или Stable. Локальные commit и push не запускают сборку и тесты.
+Для ручной проверки всего проекта в Windows выполните
 
 ```powershell
 cd C:\Users\Koba\VPN\Blazer
@@ -327,9 +331,7 @@ Gate проверяет границы слоёв и отсутствие GUI в
 Clippy, компиляцию, тесты и release-build.
 Результаты Cargo находятся в `x86_64-pc-windows-msvc/release` внутри
 [кэша Rust](docs/development.md#кэш-rust).
-Локальный pre-push обязателен.
-GitHub Actions собирает и публикует релизы. Проверки разработки выполняются локально.
-Локальный быстрый цикл и отдельные этапы: [development](docs/development.md).
+[Локальный цикл, хуки и отдельные этапы](docs/development.md#цикл-разработки).
 
 ## Карта
 

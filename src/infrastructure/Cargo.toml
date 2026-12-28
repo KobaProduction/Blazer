@@ -11,6 +11,7 @@ path = "adapters.rs"
 
 [features]
 update-test-support = []
+android-acceptance = []
 
 [dependencies]
 vpn-domain.workspace = true
