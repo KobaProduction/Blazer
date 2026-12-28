@@ -75,7 +75,19 @@ jobs:
         with:
           artifact-ids: ${{ needs.package.outputs.apk }}
           path: ${{ runner.temp }}/apk
+      - name: Share one AVD directory between the SDK tools and emulator
+        run: |
+          # avdmanager may use XDG_CONFIG_HOME/.android while the emulator uses HOME/.android.
+          android_user_home="$HOME/.android"
+          mkdir -p "$android_user_home/avd"
+          {
+            echo "XDG_CONFIG_HOME=$HOME"
+            echo "ANDROID_USER_HOME=$android_user_home"
+            echo "ANDROID_EMULATOR_HOME=$android_user_home"
+            echo "ANDROID_AVD_HOME=$android_user_home/avd"
+          } >> "$GITHUB_ENV"
       - name: Prepare Android 15 x86_64 with KVM
+        shell: bash
         run: |
           sudo chown "$(id -u)" /dev/kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
@@ -83,7 +95,10 @@ jobs:
           "$tools/sdkmanager" --sdk_root="$ANDROID_HOME" emulator platform-tools "$image"
           "$ANDROID_HOME/platform-tools/adb" version
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          "$tools/avdmanager" create avd --name xhttp --package "$image" <<< no
+          "$tools/avdmanager" create avd --name xhttp --package "$image" --path "$ANDROID_AVD_HOME/xhttp.avd" <<< no
+          test -s "$ANDROID_AVD_HOME/xhttp.ini"
+          test -s "$ANDROID_AVD_HOME/xhttp.avd/config.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx xhttp
       - name: Import XHTTP, reopen the catalog and validate the TUN document offline
         shell: bash
         env:
@@ -96,7 +111,7 @@ jobs:
           emulator_pid=$!
           trap 'timeout 10 "$adb" emu kill || true' EXIT
           deadline=$((SECONDS + 300))
-          until timeout 5 "$adb" wait-for-device shell getprop sys.boot_completed | grep -qx 1; do
+          until timeout 5 "$adb" wait-for-device shell getprop sys.boot_completed | tr -d '\r' | grep -qx 1; do
             if ! kill -0 "$emulator_pid" || (( SECONDS >= deadline )); then
               echo "::error::Android emulator exited or failed to boot within 300 seconds"
               "$adb" devices -l
