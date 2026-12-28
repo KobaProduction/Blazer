@@ -144,6 +144,19 @@ def instrument(options, a, b, c):
         process.stdout.close()
 
 
+def assert_dns_route(servers, label, expected):
+    name = bytes([len(label)]) + label.encode("ascii") + b"\x07fixture\x04test\x00"
+    for record, kind in (("A", 1), ("AAAA", 28)):
+        question = name + kind.to_bytes(2, "big") + b"\x00\x01"
+        routes = {server.label for server in servers if question in server.dns_requests}
+        # Android can omit AAAA, but all requests it sends must follow the same route.
+        if record == "AAAA" and not routes:
+            continue
+        assert routes == {expected.label}, (
+            f"Android {record} for {label}.fixture.test expected only {expected.label}, got {sorted(routes)}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", type=Path, default=Path(os.environ.get("ANDROID_HOME", "")) / "platform-tools/adb.exe")
@@ -177,11 +190,19 @@ def main():
             for server in servers:
                 server.socket_timeout = 60
                 server.allowed_destinations = {("health.fixture.invalid", 80), ("198.51.100.213", 443)}
+                server.dns_requests = []
+                # Refuse the primary on B so a live switch must use the backup.
+                server.dns_targets = {("9.9.9.9" if server is b else "1.1.1.1", 53)}
                 port = server.server_address[1]
                 adb_tool(options, "reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}")
                 forwarded.append(port)
             instrument(options, a, b, c)
             assert not a.errors and not b.errors and not c.errors
+            # The graph's TCP rule selects leastPing, but DNS uses its default outbound (global C).
+            initial = a if options.runtime_config or options.legacy_fallback else c
+            assert_dns_route(servers, "a", initial)
+            if not options.legacy_fallback:
+                assert_dns_route(servers, "b", b)
             target = ("198.51.100.213", 443)
             if options.legacy_fallback:
                 assert target in a.payloads and not b.payloads, "legacy core unexpectedly changed the route"

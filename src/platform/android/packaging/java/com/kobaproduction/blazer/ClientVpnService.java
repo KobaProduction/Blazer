@@ -36,6 +36,7 @@ public final class ClientVpnService extends VpnService {
     private volatile long engineHandle;
     private long startRequest;
     private volatile RouteObserver routeObserver;
+    private volatile DnsNetworks underlying;
 
     static void request(Context context) {
         context.startForegroundService(new Intent(context, ClientVpnService.class));
@@ -97,13 +98,15 @@ public final class ClientVpnService extends VpnService {
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build();
-            getSystemService(ConnectivityManager.class).registerNetworkCallback(vpn, observer);
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            underlying = DnsNetworks.observe(manager, MAIN, this::networkChanged);
+            manager.registerNetworkCallback(vpn, observer);
             routeObserver = observer;
             String sessionName = getApplicationInfo().loadLabel(getPackageManager()).toString();
             descriptor = new Builder().setSession(sessionName).setMtu(1500)
                 .addAddress(TUN_ADDRESS, 30).addAddress("fd73:686f:6573::1", 126)
                 .addRoute("0.0.0.0", 0).addRoute("::", 0)
-                .addDnsServer("10.233.0.2").establish();
+                .addDnsServer(TunnelDns.ADDRESS).establish();
             return descriptor == null ? -1 : descriptor.getFd();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException failure) {
             return -1;
@@ -166,6 +169,26 @@ public final class ClientVpnService extends VpnService {
         }
     }
 
+    static String underlyingDns(ConnectivityManager manager) {
+        ClientVpnService service = active.get();
+        if (service == null) {
+            String servers = DnsNetworks.offlineServers(manager);
+            return active.get() == null ? servers : null;
+        }
+        DnsNetworks dns = service.underlying;
+        if (dns == null || service.ownedInterface() == null) return null;
+        String servers = dns.servers();
+        return service.underlying == dns && service.ownedInterface() != null ? servers : null;
+    }
+
+    private void networkChanged(DnsNetworks source) {
+        LongSupplier lease = tunnelLease.capture(this::ownedInterface);
+        long handle = lease.getAsLong();
+        if (handle > 0 && underlying == source && lease.getAsLong() == handle) {
+            BlazeCoreNative.notifyNetworkChanged(handle);
+        }
+    }
+
     static long tunnelRouteLossMillis() {
         ClientVpnService service = active.get();
         if (service == null || service.revoked) return Long.MAX_VALUE;
@@ -188,6 +211,10 @@ public final class ClientVpnService extends VpnService {
     }
 
     private void closeTunnel() {
+        if (underlying != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(underlying);
+            underlying = null;
+        }
         if (routeObserver != null) {
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(routeObserver);
             routeObserver = null;
@@ -219,7 +246,7 @@ public final class ClientVpnService extends VpnService {
                 route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet4Address);
             boolean ipv6 = links.getRoutes().stream().anyMatch(route ->
                 route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet6Address);
-            update(network.getNetworkHandle(), assigned && ipv4 && ipv6);
+            update(network.getNetworkHandle(), assigned && ipv4 && ipv6 && TunnelDns.assigned(links));
         }
 
         @Override public void onLost(Network network) {

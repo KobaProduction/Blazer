@@ -162,6 +162,7 @@ macro_rules! dns_variants {
 dns_variants! {
     Automatic,
     System,
+    Bootstrap { endpoint, path },
     Tcp { endpoint },
     Tls { endpoint, server_name },
     Https { endpoint, server_name, path },

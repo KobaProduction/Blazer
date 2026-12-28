@@ -106,15 +106,23 @@ struct RoutingEngineFixture {
     running: bool,
     calls: Arc<Mutex<Vec<RoutingEngineCall>>>,
     fail_revision: Option<u64>,
+    stopped_poll_error: Option<ClientError>,
 }
 
 impl ClientEnginePort for RoutingEngineFixture {
     fn try_update(
         &mut self,
         _old: vpn_application::client::RoutedProfile<'_>,
-        _new: vpn_application::client::RoutedProfile<'_>,
+        new: vpn_application::client::RoutedProfile<'_>,
         _: client_core::FlowPolicy,
     ) -> Result<(), vpn_application::session::RuntimeUpdateError> {
+        if self.live
+            && self.fail_revision.is_some()
+            && self.fail_revision == new.routing.map(|p| p.revision)
+        {
+            self.running = false;
+            return Err(vpn_application::session::RuntimeUpdateError::Unknown);
+        }
         if self.running && self.live {
             Ok(())
         } else {
@@ -175,6 +183,11 @@ impl ClientEnginePort for RoutingEngineFixture {
     }
 
     fn poll(&mut self) -> Result<EngineRuntime, ClientError> {
+        if !self.running
+            && let Some(error) = self.stopped_poll_error
+        {
+            return Err(error);
+        }
         Ok(if self.running {
             EngineRuntime::Running(RunningConnection::LocalProxy(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,

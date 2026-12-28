@@ -58,7 +58,41 @@ fn xhttp(
         json!({"type":"xhttp","path":path,"mode":mode,"protocol":protocol,"host":authority});
     write_xhttp_metadata(&mut wrapper, metadata);
     write_xhttp_packet(&mut wrapper, packet);
+    if wrapper.get("headers").is_none() {
+        wrapper["headers"] = stream_headers(&wrapper);
+    }
     wrapper
+}
+
+fn stream_headers(xhttp: &Value) -> Value {
+    let agent = format!("Blazer/{}", vpn_application::APP_VERSION);
+    let defaults = [
+        ("User-Agent", agent.as_str()),
+        ("Accept", "*/*"),
+        ("Cache-Control", "no-cache"),
+        ("Pragma", "no-cache"),
+    ];
+    Value::Object(
+        defaults
+            .into_iter()
+            .filter(|(name, _)| !uses_header(xhttp, name))
+            .map(|(name, value)| (name.to_owned(), json!(value)))
+            .collect(),
+    )
+}
+
+fn uses_header(xhttp: &Value, name: &str) -> bool {
+    let matches = |field: &str| {
+        xhttp[field]
+            .as_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(name))
+    };
+    let padding = xhttp["x_padding_placement"].as_str();
+    (xhttp["session_id_placement"] == "header" && matches("session_id_key"))
+        || (xhttp["seq_placement"] == "header" && matches("seq_key"))
+        || (xhttp["x_padding_obfs_mode"] == true
+            && !matches!(padding, Some("query" | "cookie"))
+            && matches("x_padding_header"))
 }
 fn websocket(
     protocol: Value,

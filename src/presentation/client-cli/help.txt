@@ -28,7 +28,7 @@ HTTPS probes always warm the connection before recording samples, including when
   routing copy <profile-uuid> <title>
   routing remove <profile-uuid>
   routing assign <global|subscription-uuid> <profile-uuid|none> <enabled|disabled>
-  routing dns <profile-uuid> <automatic|system|tcp|tls|https> [parameters]
+  routing dns <profile-uuid> <automatic|bootstrap|system|tcp|tls|https> [parameters]
   proxy | system-proxy | tun
 Import, subscription add, edit and fallback read their input from stdin until EOF.
 Connection commands serve the selected profile until Enter or EOF on stdin.
@@ -36,6 +36,10 @@ Routing add and edit read ordered lines from stdin until EOF.
   <proxy|direct|block> <domain|suffix|cidr> <target>
   dns <policy> [parameters] (optional, defaults to automatic)
 DNS parameters
+  automatic  (tunnel DNS uses the profile's default outbound)
+  system     (uses system DNS outside the proxy)
+  bootstrap <ip:port> <path>  (DoH for proxy hostnames, e.g. 1.1.1.1:443 /dns-query)
+Explicit servers receive DNS queries directly, outside the proxy.
   tcp <ip:port>
   tls <ip:port> <server-name>
   https <ip:port> <server-name> <path>

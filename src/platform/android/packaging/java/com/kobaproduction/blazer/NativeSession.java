@@ -2,6 +2,7 @@ package com.kobaproduction.blazer;
 
 import android.app.Activity;
 import android.content.Context;
+import android.net.ConnectivityManager;
 import android.os.Handler;
 import android.os.Looper;
 import com.blazecore.BlazeCoreNative;
@@ -16,6 +17,7 @@ final class NativeSession {
 
     private static final Handler UI = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean POSTED = new AtomicBoolean();
+    private static volatile ConnectivityManager connectivity;
     private static WeakReference<Activity> observer = new WeakReference<>(null);
 
     private static native boolean open(String dataDir, boolean blazeCorePackaged);
@@ -31,6 +33,7 @@ final class NativeSession {
     static native void cancelPeriodicRefresh(long request);
 
     static boolean openSession(Context context, boolean foreground) {
+        connectivity = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         // The APK manifest enables extraction into Android's installed library directory.
         File blazeCore = new File(context.getApplicationInfo().nativeLibraryDir, System.mapLibraryName("blazecore"));
         if (!open(context.getNoBackupFilesDir().getAbsolutePath(), blazeCore.isFile())) return false;
@@ -69,6 +72,7 @@ final class NativeSession {
 
     static boolean loadEngine() { return BlazeCoreNative.available(); }
     static int openTunnel() { return ClientVpnService.openTunnel(); }
+    static String underlyingDns() { return ClientVpnService.underlyingDns(connectivity); }
     static boolean validateConfig(String config) {
         return com.blazecore.BlazeCoreNative.validConfig(config);
     }

@@ -15,7 +15,6 @@ pub(super) fn document(
     profile: &ProxyProfile,
     routing: Option<&RoutingProfile>,
 ) -> Result<Value, ClientError> {
-    let chain = config::entry_chain(profile)?;
     let mut tunnel = json!({
         "auto_route": true,
         "addresses": ["10.233.0.1/30", "fd73:686f:6573::1/126"],
@@ -27,8 +26,7 @@ pub(super) fn document(
     if cfg!(target_os = "linux") {
         tunnel["device_name"] = json!("blazer0");
     }
-    let dns = json!({"servers": [{"url": "tcp://1.1.1.1", "client_chain": chain}]});
-    let listener = json!({"tun": tunnel, "dns": dns});
+    let listener = json!({"tun": tunnel});
     config::configure_profile_ingress(listener, profile, routing)
 }
 

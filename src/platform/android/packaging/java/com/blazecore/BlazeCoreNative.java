@@ -31,6 +31,7 @@ public final class BlazeCoreNative {
     public static native long start(String config, VpnService protector);
     public static native void stop(long handle);
     public static native boolean isRunning();
+    public static native boolean notifyNetworkChanged(long handle);
 
     // Bit 0 is the reviewed core ABI's named-selector control capability.
     public static native long getCapabilities();

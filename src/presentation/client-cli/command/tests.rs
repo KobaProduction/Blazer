@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn bootstrap_dns_cli_and_routing_input_agree() {
+    let dns = parse_dns(&["bootstrap", "192.0.2.1:443", "/dns-query"]).unwrap();
+    let input = read_routing(
+        &b"dns bootstrap 192.0.2.1:443 /dns-query"[..],
+        "home".into(),
+    )
+    .unwrap();
+    assert_eq!(input.dns, dns);
+    assert!(parse_dns(&["bootstrap", "dns.example:443", "/dns-query"]).is_err());
+}
+
+#[test]
 fn routing_edit_preserves_anti_dpi_settings() {
     let policy =
         r#"{"anti_dpi_profiles":{"web":{"strategy":"tls_record_split"}},"anti_dpi":"web"}"#;

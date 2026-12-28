@@ -82,6 +82,39 @@ fn routing_runtime_revert_restores_saved_state_without_reconnect() {
 }
 
 #[test]
+fn failed_live_dns_update_reports_a_stopped_engine_before_the_next_poll() {
+    let failed = failed_dns_update(None);
+    assert_eq!(failed.connection, ConnectionStatus::Failed);
+    assert_eq!(failed.last_error, Some(ClientError::EngineStopped));
+    assert!(failed.active_profile_uuid.is_none());
+}
+
+#[test]
+fn failed_live_dns_update_requires_cleanup_when_polling_fails() {
+    let failed = failed_dns_update(Some(ClientError::EngineReadiness));
+    assert_eq!(failed.connection, ConnectionStatus::Failed);
+    assert_eq!(failed.last_error, Some(ClientError::EngineReadiness));
+    assert!(failed.cleanup_required);
+}
+
+fn failed_dns_update(stopped_poll_error: Option<ClientError>) -> ClientSnapshot {
+    let directory = TestDirectory::new();
+    let engine = RoutingEngineFixture {
+        live: true,
+        fail_revision: Some(2),
+        stopped_poll_error,
+        ..Default::default()
+    };
+    let backend = routing_backend(&directory, engine);
+    let (uuid, _) = connect_fixture_routing(&backend);
+    let request = backend.send(ClientCommand::SetDnsPolicy {
+        profile_uuid: uuid,
+        policy: DnsPolicy::System,
+    });
+    backend.wait(Some(request), "failed live update")
+}
+
+#[test]
 fn routing_title_and_unused_policy_do_not_require_reconnect() {
     let directory = TestDirectory::new();
     let backend = routing_backend(&directory, RoutingEngineFixture::default());

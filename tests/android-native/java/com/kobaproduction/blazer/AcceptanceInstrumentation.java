@@ -79,7 +79,10 @@ public final class AcceptanceInstrumentation extends Instrumentation {
                 require(!NativeSession.tunnelRunning(), "client started a tunnel for ping");
                 stage("offline_client_a");
             }
+            DnsAcceptance.run(context.getSystemService(ConnectivityManager.class));
             startVpn(context);
+            awaitRoute("A");
+            DnsAcceptance.verify(awaitVpn(context.getSystemService(ConnectivityManager.class)), "a");
             long first = ClientVpnService.tunnelHandle();
             require(first > 0, "core returned an invalid generation handle");
             String report;
@@ -114,7 +117,6 @@ public final class AcceptanceInstrumentation extends Instrumentation {
     }
 
     private void exerciseLeastPing(Context context, long first) throws Exception {
-        awaitRoute("A");
         try (Socket held = stream()) {
             require(exchange(held).equals("A"), "held connection did not use A");
             stage("fail_a");
@@ -146,6 +148,7 @@ public final class AcceptanceInstrumentation extends Instrumentation {
         startVpn(context);
         long second = ClientVpnService.tunnelHandle();
         require(second > first, "restart did not allocate a fresh core generation");
+        require(!BlazeCoreNative.notifyNetworkChanged(first), "stale handle changed the new network");
         require(BlazeCoreNative.selectOutbound(first, "blazer-graph-group-0", "blazer-graph-outbound-2") == -2,
                 "old generation mutated the restarted session");
         awaitRoute("A");
@@ -370,6 +373,7 @@ public final class AcceptanceInstrumentation extends Instrumentation {
 
     private static void verifyTraffic(ConnectivityManager manager, Network vpn, String expected) throws Exception {
         verifyVpn(manager, vpn);
+        DnsAcceptance.verify(vpn, expected.toLowerCase(java.util.Locale.ROOT));
         try (Socket fresh = stream()) {
             String actual = exchange(fresh);
             require(expected.equals(actual), "expected fresh flow on " + expected + ", got " + actual);

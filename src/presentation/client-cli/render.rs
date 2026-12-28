@@ -303,6 +303,7 @@ fn dns(policy: &DnsPolicy) {
     match policy {
         DnsPolicy::Automatic => println!("dns automatic"),
         DnsPolicy::System => println!("dns system"),
+        DnsPolicy::Bootstrap { endpoint, path } => println!("dns bootstrap {endpoint} {path}"),
         DnsPolicy::Tcp { endpoint } => println!("dns tcp {endpoint}"),
         DnsPolicy::Tls {
             endpoint,

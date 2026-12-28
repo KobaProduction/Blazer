@@ -232,6 +232,10 @@ enum RouteActionDto {
 enum DnsPolicyDto {
     Automatic,
     System,
+    Bootstrap {
+        endpoint: SocketAddr,
+        path: String,
+    },
     Tcp {
         endpoint: SocketAddr,
     },

@@ -110,18 +110,27 @@ fn target_tag(target: &GraphTarget) -> &str {
     }
 }
 pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
+    let mut has_proxy = false;
+    let valid = visit_default(graph, |kind| {
+        has_proxy |= matches!(kind, GraphOutboundKind::Proxy(_));
+        !matches!(kind, GraphOutboundKind::Direct)
+    });
+    valid && has_proxy
+}
+
+pub(super) fn visit_default(
+    graph: &ProxyGraph,
+    mut visit: impl FnMut(&GraphOutboundKind) -> bool,
+) -> bool {
     let mut pending = vec![target_tag(&graph.default_target)];
     let mut visited = std::collections::HashSet::new();
-    let mut has_proxy = false;
     while let Some(tag) = pending.pop() {
         if !visited.insert(tag) {
             continue;
         }
         if let Some(outbound) = graph.outbounds.iter().find(|outbound| outbound.tag == tag) {
-            match outbound.kind {
-                GraphOutboundKind::Proxy(_) => has_proxy = true,
-                GraphOutboundKind::Block => {}
-                GraphOutboundKind::Direct => return false,
+            if !visit(&outbound.kind) {
+                return false;
             }
         } else if let Some(group) = graph.groups.iter().find(|group| group.tag == tag) {
             queue_members(group, &mut pending);
@@ -129,7 +138,7 @@ pub(super) fn can_probe_default(graph: &ProxyGraph) -> bool {
             return false;
         }
     }
-    has_proxy
+    true
 }
 fn queue_members<'a>(group: &'a GraphGroup, pending: &mut Vec<&'a str>) {
     pending.extend(group.members.iter().map(String::as_str));

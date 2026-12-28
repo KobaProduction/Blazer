@@ -159,6 +159,12 @@ pub(crate) fn document_edits(mut before: Value, mut after: Value) -> Option<Vec<
     let mut edits = Vec::new();
     outbound_edits(&mut before, &mut after, &mut edits);
     settings_edits(&mut before, &mut after, &mut edits)?;
+    difference(
+        &before["dns"].take(),
+        &after["dns"].take(),
+        "/dns",
+        &mut edits,
+    );
     let name = config::MAIN_INGRESS;
     route_defaults(&mut before, &mut after, name, &mut edits);
     let left = before["routing"][name]["rules"].take();

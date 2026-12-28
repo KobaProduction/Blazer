@@ -8,6 +8,7 @@ pub(crate) fn request(
     profile: &ProxyProfile,
     settings: &ProbeSettings,
     routing: Option<&vpn_domain::routing::RoutingProfile>,
+    #[cfg(target_os = "android")] system: impl FnOnce() -> Option<Value>,
 ) -> Result<Value, ClientError> {
     settings.validate()?;
     let config = super::config::configure_profile_ingress(
@@ -15,6 +16,8 @@ pub(crate) fn request(
         profile,
         routing,
     )?;
+    #[cfg(target_os = "android")]
+    let config = super::config::android_dns::configured(config, system)?;
     let method = probe_method(settings);
     let url = probe_url(settings)?;
     Ok(

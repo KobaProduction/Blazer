@@ -88,6 +88,12 @@ impl ClientApplication {
         }
     }
 
+    pub fn runtime_update_unknown(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.update_error == Some(crate::session::RuntimeUpdateError::Unknown)
+        })
+    }
+
     pub fn routing_snapshot(&self) -> RoutingSnapshot {
         let active_routing = self.routing_for_active();
         RoutingSnapshot {

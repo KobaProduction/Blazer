@@ -314,23 +314,32 @@ fn assign(scope: &str, uuid: &str, state: &str) -> Result<ClientCommand, ()> {
 }
 
 fn parse_dns(args: &[&str]) -> Result<DnsPolicy, ()> {
+    let address = |value: &str| value.parse().map_err(|_| ());
     match args {
+        ["bootstrap", ip, path] => Ok(DnsPolicy::Bootstrap {
+            endpoint: address(ip)?,
+            path: (*path).into(),
+        }),
         ["automatic"] => Ok(DnsPolicy::Automatic),
         ["system"] => Ok(DnsPolicy::System),
         ["tcp", endpoint] => Ok(DnsPolicy::Tcp {
-            endpoint: endpoint.parse().map_err(|_| ())?,
+            endpoint: address(endpoint)?,
         }),
-        ["tls", endpoint, server_name] => Ok(DnsPolicy::Tls {
-            endpoint: endpoint.parse().map_err(|_| ())?,
-            server_name: (*server_name).into(),
+        ["tls", ip, name] => Ok(DnsPolicy::Tls {
+            endpoint: address(ip)?,
+            server_name: (*name).into(),
         }),
-        ["https", endpoint, server_name, path] => Ok(DnsPolicy::Https {
-            endpoint: endpoint.parse().map_err(|_| ())?,
-            server_name: (*server_name).into(),
-            path: (*path).into(),
-        }),
+        ["https", ip, name, path] => https_policy(ip, name, path),
         _ => Err(()),
     }
+}
+
+fn https_policy(ip: &str, name: &str, path: &str) -> Result<DnsPolicy, ()> {
+    Ok(DnsPolicy::Https {
+        endpoint: ip.parse().map_err(|_| ())?,
+        server_name: name.into(),
+        path: path.into(),
+    })
 }
 
 fn read_routing(input: impl Read, title: String) -> Result<RoutingInput, ClientError> {

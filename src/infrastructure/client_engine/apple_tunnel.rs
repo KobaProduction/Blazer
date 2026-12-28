@@ -26,10 +26,8 @@ pub fn render_apple_tunnel(
     if let Some(rules) = rules {
         rules.input.validate()?;
     }
-    let dns_chain = config::entry_chain(profile)?;
     let listener = json!({
-        "tun": {"device_name": "Blazer", "mtu": MTU, "dns_hijack": true},
-        "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": dns_chain}]}
+        "tun": {"device_name": "Blazer", "mtu": MTU, "dns_hijack": true}
     });
     let configuration = config::configure_profile_ingress(listener, profile, rules)?;
     let observatory_profile = observer_source(profile)?;

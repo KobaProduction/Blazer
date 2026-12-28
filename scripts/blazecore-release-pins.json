@@ -1,24 +1,24 @@
 {
   "schema": 2,
   "channels": {
-    "stable": "v0.38",
-    "nightly": "v0.38"
+    "stable": "v0.49",
+    "nightly": "v0.49"
   },
   "releases": {
-    "v0.38": {
-      "commit": "ba4c00b28cede2f6716fedc6023b4158bd73060a",
+    "v0.49": {
+      "commit": "ae79ec132b9261d01f79be01162097b999461483",
       "proxy_contract": 1,
       "windows-x86_64": {
-        "archive_sha256": "2e9759cf1d26185631ac92dd0c32d6265559755d205d580ea63c284f87b8c481",
-        "executable_sha256": "9d540e24449893eea44814aa28b330d24c82e29323cb913022cbb1e9869c61cb"
+        "archive_sha256": "112460c776717bb2eea97db2ed42ec610f0735d6a4037b0670ee1636e01e7057",
+        "executable_sha256": "5bdac429843da16db8021130f1f348bab6228ce33ad90e940941a4ecfc2e3cd0"
       },
       "linux-x86_64": {
-        "archive_sha256": "adbba62e4aab2eaef22131d8128508bc0dcfa083f46f6c7c3e535871c75e1ce5",
-        "executable_sha256": "c63d8943e91cf6515418c24126dabc8eda856b25d1cceb7e997ceaae7e638b1b"
+        "archive_sha256": "3b02b414d754c45e90d9c9912eeb06cdc79c84f692169fd32cd9de49479d9bfc",
+        "executable_sha256": "5bca8f0d2881b4f742f7e384775a1487367c9ee0170c971125b5af7bd9688b98"
       },
       "android-arm64": {
-        "archive_sha256": "5e07fb51511f86c2c84d1f5723ee8305113e6fcf139aa01da85b3f7f5faa7898",
-        "executable_sha256": "bd92c84b0705db4901d225840070d083e9cdf8fdfaafb11cf4dfe543e829b7b2"
+        "archive_sha256": "3c3b9d799323b93f22c920bb4f23386528185d775ec8bc265c25970bd7a713fc",
+        "executable_sha256": "7ee4a480170e5e0ccc93388f7d8e6fbda891510e1c4bea1abccc2f25167c1280"
       }
     }
   }

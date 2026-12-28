@@ -405,20 +405,19 @@ fn built_in_profile(ui: &mut egui::Ui, locale: Locale, preview: bool) {
 fn built_in_dns(ui: &mut egui::Ui, locale: Locale, preview: bool) {
     let tr = |key| localization::text(locale, key);
     group(ui, Some(tr(Key::RoutingDnsSettings)), |ui| {
-        let dns = [
-            (Key::RoutingDnsType, "DoH"),
-            (
-                Key::RoutingDnsDomain,
-                "https://cloudflare-dns.com/dns-query",
-            ),
-            (Key::RoutingDnsIp, "1.1.1.1"),
-        ];
-        for (index, (key, example)) in dns.into_iter().enumerate() {
-            if index != 0 {
-                divider(ui);
-            }
-            value_label(ui, tr(key), if preview { example } else { "—" });
+        if !preview {
+            value_label(ui, tr(Key::RoutingDnsType), tr(Key::Automatic));
+            return;
         }
+        value_label(ui, tr(Key::RoutingDnsType), "DoH");
+        divider(ui);
+        value_label(
+            ui,
+            tr(Key::RoutingDnsDomain),
+            "https://cloudflare-dns.com/dns-query",
+        );
+        divider(ui);
+        value_label(ui, tr(Key::RoutingDnsIp), "1.1.1.1");
     });
 }
 

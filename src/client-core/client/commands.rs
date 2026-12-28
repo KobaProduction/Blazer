@@ -95,6 +95,12 @@ impl WorkerState {
                 self.finish_disconnect(result);
                 result
             }
+            Transition::None
+                if self.connection == ConnectionStatus::Connected
+                    && application.runtime_update_unknown() =>
+            {
+                self.engine_failure(application).map_or(result, Err)
+            }
             Transition::None | Transition::Blocked => result,
         }
     }
@@ -278,11 +284,17 @@ impl WorkerState {
         application: &mut ClientApplication,
         context: &WorkerContext,
     ) {
+        let Some(error) = self.engine_failure(application) else {
+            self.poll_anti_dpi(application, context);
+            return;
+        };
+        self.record(ClientEventKind::Failed(error));
+        self.publish(application, context, snapshot::Progress::Idle, Some(error));
+    }
+
+    fn engine_failure(&mut self, application: &mut ClientApplication) -> Option<ClientError> {
         let error = match application.poll_engine() {
-            Ok(EngineRuntime::Running(_)) => {
-                self.poll_anti_dpi(application, context);
-                return;
-            }
+            Ok(EngineRuntime::Running(_)) => return None,
             Ok(EngineRuntime::Stopped) => ClientError::EngineStopped,
             Err(error) => {
                 self.cleanup_required = true;
@@ -291,8 +303,7 @@ impl WorkerState {
         };
         self.connection = ConnectionStatus::Failed;
         self.local_proxy = None;
-        self.record(ClientEventKind::Failed(error));
-        self.publish(application, context, snapshot::Progress::Idle, Some(error));
+        Some(error)
     }
 
     fn poll_anti_dpi(&mut self, application: &ClientApplication, context: &WorkerContext) {

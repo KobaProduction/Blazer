@@ -273,6 +273,23 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
+    fn default_engine_matches_an_approved_windows_release() {
+        use crate::client_engine::{
+            APPROVED_ENGINE_REVISION, APPROVED_ENGINE_SHA256, APPROVED_ENGINE_VERSION,
+        };
+
+        let catalog: Catalog = serde_json::from_str(PINS).unwrap();
+        let tag = format!("v{APPROVED_ENGINE_VERSION}");
+        assert!([catalog.channels.stable, catalog.channels.nightly].contains(&tag));
+        let release = &catalog.releases[&tag];
+        assert_eq!(release.commit, APPROVED_ENGINE_REVISION);
+        assert_eq!(
+            release.windows.executable_sha256.to_ascii_uppercase(),
+            APPROVED_ENGINE_SHA256
+        );
+    }
+
+    #[test]
     fn both_channels_resolve_to_numbered_releases() {
         for channel in [ReleaseChannel::Stable, ReleaseChannel::Nightly] {
             let version = approved_version(channel).expect("approved release");

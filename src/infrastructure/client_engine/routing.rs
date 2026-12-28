@@ -81,7 +81,7 @@ fn bind_direct(rule: &mut Value, policy: &Value) -> bool {
 pub(super) fn dns_server(policy: &DnsPolicy) -> Option<Value> {
     // Configure the listener's resolver. A remote proxy may resolve its own targets.
     let server = match policy {
-        DnsPolicy::Automatic => return None,
+        DnsPolicy::Automatic | DnsPolicy::Bootstrap { .. } => return None,
         DnsPolicy::System => json!("system"),
         DnsPolicy::Tcp { endpoint } => json!(format!("tcp://{endpoint}")),
         DnsPolicy::Tls {

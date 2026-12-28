@@ -215,6 +215,13 @@ fn dns_editor(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft
         |ui| {
             dns_type(ui, locale, draft);
             dns_fields(ui, locale, draft);
+            let note = match draft.dns_type {
+                DnsType::Automatic => Key::RoutingDnsAutoHint,
+                DnsType::Bootstrap => Key::RoutingDnsBootstrapHint,
+                DnsType::System => Key::RoutingDnsSystemHint,
+                _ => Key::RoutingDnsDirectHint,
+            };
+            row_note(ui, localization::text(locale, note));
         },
     );
 }
@@ -227,6 +234,7 @@ fn dns_type(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft) 
         &mut draft.dns_type,
         &[
             (DnsType::Automatic, Key::Automatic),
+            (DnsType::Bootstrap, Key::RoutingDnsBootstrap),
             (DnsType::System, Key::RoutingDnsSystem),
             (DnsType::Tcp, Key::RoutingDnsTcp),
             (DnsType::Tls, Key::RoutingDnsTls),
@@ -236,7 +244,10 @@ fn dns_type(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft) 
 }
 
 fn dns_fields(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft) {
-    if matches!(draft.dns_type, DnsType::Tcp | DnsType::Tls | DnsType::Https) {
+    if matches!(
+        draft.dns_type,
+        DnsType::Tcp | DnsType::Tls | DnsType::Https | DnsType::Bootstrap
+    ) {
         divider(ui);
         text_row(ui, locale, Key::RoutingDnsEndpoint, &mut draft.dns_endpoint);
     }
@@ -249,7 +260,7 @@ fn dns_fields(ui: &mut egui::Ui, locale: Locale, draft: &mut RoutingProfileDraft
             &mut draft.dns_server_name,
         );
     }
-    if draft.dns_type == DnsType::Https {
+    if matches!(draft.dns_type, DnsType::Https | DnsType::Bootstrap) {
         divider(ui);
         text_row(ui, locale, Key::RoutingDnsPath, &mut draft.dns_path);
     }

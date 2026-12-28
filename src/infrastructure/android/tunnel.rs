@@ -15,7 +15,7 @@ use vpn_application::client::{
 use vpn_application::session::ModeCapabilities;
 use vpn_domain::client::ProbeSettings;
 
-use super::AndroidPlatform;
+use super::{AndroidPlatform, runtime::SystemDns};
 mod measurement;
 use vpn_application::client::RoutedProfile;
 const ROUTE_LOSS_GRACE_MS: i64 = 1_000;
@@ -74,8 +74,8 @@ impl AndroidEngine {
     ) -> Result<(), ClientError> {
         cancel.check()?;
         let (reservation, readiness) = reserve_port()?;
-        let descriptor = self.open_descriptor()?;
-        let mut document = render_android_routed(profile, descriptor, readiness.port(), routing)?;
+        let (descriptor, mut document, system) =
+            self.tunnel_config(profile, readiness.port(), routing)?;
         let mut observer = self.prepare_observer(profile, &mut document)?;
         let probe_listener = self.prepare_listener(profile, &mut document)?;
         let config = zeroize::Zeroizing::new(
@@ -89,9 +89,23 @@ impl AndroidEngine {
         let probe = probe_listener.map(ProbeListener::release);
         self.launch(&config, readiness, cancel)?;
         self.probe_endpoint = probe;
-        self.attach_runtime(descriptor, readiness.port());
+        self.attach_runtime(descriptor, readiness.port(), system)?;
         self.start_observer(observer, cancel)
     }
+    fn tunnel_config(
+        &self,
+        profile: &ProxyProfile,
+        port: u16,
+        routing: Option<&vpn_domain::routing::RoutingProfile>,
+    ) -> Result<(i32, serde_json::Value, SystemDns), ClientError> {
+        let descriptor = self.open_descriptor()?;
+        let mut system = SystemDns::default();
+        let document = render_android_routed(profile, descriptor, port, routing, || {
+            system.capture(&self.hooks)
+        })?;
+        Ok((descriptor, document, system))
+    }
+
     fn open_descriptor(&self) -> Result<i32, ClientError> {
         let descriptor = self
             .hooks
@@ -136,13 +150,24 @@ impl AndroidEngine {
         self.started = true;
         self.await_readiness(readiness, cancel)
     }
-    fn attach_runtime(&mut self, descriptor: i32, port: u16) {
+    fn attach_runtime(
+        &mut self,
+        descriptor: i32,
+        port: u16,
+        system: SystemDns,
+    ) -> Result<(), ClientError> {
+        let track_dns = system.active();
         self.runtime = super::runtime::Session::attach(
             &self.hooks,
             descriptor,
             port,
             self.probe_endpoint.is_some(),
+            system,
         );
+        if track_dns && self.runtime.is_none() {
+            return Err(ClientError::EngineReadiness);
+        }
+        Ok(())
     }
     fn start_observer(
         &mut self,
@@ -170,11 +195,22 @@ impl AndroidEngine {
                 return Err(ClientError::EngineStopped);
             }
             if self.route_health()?.ready() && probe(address).is_ok() {
-                return Ok(());
+                return cancel.check();
             }
             std::thread::sleep(Duration::from_millis(30));
         }
         Err(ClientError::EngineReadiness)
+    }
+
+    fn refresh_dns(&mut self) -> Result<(), ClientError> {
+        let Some(runtime) = &mut self.runtime else {
+            return Ok(());
+        };
+        if runtime.refresh_dns(&self.hooks).is_err() {
+            self.stop()?;
+            return Err(ClientError::EngineReadiness);
+        }
+        Ok(())
     }
 
     fn is_running(&self) -> Result<bool, ClientError> {
@@ -262,7 +298,9 @@ impl ClientEnginePort for AndroidEngine {
             .tunnel_handle()
             .map_err(|_| ClientError::EngineStopped)?;
         let endpoint = self.active_endpoint(profile, context.active)?;
-        let request = probe_session::request(profile, settings, routing.as_ref())?;
+        let request = probe_session::request(profile, settings, routing.as_ref(), || {
+            self.hooks.system_dns()
+        })?;
         Ok(measurement::task(
             self.hooks.clone(),
             handle,
@@ -408,6 +446,7 @@ impl ClientEnginePort for AndroidEngine {
             self.stop()?;
             return Err(error);
         }
+        self.refresh_dns()?;
         if self.started {
             if self.is_running()? && !self.route_health()?.lost() {
                 return Ok(EngineRuntime::Running(RunningConnection::Tun));

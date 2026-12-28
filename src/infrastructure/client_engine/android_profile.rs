@@ -75,6 +75,12 @@ mod tests {
         assert_eq!(validate_android_profile(&graph, true), Ok(()));
         let records =
             super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
+        let servers = &records["inbounds"]["blazer-ingress"]["dns"]["servers"];
+        assert_eq!(
+            servers[0]["bootstrap_url"],
+            records["dns"]["proxy_bootstrap"]
+        );
+        assert!(servers[0]["bootstrap_url"].is_string());
         check_packet(&records);
         check_selector(&records);
     }
@@ -99,18 +105,26 @@ mod tests {
                 "addresses":["10.77.0.2/32"],"allowed_ips":["0.0.0.0/0"]}),
         ];
         for protocol in protocols {
-            let member = native_member(&protocol);
-            assert!(matches!(member.protocol, ProxyProtocol::Native(_)));
-            assert_eq!(validate_android_profile(&member, false), Ok(()));
-            let graph = least_ping(member);
-            assert_eq!(validate_android_profile(&graph, true), Ok(()));
-            let records =
-                super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
-            assert_eq!(
-                records["outbounds"]["blazer-graph-outbound-0"]["protocol"],
-                protocol
-            );
+            check_native_member(protocol);
         }
+    }
+
+    fn check_native_member(protocol: Value) {
+        let member = native_member(&protocol);
+        assert!(matches!(member.protocol, ProxyProtocol::Native(_)));
+        assert_eq!(validate_android_profile(&member, false), Ok(()));
+        let graph = least_ping(member);
+        assert_eq!(validate_android_profile(&graph, true), Ok(()));
+        let records =
+            super::super::config::render_android_tunnel_document(&graph, 42, 1080).unwrap();
+        if protocol["type"] == "wireguard" {
+            let servers = &records["inbounds"]["blazer-ingress"]["dns"]["servers"];
+            assert!(servers[0].get("bootstrap_url").is_none());
+        }
+        assert_eq!(
+            records["outbounds"]["blazer-graph-outbound-0"]["protocol"],
+            protocol
+        );
     }
     fn observer() -> GraphObservatory {
         GraphObservatory {

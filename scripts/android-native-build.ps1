@@ -41,7 +41,7 @@ function Build-AndroidBlazeCore {
             [IO.Directory]::Delete($bundle.Directory, $true)
         }
     }
-    # v0.38 has no x86_64 asset. Build the remaining ABIs from the exact published source revision.
+    # Build x86_64 (no release asset) and ARMv7 (16 KiB alignment) from the pinned revision.
     $Targets = @($Targets | Where-Object { $_ -ne 'aarch64-linux-android' })
     if (!$Targets.Count) { return $result }
 
@@ -69,7 +69,7 @@ function Assert-BlazeCoreJni {
 
     $exports = Invoke-Step $ReadElf @('--dyn-syms', '--wide', $Library) -CaptureOutput
     $methods = @('init', 'getVersion', 'start', 'stop', 'isRunning', 'getCapabilities', 'selectOutbound',
-        'validateConfig', 'runtimeConfig', 'offlineProbe')
+        'validateConfig', 'runtimeConfig', 'offlineProbe', 'notifyNetworkChanged')
     foreach ($method in $methods) {
         $symbol = "Java_com_blazecore_BlazeCoreNative_$method"
         if ($exports -cnotmatch "(?m)\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+$symbol\s*$") {

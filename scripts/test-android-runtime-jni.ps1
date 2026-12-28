@@ -29,6 +29,8 @@ Assert-MissingRuntimeMethod 'runtimeConfig'
 $script:available += 'runtimeConfig'
 Assert-MissingRuntimeMethod 'offlineProbe'
 $script:available += 'offlineProbe'
+Assert-MissingRuntimeMethod 'notifyNetworkChanged'
+$script:available += 'notifyNetworkChanged'
 Assert-BlazeCoreJni 'fixture-readelf' 'fixture.so' 'arm64-v8a'
 Write-Output 'Android JNI contract fixture passed for both delivery channels and development builds.'
 

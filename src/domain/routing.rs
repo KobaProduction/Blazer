@@ -70,6 +70,10 @@ pub enum DnsPolicy {
     #[default]
     Automatic,
     System,
+    Bootstrap {
+        endpoint: SocketAddr,
+        path: String,
+    },
     Tcp {
         endpoint: SocketAddr,
     },
@@ -299,6 +303,7 @@ impl DnsPolicy {
     pub fn validate(&self) -> Result<(), ClientError> {
         let valid = match self {
             Self::Automatic | Self::System => true,
+            Self::Bootstrap { endpoint, path } => valid_endpoint(*endpoint) && valid_dns_path(path),
             Self::Tcp { endpoint } => valid_endpoint(*endpoint),
             Self::Tls {
                 endpoint,
@@ -315,13 +320,16 @@ impl DnsPolicy {
 }
 
 fn valid_endpoint(endpoint: SocketAddr) -> bool {
-    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
+    let ip = endpoint.ip().to_canonical();
+    if endpoint.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    match endpoint {
-        SocketAddr::V4(endpoint) => !endpoint.ip().is_broadcast(),
-        SocketAddr::V6(endpoint) => endpoint.scope_id() == 0 && endpoint.flowinfo() == 0,
+    if let SocketAddr::V6(addr) = endpoint
+        && (addr.scope_id() != 0 || addr.flowinfo() != 0)
+    {
+        return false;
     }
+    !matches!(ip, IpAddr::V4(addr) if addr.is_broadcast())
 }
 
 fn valid_dns_path(path: &str) -> bool {

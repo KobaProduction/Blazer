@@ -214,6 +214,19 @@ mod probe_settings_tests {
     use super::*;
 
     #[test]
+    fn bootstrap_dns_draft_round_trip() {
+        let dns = DnsPolicy::Bootstrap {
+            endpoint: "192.0.2.53:443".parse().unwrap(),
+            path: "/dns-query".into(),
+        };
+        let mut draft = RoutingProfileDraft::default();
+        draft.apply_dns(&dns);
+        assert_eq!(draft.dns_policy(), Some(dns));
+        draft.dns_path.clear();
+        assert!(draft.input().is_none());
+    }
+
+    #[test]
     fn dirty_probe_settings_survive_unrelated_updates_and_failed_save() {
         let mut snapshot = ClientSnapshot::default();
         let mut draft = ProbeSettingsDraft::new(&snapshot.probe_settings);
@@ -286,6 +299,7 @@ pub(super) struct RoutingProfileDraft {
 pub(super) enum DnsType {
     #[default]
     Automatic,
+    Bootstrap,
     System,
     Tcp,
     Tls,
@@ -346,6 +360,7 @@ impl RoutingProfileDraft {
     fn apply_dns(&mut self, dns: &DnsPolicy) {
         match dns {
             DnsPolicy::Automatic => {}
+            DnsPolicy::Bootstrap { endpoint, path } => self.bootstrap_dns(endpoint, path),
             DnsPolicy::System => self.dns_type = DnsType::System,
             DnsPolicy::Tcp { endpoint } => self.tcp_dns(endpoint.to_string()),
             DnsPolicy::Tls {
@@ -362,6 +377,12 @@ impl RoutingProfileDraft {
                 self.secure_dns_type(dns);
             }
         }
+    }
+
+    fn bootstrap_dns(&mut self, endpoint: &std::net::SocketAddr, path: &str) {
+        self.dns_type = DnsType::Bootstrap;
+        self.dns_endpoint = endpoint.to_string();
+        self.dns_path = path.into();
     }
 
     fn tcp_dns(&mut self, endpoint: String) {
@@ -385,26 +406,33 @@ impl RoutingProfileDraft {
             title: self.title.trim().to_owned(),
             rules,
             anti_dpi: self.anti_dpi.trim().to_owned(),
-            dns: self.dns_policy()?,
+            dns: self.dns_policy().filter(|dns| dns.validate().is_ok())?,
+        })
+    }
+
+    fn bootstrap_policy(&self) -> Option<DnsPolicy> {
+        Some(DnsPolicy::Bootstrap {
+            endpoint: self.dns_endpoint.trim().parse().ok()?,
+            path: self.dns_path.trim().to_owned(),
         })
     }
 
     fn dns_policy(&self) -> Option<DnsPolicy> {
         let endpoint = || self.dns_endpoint.trim().parse().ok();
-        let server_name = || self.dns_server_name.trim().to_owned();
         match self.dns_type {
             DnsType::Automatic => Some(DnsPolicy::Automatic),
             DnsType::System => Some(DnsPolicy::System),
+            DnsType::Bootstrap => self.bootstrap_policy(),
             DnsType::Tcp => Some(DnsPolicy::Tcp {
                 endpoint: endpoint()?,
             }),
             DnsType::Tls => Some(DnsPolicy::Tls {
                 endpoint: endpoint()?,
-                server_name: server_name(),
+                server_name: self.dns_server_name.trim().to_owned(),
             }),
             DnsType::Https => Some(DnsPolicy::Https {
                 endpoint: endpoint()?,
-                server_name: server_name(),
+                server_name: self.dns_server_name.trim().to_owned(),
                 path: self.dns_path.trim().to_owned(),
             }),
         }

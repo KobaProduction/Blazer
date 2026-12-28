@@ -24,7 +24,7 @@ mod android_profile;
 mod apple_tunnel;
 mod config;
 #[cfg(target_os = "android")]
-pub(crate) use config::network_candidates;
+pub(crate) use config::{android_system_dns_edit, network_candidates};
 mod graph;
 mod least_ping;
 #[cfg(target_os = "linux")]
@@ -76,9 +76,9 @@ mod import_tests;
 mod xhttp_tests;
 
 pub const APPROVED_ENGINE_SHA256: &str =
-    "9D540E24449893EEA44814AA28B330D24C82E29323CB913022CBB1E9869C61CB";
-pub const APPROVED_ENGINE_VERSION: &str = "0.38";
-pub const APPROVED_ENGINE_REVISION: &str = "ba4c00b28cede2f6716fedc6023b4158bd73060a";
+    "5BDAC429843DA16DB8021130F1F348BAB6228CE33AD90E940941A4ECFC2E3CD0";
+pub const APPROVED_ENGINE_VERSION: &str = "0.49";
+pub const APPROVED_ENGINE_REVISION: &str = "ae79ec132b9261d01f79be01162097b999461483";
 
 #[derive(Clone)]
 pub struct TrustedEngineSpec {

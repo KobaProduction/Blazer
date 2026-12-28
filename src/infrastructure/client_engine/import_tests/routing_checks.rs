@@ -7,7 +7,7 @@ fn approved_blazecore_validates_scoped_routing_and_dns_options() {
     let temp = FixtureRoot::new();
     let private = private::PrivateDirectory::create(&temp.0).unwrap();
     let profile = SubscriptionNormalizer
-        .normalize(b"socks5://127.0.0.1:1080#Routing")
+        .normalize(b"socks5://proxy.test:1080#Routing")
         .unwrap()
         .remove(0);
     let mut routing = fixture_routing();
@@ -30,12 +30,11 @@ fn approved_blazecore_validates_anti_dpi_subscription() {
     let private = private::PrivateDirectory::create(&temp.0).unwrap();
     let entry = anti_dpi_entry();
     let (bytes, document, android) = render_policy(&entry);
+    let mut expected = entry["routing"]["egress"]["rules"].clone();
+    expected[0]["require_anti_dpi"] = json!(true);
     for doc in [&document, &android] {
         assert_eq!(doc["settings"], entry["settings"]);
-        assert_eq!(
-            doc["routing"][config::MAIN_INGRESS]["rules"],
-            entry["routing"]["egress"]["rules"]
-        );
+        assert_eq!(doc["routing"][config::MAIN_INGRESS]["rules"], expected);
     }
     check_policy(&binary, &private.0, &bytes);
 }
@@ -86,9 +85,13 @@ fn fixture_rules() -> Vec<RouteRule> {
         },
     ]
 }
-fn dns_policies() -> [DnsPolicy; 4] {
+fn dns_policies() -> [DnsPolicy; 5] {
     [
         DnsPolicy::System,
+        DnsPolicy::Bootstrap {
+            endpoint: "192.0.2.53:443".parse().unwrap(),
+            path: "/dns-query".into(),
+        },
         DnsPolicy::Tcp {
             endpoint: "192.0.2.53:53".parse().unwrap(),
         },
@@ -116,7 +119,10 @@ fn render_policy(entry: &Value) -> (Vec<u8>, Value, Value) {
     let profile = &parsed.profiles[0];
     let bytes = config::render(profile, 40_000, Some(&routing)).unwrap();
     let document: Value = serde_json::from_slice(&bytes).unwrap();
-    let android = config::render_android_routed(profile, 42, 1080, Some(&routing)).unwrap();
+    let android = config::render_android_routed(profile, 42, 1080, Some(&routing), || {
+        Some(json!(["udp://192.0.2.53:53"]))
+    })
+    .unwrap();
     (bytes, document, android)
 }
 fn check_policy(binary: &Path, directory: &Path, bytes: &[u8]) {

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn dns_endpoints_apply_ipv4_checks_to_mapped_addresses() {
+    for ip in ["0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        let endpoint = format!("[::ffff:{ip}]:443").parse().unwrap();
+        let policy = DnsPolicy::Bootstrap {
+            endpoint,
+            path: "/dns-query".into(),
+        };
+        assert_eq!(policy.validate(), Err(ClientError::InvalidInput));
+    }
+    assert!(valid_endpoint("[::ffff:192.0.2.1]:443".parse().unwrap()));
+}
+
+#[test]
 fn cidrs_require_canonical_network_addresses_and_family_prefixes() {
     for valid in [
         "0.0.0.0/0",

@@ -49,6 +49,26 @@ def destination(stream):
     return host, int.from_bytes(exact(stream, 2), "big")
 
 
+def serve_dns(stream, requests):
+    """Answer A queries on the isolated VPN without contacting a public resolver."""
+    stream.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+    while True:
+        query = exact(stream, int.from_bytes(exact(stream, 2), "big"))
+        end = 12
+        while end < len(query) and query[end]:
+            end += 1 + query[end]
+        if end + 5 > len(query):
+            return
+        question = query[12:end + 5]
+        requests.append(question.lower())
+        answer = b""
+        if question.endswith(b"\x00\x01\x00\x01"):
+            answer = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x00\x00\x04\xc0\x00\x02\x09"
+        count = int(bool(answer)).to_bytes(2, "big")
+        response = query[:2] + b"\x81\x80\x00\x01" + count + bytes(4) + question + answer
+        stream.sendall(len(response).to_bytes(2, "big") + response)
+
+
 class Upstream(socketserver.BaseRequestHandler):
     def handle(self):
         try:
@@ -58,6 +78,8 @@ class Upstream(socketserver.BaseRequestHandler):
             exact(self.request, count)
             self.request.sendall(b"\x05\x00")
             target = destination(self.request)
+            if target in getattr(self.server, "dns_targets", ()):
+                return serve_dns(self.request, self.server.dns_requests)
             allowed = getattr(self.server, "allowed_destinations", None)
             if allowed is not None and target not in allowed:
                 # Isolated Android VPNs can also receive OS connectivity/DNS

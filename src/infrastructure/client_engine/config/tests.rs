@@ -180,3 +180,151 @@ fn vless_and_vmess_still_reject_malformed_uuid_identifiers() {
         }
     }
 }
+
+fn socks(host: &str) -> ProxyProfile {
+    SubscriptionNormalizer
+        .normalize(format!("socks5://{host}:1080#dns").as_bytes())
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn android_dns_keeps_resolvers_on_the_proxy_and_bootstraps_only_names() {
+    for host in ["proxy.test", "192.0.2.1", "[2001:db8::1]"] {
+        let doc = render_android_tunnel_document(&socks(host), 42, 1080).unwrap();
+        let servers = doc["inbounds"][MAIN_INGRESS]["dns"]["servers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0]["url"], "tcp://1.1.1.1");
+        assert_eq!(servers[1]["url"], "tcp://9.9.9.9");
+        assert_eq!(servers[2]["url"], "https://1.1.1.1/dns-query");
+        assert_eq!(doc.get("dns").is_some(), host == "proxy.test");
+        for server in servers {
+            assert_eq!(server["client_chain"], routing::PROXY_OUTBOUND);
+            assert_eq!(server["attempts"], 1);
+            assert_eq!(server["bootstrap_url"], doc["dns"]["proxy_bootstrap"]);
+        }
+    }
+}
+
+#[test]
+fn android_system_dns_requires_the_underlying_network() {
+    let mut policy = shared_policy();
+    policy.input.dns = DnsPolicy::System;
+    let profile = socks("proxy.test");
+    let render = |value| render_android_routed(&profile, 42, 1080, Some(&policy), || value);
+    assert_eq!(render(None), Err(ClientError::EngineReadiness));
+    assert_eq!(render(Some(json!([]))), Err(ClientError::EngineReadiness));
+    let servers = json!([{"url":"tls://[2001:db8::2]:853","server_name":"private.example"}]);
+    let doc = render(Some(servers.clone())).unwrap();
+    let name = doc["dns"]["proxy_bootstrap"].as_str().unwrap();
+    assert_eq!(
+        doc["inbounds"][MAIN_INGRESS]["dns"]["servers"],
+        json!([name])
+    );
+    assert_eq!(doc["dns"]["groups"][name]["servers"], servers);
+    let next = json!(["udp://192.0.2.53:53"]);
+    let edit = android_dns::android_system_dns_edit(&next);
+    assert_eq!(doc.pointer(edit["path"].as_str().unwrap()), Some(&servers));
+    assert_eq!(edit["value"], next);
+}
+
+#[test]
+fn android_explicit_dns_never_uses_automatic_or_system_servers() {
+    let mut policy = shared_policy();
+    policy.input.dns = DnsPolicy::Tcp {
+        endpoint: "192.0.2.53:53".parse().unwrap(),
+    };
+    let doc = render_android_routed(
+        &socks("proxy.test"),
+        42,
+        1080,
+        Some(&policy),
+        || unreachable!(),
+    )
+    .unwrap();
+    let explicit = json!(["tcp://192.0.2.53:53"]);
+    assert_eq!(doc["inbounds"][MAIN_INGRESS]["dns"]["servers"], explicit);
+    assert_eq!(doc["dns"]["groups"][dns::BOOTSTRAP]["servers"], explicit);
+}
+
+#[test]
+fn bootstrap_policy_is_shared_by_the_proxy_and_all_tunnels() {
+    let mut policy = shared_policy();
+    policy.input.dns = DnsPolicy::Bootstrap {
+        endpoint: "[2001:db8::53]:4443".parse().unwrap(),
+        path: "/my-dns".into(),
+    };
+    let p = socks("proxy.test");
+    let rules = Some(&policy);
+    let proxy: Value = serde_json::from_slice(&render(&p, 1080, rules).unwrap()).unwrap();
+    let apple = super::super::apple_tunnel::render_apple_tunnel(&p, rules).unwrap();
+    let apple: Value = serde_json::from_slice(&apple).unwrap();
+    let android = render_android_routed(&p, 42, 1080, rules, || unreachable!()).unwrap();
+    for doc in [&proxy, &apple["configuration"], &android] {
+        assert_bootstrap(doc);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    assert_bootstrap(&super::super::managed_tunnel::document(&p, rules).unwrap());
+}
+
+fn assert_bootstrap(document: &Value) {
+    let servers = document["inbounds"][MAIN_INGRESS]["dns"]["servers"]
+        .as_array()
+        .unwrap();
+    let name = document["dns"]["proxy_bootstrap"].as_str().unwrap();
+    let group = document["dns"]["groups"][name]["servers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0]["url"], "https://[2001:db8::53]:4443/my-dns");
+    assert_eq!(servers.len(), 3);
+    for server in servers {
+        assert_eq!(server["bootstrap_url"], name);
+        assert_eq!(server["client_chain"], routing::PROXY_OUTBOUND);
+    }
+    assert_eq!(
+        document["outbounds"][routing::PROXY_OUTBOUND]["server"],
+        "proxy.test:1080"
+    );
+}
+
+#[test]
+fn custom_bootstrap_rejects_an_invalid_ip_or_path() {
+    for (ip, path) in [
+        ("0.0.0.0:443", "/dns-query"),
+        ("1.1.1.1:0", "/dns-query"),
+        ("1.1.1.1:443", "//bad"),
+    ] {
+        let dns = DnsPolicy::Bootstrap {
+            endpoint: ip.parse().unwrap(),
+            path: path.into(),
+        };
+        assert_eq!(dns.validate(), Err(ClientError::InvalidInput));
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[test]
+fn android_runtime_switches_system_dns_and_bootstrap_together() {
+    use super::super::runtime_edit::document_edits;
+    let mut policy = shared_policy();
+    let profile = socks("192.0.2.1");
+    let render = |policy: &RoutingProfile| {
+        render_android_routed(&profile, 42, 1080, Some(policy), || {
+            Some(json!(["udp://192.0.2.53:53"]))
+        })
+        .unwrap()
+    };
+    let auto = render(&policy);
+    policy.input.dns = DnsPolicy::System;
+    let system = render(&policy);
+    for (from, to, op) in [(&auto, &system, "set"), (&system, &auto, "remove")] {
+        let edits = document_edits(from.clone(), to.clone()).unwrap();
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().any(|e| e["path"] == "/dns" && e["op"] == op));
+        let path = "/inbounds/blazer-ingress/dns";
+        assert!(edits.iter().any(|e| e["path"] == path));
+    }
+}

@@ -25,6 +25,7 @@ pub(super) fn configure_profile_ingress(
     profile_routing: Option<&RoutingProfile>,
 ) -> Result<Value, ClientError> {
     let mut document = configure_routes(listener, profile, profile_routing)?;
+    dns::configure(&mut document, profile, profile_routing)?;
     routing::apply_anti_dpi(&mut document, profile_routing)?;
     Ok(document)
 }
@@ -56,6 +57,7 @@ fn configure_routes(
 }
 
 mod candidates;
+mod dns;
 pub(crate) use candidates::network_candidates;
 
 pub(super) fn entry_chain(profile: &ProxyProfile) -> Result<Value, ClientError> {
@@ -152,8 +154,13 @@ pub fn render_android_tunnel_document(
     device_fd: i32,
     readiness_port: u16,
 ) -> Result<Value, ClientError> {
-    render_android_routed(profile, device_fd, readiness_port, None)
+    render_android_routed(profile, device_fd, readiness_port, None, || None)
 }
+
+#[cfg(any(target_os = "android", test))]
+pub(super) mod android_dns;
+#[cfg(target_os = "android")]
+pub(crate) use android_dns::android_system_dns_edit;
 
 #[cfg(any(target_os = "android", test))]
 pub fn render_android_routed(
@@ -161,13 +168,13 @@ pub fn render_android_routed(
     device_fd: i32,
     readiness_port: u16,
     routing: Option<&RoutingProfile>,
+    system: impl FnOnce() -> Option<Value>,
 ) -> Result<Value, ClientError> {
-    let chain = entry_chain(profile)?;
     let listener = json!({
-        "tun": {"device_fd": device_fd, "mtu": 1500, "dns_hijack": true},
-        "dns": {"servers": [{"url": "tcp://1.1.1.1", "client_chain": chain}]}
+        "tun": {"device_fd": device_fd, "mtu": 1500, "dns_hijack": true}
     });
     let mut document = configure_profile_ingress(listener, profile, routing)?;
+    android_dns::configure(&mut document, system)?;
     add_readiness(&mut document, readiness_port);
     Ok(document)
 }

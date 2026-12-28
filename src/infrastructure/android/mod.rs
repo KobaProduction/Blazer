@@ -78,6 +78,28 @@ impl AndroidPlatform {
         })
     }
 
+    fn system_dns(&self) -> Option<serde_json::Value> {
+        let reply = self
+            .vm
+            .attach_current_thread(|env| {
+                let result = env
+                    .call_static_method(
+                        &*self.hooks,
+                        jni_str!("underlyingDns"),
+                        jni_sig!("()Ljava/lang/String;"),
+                        &[],
+                    )?
+                    .l()?;
+                if result.is_null() {
+                    return Ok(None);
+                }
+                let reply = JString::cast_local(env, result)?;
+                Self::decode_reply(env, reply)
+            })
+            .ok()??;
+        serde_json::from_str(&reply).ok()
+    }
+
     fn offline_probe(&self, profile: &str) -> jni::errors::Result<Option<String>> {
         self.vm.attach_current_thread(|env| {
             let input = env.new_string(profile)?;
