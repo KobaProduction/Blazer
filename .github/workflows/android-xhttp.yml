@@ -81,6 +81,8 @@ jobs:
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           image='system-images;android-35;google_apis;x86_64'
           "$tools/sdkmanager" --sdk_root="$ANDROID_HOME" emulator platform-tools "$image"
+          "$ANDROID_HOME/platform-tools/adb" version
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           "$tools/avdmanager" create avd --name xhttp --package "$image" <<< no
       - name: Import XHTTP, reopen the catalog and validate the TUN document offline
         shell: bash
@@ -88,14 +90,24 @@ jobs:
           ANDROID_SERIAL: emulator-5554
         run: |
           set -euo pipefail
-          adb start-server
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" start-server
           "$ANDROID_HOME/emulator/emulator" -avd xhttp -port 5554 -accel on -gpu software -no-window -no-audio -no-snapshot &
-          trap 'adb emu kill || true' EXIT
-          timeout 300 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done'
-          adb install -t "$RUNNER_TEMP/apk/blazer-acceptance.apk"
+          emulator_pid=$!
+          trap 'timeout 10 "$adb" emu kill || true' EXIT
+          deadline=$((SECONDS + 300))
+          until timeout 5 "$adb" wait-for-device shell getprop sys.boot_completed | grep -qx 1; do
+            if ! kill -0 "$emulator_pid" || (( SECONDS >= deadline )); then
+              echo "::error::Android emulator exited or failed to boot within 300 seconds"
+              "$adb" devices -l
+              exit 1
+            fi
+            sleep 2
+          done
+          "$adb" install -t "$RUNNER_TEMP/apk/blazer-acceptance.apk"
           config=$(base64 -w 0 tests/android-native/fixtures/xhttp-packet-up.json)
           runner=com.kobaproduction.blazer.acceptance.xhttp/com.kobaproduction.blazer.ProfileImportInstrumentation
-          timeout 90 adb shell am instrument -w -r -e config "$config" "$runner" | tr -d '\r' | tee "$RUNNER_TEMP/result.txt"
+          timeout 90 "$adb" shell am instrument -w -r -e config "$config" "$runner" | tr -d '\r' | tee "$RUNNER_TEMP/result.txt"
           diff -Bu - "$RUNNER_TEMP/result.txt" <<'EXPECTED'
           INSTRUMENTATION_RESULT: stream=PASS profile import, sealed catalog, TUN render and JNI validation
           INSTRUMENTATION_CODE: 0
