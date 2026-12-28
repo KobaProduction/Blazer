@@ -124,6 +124,62 @@ cargo run --locked -p blazer -- --cli routing assign global $profileUuid enabled
 Для системного туннеля есть команда `tun` и [инструкция по установке BlazeCoreTun](docs/platforms.md).
 Доступные режимы и переменные окружения описаны в [архитектуре](docs/architecture.md).
 
+## Сборка для iPhone и Mac
+
+Для локальной сборки разместите `Blazer` и `BlazeCore` рядом на Mac с Xcode,
+Python 3 и PowerShell 7. Можно использовать распакованные исходники без `.git`.
+Из корня Blazer установите закреплённые версии Rust и цели для iPhone.
+
+```sh
+rustup toolchain install 1.95.0 --profile minimal
+rustup toolchain install 1.99.1 --profile minimal --component llvm-tools
+rustup target add --toolchain 1.95.0 aarch64-apple-ios
+rustup target add --toolchain 1.99.1 aarch64-apple-ios
+security find-identity -v -p codesigning
+```
+
+Для проверки сборки приложений и расширений без сертификатов Apple
+выполните на Mac с соседним BlazeCore
+
+```sh
+bash scripts/build-apple.sh macos-tunnel --unsigned-check
+bash scripts/build-apple.sh ios-device --unsigned-check
+```
+
+Проверочные пакеты сохраняются в `target/apple/<target>/unsigned/Blazer.app`.
+Их также можно скачать из [GitHub Actions](https://github.com/KobaProduction/Blazer/actions/workflows/apple.yml).
+Для установки нужны подписанные сборки.
+
+Для установки на iPhone с iOS 16 или новее подготовьте [профили Apple](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile)
+для `com.kobaproduction.blazer` и `com.kobaproduction.blazer.tunnel`.
+В обоих включите Network Extensions с Packet Tunnel, один сертификат и
+нужное устройство. Укажите полный отпечаток сертификата из вывода
+`security` и абсолютные пути к профилям, затем запустите сборку.
+
+```sh
+export BLAZER_IOS_SIGN_IDENTITY='<отпечаток>'
+export BLAZER_IOS_APP_PROFILE="$HOME/Profiles/Blazer.mobileprovision"
+export BLAZER_IOS_TUNNEL_PROFILE="$HOME/Profiles/BlazerTunnel.mobileprovision"
+export BLAZER_APPLE_BUILD_NUMBER=1
+bash scripts/build-apple.sh ios-device --workspace-core
+```
+
+Установочный архив находится в `target/apple/aarch64-apple-ios/Blazer.ipa`.
+Для установки через Xcode откройте **Window → Devices and Simulators**,
+выберите подключённый iPhone и добавьте приложение через **Installed Apps**.
+Для установки сборки разработки включите [режим разработчика](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device).
+Распространение через TestFlight и App Store требует отдельной процедуры.
+
+Для симулятора на Apple Silicon замените цель Rust клиента на
+`aarch64-apple-ios-sim`, на Intel — `x86_64-apple-ios`. Запустите
+`bash scripts/build-apple.sh ios-simulator`. Системный VPN проверяют на устройстве.
+
+На macOS 13 или новее команда `bash scripts/build-apple.sh macos --workspace-core`
+собирает `Blazer.app` с локальным прокси. Для VPN используйте
+`bash scripts/build-apple.sh macos-tunnel --workspace-core` после
+[настройки подписи и системного расширения](docs/platforms.md#сборки-apple).
+Каждая команда выводит путь к собранному пакету.
+
 ## Сборка для Android
 
 На Windows сначала проверьте, где уже установлены Android SDK и Java.

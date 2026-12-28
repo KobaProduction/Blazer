@@ -30,6 +30,17 @@ impl MacEngine {
 }
 
 impl ClientEnginePort for MacEngine {
+    fn resume_tunnel(
+        &mut self,
+        target: vpn_application::client::RoutedProfile<'_>,
+    ) -> Result<bool, ClientError> {
+        if !self.tunnel.resume_tunnel(target)? {
+            return Ok(false);
+        }
+        self.active = Some(ConnectionMode::Tun);
+        Ok(true)
+    }
+
     fn prepare_profile_probe(
         &self,
         profile: &ProxyProfile,
@@ -51,9 +62,13 @@ impl ClientEnginePort for MacEngine {
         )
     }
     fn capabilities(&self) -> ModeCapabilities {
+        let proxy = option_env!("BLAZER_MACOS_CORE_SHA256").is_some_and(|s| !s.is_empty())
+            && option_env!("BLAZER_MACOS_CORE_VERSION").is_some_and(|s| !s.is_empty());
         ModeCapabilities {
             tun: true,
-            ..self.proxy.capabilities()
+            local_proxy: proxy,
+            local_http_proxy: proxy,
+            ..ModeCapabilities::default()
         }
     }
 
@@ -62,7 +77,7 @@ impl ClientEnginePort for MacEngine {
     }
 
     fn supports_tunnel_probe(&self) -> bool {
-        self.proxy.supports_tunnel_probe()
+        self.capabilities().local_proxy && self.proxy.supports_tunnel_probe()
     }
 
     fn probe_tunnel(

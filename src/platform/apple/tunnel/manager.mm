@@ -5,6 +5,7 @@
 #include <TargetConditionals.h>
 
 #include <atomic>
+#include <CommonCrypto/CommonDigest.h>
 
 namespace blazer {
 namespace {
@@ -15,8 +16,10 @@ NSString *const providerID = @"com.kobaproduction.blazer.tunnel";
 #endif
 std::atomic<TunnelState> current{TunnelState::Idle};
 std::atomic<std::uint64_t> generation{0};
+NETunnelProviderManager *owner;
 NETunnelProviderSession *session;
 id observer;
+bool verifying = false;
 
 bool isCurrent(std::uint64_t request) {
     return generation.load() == request && current.load() == TunnelState::Starting;
@@ -37,6 +40,8 @@ void forgetSession() {
         observer = nil;
     }
     session = nil;
+    owner = nil;
+    verifying = false;
 }
 
 void updateStatus(bool notification) {
@@ -49,6 +54,7 @@ void updateStatus(bool notification) {
         }
         return;
     }
+    if (verifying) return;
     if (status == NEVPNStatusConnected || status == NEVPNStatusReasserting) {
         if (previous == TunnelState::Starting || previous == TunnelState::Running) {
             current.compare_exchange_strong(previous, TunnelState::Running);
@@ -60,15 +66,15 @@ void updateStatus(bool notification) {
     }
 }
 
-void connect(NETunnelProviderManager *manager, NSData *configuration, std::uint64_t request) {
-    if (!isCurrent(request)) return;
+bool observe(NETunnelProviderManager *manager) {
     auto *connection = manager.connection;
     if (![connection isKindOfClass:NETunnelProviderSession.class]) {
         failStart();
-        return;
+        return false;
     }
 
     forgetSession();
+    owner = manager;
     session = (NETunnelProviderSession *)connection;
     observer = [[NSNotificationCenter defaultCenter]
         addObserverForName:NEVPNStatusDidChangeNotification
@@ -77,6 +83,11 @@ void connect(NETunnelProviderManager *manager, NSData *configuration, std::uint6
         usingBlock:^(NSNotification *event) {
             if (event.object == session) updateStatus(true);
         }];
+    return true;
+}
+
+void connect(NETunnelProviderManager *manager, NSData *configuration, std::uint64_t request) {
+    if (!isCurrent(request) || !observe(manager)) return;
     NSError *error = nil;
     if (![session startTunnelWithOptions:@{@"packetTunnelConfiguration": configuration} andReturnError:&error]) {
         forgetSession();
@@ -137,12 +148,38 @@ void configure(NETunnelProviderManager *manager, NSString *endpoint,
     }];
 }
 
+void verifyExisting(NETunnelProviderManager *manager, NSData *configuration, std::uint64_t request) {
+    if (isOffline(manager.connection.status)) {
+        auto expected = TunnelState::Starting;
+        current.compare_exchange_strong(expected, TunnelState::Idle);
+        return;
+    }
+    if (!observe(manager)) return;
+    verifying = true;
+    if (!configuration.length || session.status != NEVPNStatusConnected) return failStart();
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(configuration.bytes, static_cast<CC_LONG>(configuration.length), digest);
+    NSData *message = [NSData dataWithBytes:digest length:sizeof(digest)];
+    const BOOL sent = [session sendProviderMessage:message returnError:nullptr responseHandler:^(NSData *response) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!isCurrent(request) || manager != owner) return;
+            verifying = false;
+            if (session.status != NEVPNStatusConnected || response.length != 1 ||
+                *static_cast<const std::uint8_t *>(response.bytes) != 1) return failStart();
+            updateStatus(false);
+        });
+    }];
+    if (!sent) failStart();
+}
+
 void loadManager(NSString *host, NSData *configuration, std::uint64_t request) {
     [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:
         ^(NSArray<NETunnelProviderManager *> *managers, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!isCurrent(request)) return;
                 if (error != nil) failStart();
+                else if (host == nil) verifyExisting(matchingManager(managers), configuration, request);
                 else configure(matchingManager(managers), host, configuration, request, 0);
             });
         }];
@@ -164,6 +201,16 @@ bool start(NSData *configuration) noexcept {
             if (active) loadManager(host, configuration, request);
             else failStart();
         });
+    });
+    return true;
+}
+
+bool resume(NSData *configuration) noexcept {
+    auto expected = TunnelState::Idle;
+    if (!current.compare_exchange_strong(expected, TunnelState::Starting)) return false;
+    const auto request = generation.fetch_add(1) + 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (isCurrent(request)) loadManager(nil, configuration, request);
     });
     return true;
 }

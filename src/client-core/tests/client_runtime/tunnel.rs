@@ -38,6 +38,16 @@ struct TunnelFixture {
 }
 
 impl ClientEnginePort for TunnelFixture {
+    fn resume_tunnel(
+        &mut self,
+        target: vpn_application::client::RoutedProfile<'_>,
+    ) -> Result<bool, ClientError> {
+        if self.running && target.profile.host != "127.0.0.1" {
+            return Err(ClientError::EngineReadiness);
+        }
+        Ok(self.running)
+    }
+
     fn prepare_profile_probe(
         &self,
         profile: &ProxyProfile,
@@ -142,4 +152,72 @@ fn configure_tunnel(backend: &TestBackend) {
         text: "socks5://127.0.0.1:1080#Tunnel".into(),
     });
     assert!(imported.selected_profile_uuid.is_some());
+}
+
+fn restarted(directory: &TestDirectory) -> TestBackend {
+    let handle = ClientHandle::spawn_with_platform(
+        directory.path.clone(),
+        Box::new(UserSecretProtection),
+        Box::new(TunnelFixture {
+            reported: RunningConnection::Tun,
+            running: true,
+            active_probe: false,
+            probe_calls: Arc::default(),
+        }),
+        SubscriptionRefreshMode::Manual,
+    )
+    .unwrap();
+    let (notify, changed) = mpsc::sync_channel(1);
+    handle.set_notifier(Arc::new(move || {
+        let _ = notify.try_send(());
+    }));
+    TestBackend { handle, changed }
+}
+
+#[test]
+fn restores_verified_system_tunnel_after_client_restart_and_allows_disconnect() {
+    let directory = TestDirectory::new();
+    let backend = tunnel_backend(&directory, RunningConnection::Tun);
+    let selected = backend.handle.snapshot().selected_profile_uuid.unwrap();
+    drop(backend);
+    let next = restarted(&directory);
+    let status = next.wait(None, "resume tunnel");
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.connection, ConnectionStatus::Connected);
+    assert_eq!(
+        status.active_profile_uuid.as_deref(),
+        Some(selected.as_str())
+    );
+    let stopped = next.run(ClientCommand::Disconnect);
+    assert_eq!(stopped.connection, ConnectionStatus::Disconnected);
+    assert!(stopped.active_profile_uuid.is_none());
+}
+
+#[test]
+fn unverified_system_tunnel_requires_cleanup_instead_of_claiming_connection() {
+    let directory = TestDirectory::new();
+    save_other_profile(&directory);
+    let next = restarted(&directory);
+    let status = next.wait(None, "refuse mismatched tunnel");
+    assert_eq!(status.connection, ConnectionStatus::Failed);
+    assert_eq!(status.last_error, Some(ClientError::EngineReadiness));
+    assert!(status.cleanup_required);
+    assert!(status.active_profile_uuid.is_none());
+    assert!(!next.run(ClientCommand::Disconnect).cleanup_required);
+}
+
+fn save_other_profile(directory: &TestDirectory) {
+    let backend = tunnel_backend(directory, RunningConnection::Tun);
+    let imported = backend.run(ClientCommand::ImportText {
+        title: "Mismatch".into(),
+        text: "socks5://192.0.2.1:1080#Other".into(),
+    });
+    let other = imported
+        .profiles
+        .iter()
+        .find(|p| p.server.starts_with("192.0.2.1"))
+        .unwrap();
+    backend.run(ClientCommand::SelectProfile {
+        profile_uuid: other.profile_uuid.clone(),
+    });
 }

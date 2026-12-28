@@ -2,6 +2,13 @@
 mod app;
 
 #[cfg(target_os = "ios")]
+mod input;
+
+#[cfg(target_os = "ios")]
+#[path = "../apple/import.rs"]
+mod import;
+
+#[cfg(target_os = "ios")]
 #[path = "../apple/catalog.rs"]
 mod catalog;
 

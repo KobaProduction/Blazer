@@ -13,7 +13,9 @@ final class ReadinessSocket {
             return nil
         }
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let result = Self.withSocketAddress(&address) { getsockname(socket, $0, &length) }
+        let result = Self.withSocketAddress(&address) { pointer, _ in
+            getsockname(socket, pointer, &length)
+        }
         guard result == 0 else {
             close(socket)
             return nil

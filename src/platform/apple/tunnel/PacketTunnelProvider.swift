@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -12,6 +13,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var completion: ((Error?) -> Void)?
     private var handle: CLong = 0
     private var observer: ObserverBridge?
+    private var configurationDigest: Data?
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)? = nil) {
+        queue.async {
+            let matches = self.generation != nil && self.completion == nil && self.handle > 0
+                && self.configurationDigest == messageData && blazecore_is_running()
+            completionHandler?(Data([matches ? 1 : 0]))
+        }
+    }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { self.start(options, completionHandler) }
@@ -27,6 +37,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         else { return reply(TunnelError.invalidConfiguration) }
 
         let attempt = UUID()
+        configurationDigest = Data(SHA256.hash(data: payload))
         generation = attempt
         completion = reply
         monitorNetwork(request, attempt)
@@ -43,7 +54,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, self.generation == attempt else { return }
             let index = PhysicalInterface.index(on: path)
             PhysicalInterface.shared.store(index)
-            if index != 0, self.handle == 0 {
+            if self.handle > 0 {
+                if !blazecore_notify_network_changed(self.handle) {
+                    self.fail(TunnelError.engineStopped)
+                }
+            } else if index != 0 {
                 self.startCore(request, attempt)
             }
         }
@@ -123,6 +138,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    override func wake() {
+        queue.async {
+            guard self.generation != nil, self.handle > 0 else { return }
+            if !blazecore_notify_network_changed(self.handle) {
+                self.fail(TunnelError.engineStopped)
+            }
+        }
+    }
+
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         queue.async {
             let stopped = self.stop()
@@ -146,6 +170,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     @discardableResult
     private func stop() -> Bool {
+        configurationDigest = nil
         generation = nil
         monitor?.cancel()
         monitor = nil

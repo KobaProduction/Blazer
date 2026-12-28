@@ -1,6 +1,10 @@
 #[cfg(target_os = "macos")]
 mod app;
 
+#[cfg(target_os = "macos")]
+#[path = "../apple/import.rs"]
+mod import;
+
 #[cfg(all(target_os = "macos", feature = "packet-tunnel"))]
 mod engine;
 

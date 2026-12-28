@@ -49,6 +49,9 @@ std::uint8_t handleRequest(int connection) {
         if (configuration == nil || !blazer::start(configuration)) return invalid;
         return static_cast<std::uint8_t>(blazer::TunnelState::Starting);
     }
+    case 'r':
+        if (!blazer::resume(readConfiguration(connection))) return invalid;
+        return static_cast<std::uint8_t>(blazer::TunnelState::Starting);
     case '-':
         blazer::stop();
         return static_cast<std::uint8_t>(blazer::TunnelState::Stopping);
@@ -70,7 +73,7 @@ void serve(int connection) {
 }
 
 void listenForControls() {
-    NSString *filename = [NSString stringWithFormat:@"bz-ne.%d", getpid()];
+    NSString *filename = [NSString stringWithFormat:@"b%d", getpid()];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:filename];
     const char *name = path.fileSystemRepresentation;
     sockaddr_un address{};
@@ -111,8 +114,6 @@ void listenForControls() {
 }
 
 __attribute__((constructor)) void startControlSocket() {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool { listenForControls(); }
-    });
+    @autoreleasepool { listenForControls(); }
 }
 }

@@ -8,10 +8,10 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-packet-tunnel = ["dep:cc", "dep:nix"]
+packet-tunnel = ["dep:nix"]
 
 [build-dependencies]
-cc = { version = "=1.11.1", optional = true }
+cc = "=1.11.1"
 
 [[bin]]
 name = "blazer-ios"
@@ -22,7 +22,9 @@ client-core.workspace = true
 client-ui.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "links", "wgpu_no_default_features"] }
 getrandom = "=0.4.3"
+raw-window-handle = "=0.6.2"
 nix = { workspace = true, optional = true }
+safer-ffi = { version = "=0.1.13", default-features = false, features = ["std"] }
 security-framework = "=3.7.0"
 security-framework-sys = "=2.17.0"
 vpn-application.workspace = true

@@ -136,13 +136,32 @@ BlazeCore и локальный HTTP CONNECT. Wayland и системный TUN 
 `inet` FIB и conntrack. При проверке в WSL2 6.6.87.2 создание TUN прошло,
 а ядро отклонило выражение `fib` для правил захвата. [Контракт TUN BlazeCore](https://github.com/ArthurKoba/BlazeCore/blob/master/docs/src/content/docs/config/tun.md#managed-linux-desktop-capture)
 
+## Сборки Apple
+
+[Инструкция сборки iPhone и Mac](../README.md#сборка-для-iphone-и-mac) описывает
+сборку с соседним BlazeCore через `--workspace-core`. Сборщик использует
+`downstream/scripts/build.ps1` ядра, сверяет контрольные суммы артефактов и
+копирует лицензии в приложение. Этот локальный режим исключает
+`--tagged-version`. Для обычной сборки без `--workspace-core` укажите собственные
+проверенные артефакты, перечисленные ниже.
+
+[Apple builds](../.github/workflows/apple.yml) запускается при пуше в `main`
+и вручную. Для Mac на Apple Silicon и iPhone режим `--unsigned-check`
+собирает приложение, расширение Packet Tunnel и наблюдатель с соседним
+BlazeCore. В CI коммит ядра закреплён в самом workflow. Архивы `Blazer.app`
+доступны в артефактах Actions отдельно от Nightly и Stable. Проверка
+охватывает компиляцию, линковку и структуру пакета. Для неё не создаются
+IPA и профили подписи. Активация и сетевые проверки требуют установки
+подписанных пакетов.
+
 Скрипт `scripts/build-apple.sh` предназначен для Mac с Xcode и
 Rust 1.95.0 с соответствующим Apple target. Аргумент `macos` собирает
 `Blazer.app`. Для локального прокси при сборке задайте `BLAZER_MACOS_CORE_BIN`,
 `BLAZER_MACOS_CORE_SHA256` в нижнем регистре и `BLAZER_MACOS_CORE_VERSION`.
 `BLAZER_MACOS_SIGN_IDENTITY` выбирает сертификат подписи. Каталог приложения
 хранится в `~/Library/Application Support/Blazer`, ключ хранится в Keychain.
-Скрипт собирает отладочный `.app`. Для распространения вне App Store
+В локальном режиме сборщик подписывает копию CLI и закрепляет её
+контрольную сумму в клиенте. Для распространения вне App Store
 требуются проверенная подпись Developer ID, нотариализация и проверка
 загруженного пакета на Mac. Проверка доступа к Keychain и сетевой прогон
 также выполняются на Mac.
@@ -156,7 +175,10 @@ Developer ID Application в `BLAZER_MACOS_SIGN_IDENTITY` и два provisioning 
 одной команды Apple для `com.kobaproduction.blazer` и
 `com.kobaproduction.blazer.packet-tunnel` с entitlement
 `packet-tunnel-provider-systemextension`. Пути задаются через
-`BLAZER_MACOS_APP_PROFILE` и `BLAZER_MACOS_TUNNEL_PROFILE`. Для приёмки переместите
+`BLAZER_MACOS_APP_PROFILE` и `BLAZER_MACOS_TUNNEL_PROFILE`.
+Приложению нужно право `com.apple.developer.system-extension.install`.
+Для `BLAZER_MACOS_SIGN_IDENTITY` используйте отпечаток или полное имя
+сертификата из `security find-identity -v -p codesigning`. Для приёмки переместите
 подписанный `Blazer.app` в `/Applications`, подтвердите активацию расширения
 и проверьте маршруты, DNS, трафик, отключение и повторное подключение.
 [Поставка Network Extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment) ·
@@ -174,6 +196,15 @@ iOS использует общий Rust-каталог и импорт с кл�
 (`BLAZER_IOS_APP_PROFILE` и `BLAZER_IOS_TUNNEL_PROFILE`). Статическую библиотеку
 BlazeCore, соответствующий заголовок и проверенный SHA-256 задают через
 `BLAZER_IOS_CORE_LIBRARY`, `BLAZER_IOS_CORE_HEADER` и `BLAZER_IOS_CORE_SHA256`.
+
+Подписанный архив для локальной установки содержит `Payload/Blazer.app`,
+`PlugIns/BlazerTunnel.appex` и `Frameworks/BlazerObserver.framework` внутри
+приложения. До сборки проверяются срок действия двух профилей, их команда,
+сертификат, идентификаторы приложений, разрешения и наличие общего устройства.
+Код подписи и структуру пакета можно проверить без сертификата командой
+`python3 scripts/test-apple-package.py` на тестовых данных. Для проверки
+системной подписи и установки нужен Mac. [Профили Apple](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) ·
+[Размещение компонентов](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle).
 
 На iPhone приёмка проверяет согласие на VPN, передачу TCP, UDP и DNS,
 переход в фон, смену Wi‑Fi и сотовой сети, отключение и повторное подключение.

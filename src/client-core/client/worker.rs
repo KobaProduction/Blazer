@@ -95,7 +95,8 @@ impl Worker {
 
     fn drive(&mut self, receiver: &Receiver<Envelope>) {
         self.state.record(ClientEventKind::Started);
-        self.publish_idle(None);
+        let error = self.resume_tunnel().err();
+        self.publish_idle(error);
         loop {
             let wait = self.next_wait();
             match receive_command(receiver, wait) {
@@ -111,6 +112,18 @@ impl Worker {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn resume_tunnel(&mut self) -> Result<(), ClientError> {
+        match self.application.resume_tunnel() {
+            Ok(false) => Ok(()),
+            Ok(true) => self.state.finish_connect(&mut self.application, Ok(())),
+            Err(error) => {
+                self.state.finish_disconnect(Err(error));
+                self.state.record(ClientEventKind::Failed(error));
+                Err(error)
             }
         }
     }

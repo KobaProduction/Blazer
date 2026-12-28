@@ -8,10 +8,10 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-packet-tunnel = ["dep:cc", "dep:nix"]
+packet-tunnel = ["dep:nix"]
 
 [build-dependencies]
-cc = { version = "=1.11.1", optional = true }
+cc = "=1.11.1"
 
 [[bin]]
 name = "blazer-macos"
@@ -23,6 +23,7 @@ client-ui.workspace = true
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "links", "system_fonts", "wgpu_no_default_features"] }
 getrandom = "=0.4.3"
 nix = { workspace = true, optional = true }
+safer-ffi = { version = "=0.1.13", default-features = false, features = ["std"] }
 security-framework = { version = "=3.7.0", features = ["OSX_10_15"] }
 security-framework-sys = "=2.17.0"
 vpn-application.workspace = true

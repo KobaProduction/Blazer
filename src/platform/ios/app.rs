@@ -1,6 +1,6 @@
 use std::io;
 
-use client_ui::{BlazerView, UiHost};
+use client_ui::BlazerView;
 use vpn_application::client::ClientEnginePort;
 #[cfg(not(feature = "packet-tunnel"))]
 use vpn_application::client::{Cancellation, EngineRuntime, ProxyProfile};
@@ -17,10 +17,7 @@ pub fn run() -> eframe::Result {
         let controller = crate::session::open(context, |_| Ok(tunnel())).map_err(|error| {
             io::Error::other(localization::text(Locale::Russian, error_key(error)))
         })?;
-        let host = UiHost {
-            device_info: Some(format!("iOS ({})", std::env::consts::ARCH)),
-            ..UiHost::default()
-        };
+        let host = crate::import::host(context, "iOS");
         Ok(BlazerView::new(context, controller, host))
     })
 }

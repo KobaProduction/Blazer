@@ -6,6 +6,24 @@ use super::{
     ActiveConnection, Cancellation, ClientApplication, ClientError, ConnectionMode, EngineRuntime,
 };
 
+impl ActiveConnection {
+    fn new(
+        target: crate::client::RoutedProfile<'_>,
+        mode: ConnectionMode,
+        connection_id: String,
+    ) -> Self {
+        Self {
+            settings_revision: 0,
+            update_error: None,
+            applied: target.profile.clone(),
+            connection_id,
+            profile_uuid: target.profile.profile_uuid.clone(),
+            mode,
+            routing: target.routing.cloned(),
+        }
+    }
+}
+
 impl ClientApplication {
     pub fn set_local_proxy_port(&mut self, port: u16) -> Result<(), ClientError> {
         if !self.capabilities().supports(ConnectionMode::LocalProxy) {
@@ -89,16 +107,33 @@ impl ClientApplication {
         self.services
             .engine
             .start_with_routing(mode, target, port, cancel)?;
-        self.active = Some(ActiveConnection {
-            settings_revision: 0,
-            update_error: None,
-            applied: profile.profile.clone(),
-            connection_id: self.services.uuids.new_uuid(),
-            profile_uuid: profile.profile.profile_uuid.clone(),
+        self.active = Some(ActiveConnection::new(
+            target,
             mode,
-            routing,
-        });
+            self.services.uuids.new_uuid(),
+        ));
         Ok(())
+    }
+
+    pub fn resume_tunnel(&mut self) -> Result<bool, ClientError> {
+        if self.active.is_some() || self.catalog.settings.connection_mode != ConnectionMode::Tun {
+            return Ok(false);
+        }
+        let Some(uuid) = &self.catalog.selected_profile_uuid else {
+            return Ok(false);
+        };
+        let profile = Self::catalog_profile(&self.catalog, uuid)?;
+        let routing = self.catalog.routing.for_profile(profile);
+        let target = crate::client::RoutedProfile::new(&profile.profile, routing.as_ref());
+        if !self.services.engine.resume_tunnel(target)? {
+            return Ok(false);
+        }
+        self.active = Some(ActiveConnection::new(
+            target,
+            ConnectionMode::Tun,
+            self.services.uuids.new_uuid(),
+        ));
+        Ok(true)
     }
 
     pub fn disconnect(&mut self) -> Result<(), ClientError> {

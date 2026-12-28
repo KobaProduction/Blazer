@@ -107,6 +107,12 @@ impl<'a> RoutedProfile<'a> {
 }
 
 pub trait ClientEnginePort: Send {
+    /// Adopt an already running system tunnel only after matching its complete
+    /// configuration. This hook must never start a connection or request consent.
+    fn resume_tunnel(&mut self, _target: RoutedProfile<'_>) -> Result<bool, ClientError> {
+        Ok(false)
+    }
+
     fn prepare_profile_probe(
         &self,
         _profile: &ProxyProfile,

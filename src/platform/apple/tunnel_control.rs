@@ -33,7 +33,7 @@ fn control(operation: u8, payload: &[u8]) -> Result<TunnelState, ClientError> {
     read_status(socket)
 }
 fn connect_control() -> Result<UnixStream, ClientError> {
-    let name = format!("bz-ne.{}", std::process::id());
+    let name = format!("b{}", std::process::id());
     let path = std::env::temp_dir().join(name);
     let socket = UnixStream::connect(path).map_err(|_| ClientError::EngineStopped)?;
     let peer = getsockopt(&socket, LocalPeerPid).map_err(|_| ClientError::EngineStopped)?;
@@ -63,6 +63,30 @@ pub struct AppleTunnel {
 }
 
 impl ClientEnginePort for AppleTunnel {
+    fn resume_tunnel(
+        &mut self,
+        target: vpn_application::client::RoutedProfile<'_>,
+    ) -> Result<bool, ClientError> {
+        let config = render_apple_tunnel(target.profile, target.routing).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if control(b'r', &config)? != TunnelState::Starting {
+            return Err(ClientError::EngineReadiness);
+        }
+        self.started = true;
+        while Instant::now() < deadline {
+            match control(b'?', &[])? {
+                TunnelState::Idle => {
+                    self.started = false;
+                    return Ok(false);
+                }
+                TunnelState::Running => return Ok(true),
+                TunnelState::Starting => std::thread::sleep(Duration::from_millis(50)),
+                _ => return Err(ClientError::EngineReadiness),
+            }
+        }
+        Err(ClientError::EngineReadiness)
+    }
+
     fn capabilities(&self) -> ModeCapabilities {
         ModeCapabilities {
             tun: true,
