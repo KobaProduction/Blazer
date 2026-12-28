@@ -52,6 +52,8 @@ jobs:
         run: ./scripts/release-github.ps1 -Stage Build -Platform windows-x86_64
       - name: Check XHTTP imports and loopback with the packaged BlazeCore
         shell: pwsh
+        env:
+          BLAZER_TEST_BLAZECORE_CHANNEL: ${{ github.event_name == 'pull_request' && 'nightly' || inputs.channel }}
         run: |
           $env:BLAZER_TEST_BLAZECORE_EXE = (Resolve-Path "$env:RUNNER_TEMP/blazer-release-output/client/blazecore.exe").Path
           $filters = 'approved_blazecore_checks_imported_protocol_and_transport_mappings', 'xray_xhttp'

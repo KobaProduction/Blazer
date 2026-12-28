@@ -55,7 +55,11 @@ pub(super) fn trusted_binary() -> PathBuf {
         path.is_absolute(),
         "fixture must use an absolute engine path"
     );
-    assert_eq!(file_sha256(&path), Ok(APPROVED_ENGINE_SHA256.to_owned()));
+    let spec = crate::core_channels::test_engine_spec(&path);
+    assert_eq!(
+        file_sha256(&path),
+        Ok(spec.expected_sha256.to_ascii_uppercase())
+    );
     path
 }
 
@@ -82,13 +86,9 @@ pub(super) fn cancellation() -> Cancellation {
     Cancellation::new(Arc::new(CancellationSignal::default()), 1)
 }
 
-fn pinned_engine(root: &FixtureRoot, binary: &Path) -> BlazeCoreProcess {
+pub(super) fn pinned_engine(root: &FixtureRoot, binary: &Path) -> BlazeCoreProcess {
     BlazeCoreProcess::new(
-        TrustedEngineSpec {
-            source_path: binary.to_owned(),
-            expected_sha256: APPROVED_ENGINE_SHA256.into(),
-            expected_version: APPROVED_ENGINE_VERSION.into(),
-        },
+        crate::core_channels::test_engine_spec(binary),
         root.0.clone(),
         0,
     )

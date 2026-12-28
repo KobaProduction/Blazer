@@ -23,6 +23,7 @@ jobs:
       contents: read
     outputs:
       channel: ${{ steps.candidate.outputs.channel }}
+      core-commit: ${{ steps.pin.outputs.commit }}
       apple-signing: ${{ steps.apple.outputs.enabled }}
     steps:
       - name: Select a current release candidate
@@ -53,6 +54,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the release inputs before building
+        id: pin
         if: steps.candidate.outputs.channel != ''
         shell: pwsh
         env:
@@ -68,9 +70,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Stable requires a commit merged into main.' }
           }
           . ./scripts/blazecore-release-input.ps1
-          foreach ($platform in 'windows-x86_64', 'linux-x86_64', 'android-arm64') {
-            Get-BlazeCorePin $env:BLAZER_RELEASE_CHANNEL $platform | Out-Null
-          }
+          # Get-BlazeCorePin validates all platforms for this channel.
+          $pin = Get-BlazeCorePin $env:BLAZER_RELEASE_CHANNEL
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT "commit=$($pin.commit)"
       - name: Select the Apple signing policy for this channel
         id: apple
         if: steps.candidate.outputs.channel != ''
@@ -242,6 +244,7 @@ jobs:
     with:
       channel: ${{ needs.preflight.outputs.channel }}
       lane: ${{ matrix.lane }}
+      core-commit: ${{ needs.preflight.outputs.core-commit }}
 
   publish:
     needs: [preflight, windows, linux, android, apple]

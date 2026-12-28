@@ -7,9 +7,10 @@ use vpn_application::client::EngineRuntime;
 use vpn_application::client::{ClientEnginePort, ClientNormalizerPort};
 
 use super::*;
-use crate::client_engine::import_tests::{FixtureRoot, cancellation, trusted_binary};
+use crate::client_engine::import_tests::{
+    FixtureRoot, cancellation, pinned_engine, trusted_binary,
+};
 use crate::client_engine::managed_tunnel::document;
-use crate::client_engine::{APPROVED_ENGINE_SHA256, APPROVED_ENGINE_VERSION, TrustedEngineSpec};
 use crate::client_normalize::SubscriptionNormalizer;
 
 fn profile(port: u16) -> ProxyProfile {
@@ -27,7 +28,7 @@ fn managed_tun_sends_selected_traffic_and_stops_under_blazer_ownership() {
     let target = Ipv4Addr::new(198, 51, 100, 213);
     let port = relay.local_addr().unwrap().port();
     let root = FixtureRoot::new();
-    let mut engine = fixture_engine(&root);
+    let mut engine = pinned_engine(&root, &trusted_binary());
     let cancel = cancellation();
     let profile = profile(port);
     start_fixture(&mut engine, &profile, target, &cancel);
@@ -98,18 +99,6 @@ fn answer_probe(listener: &TcpListener, runtime_root: &std::path::Path) {
     stream
         .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .unwrap();
-}
-
-fn fixture_engine(root: &FixtureRoot) -> BlazeCoreProcess {
-    BlazeCoreProcess::new(
-        TrustedEngineSpec {
-            source_path: trusted_binary(),
-            expected_sha256: APPROVED_ENGINE_SHA256.into(),
-            expected_version: APPROVED_ENGINE_VERSION.into(),
-        },
-        root.0.clone(),
-        0,
-    )
 }
 
 fn start_peer(root: &FixtureRoot, relay: TcpListener) -> std::thread::JoinHandle<()> {

@@ -9,13 +9,16 @@ on:
       channel:
         required: true
         type: string
+      core-commit:
+        required: true
+        type: string
 
 permissions:
   actions: read
   contents: read
 
 env:
-  CORE_COMMIT: ae79ec132b9261d01f79be01162097b999461483
+  CORE_COMMIT: ${{ inputs.core-commit }}
   CHANNEL: ${{ inputs.channel }}
   APPLE_TARGET: ${{ inputs.lane == 'ios-device' && 'aarch64-apple-ios' || 'aarch64-apple-darwin' }}
 
@@ -46,6 +49,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: |
+          [[ "$CORE_COMMIT" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$CORE_COMMIT" ]]
           rustup toolchain install 1.99.1 --profile minimal --component llvm-tools --target "$APPLE_TARGET"
           pwsh -NoProfile -File downstream/scripts/build.ps1 -Target "$APPLE_TARGET" -Release
           cd "downstream/artifacts/$APPLE_TARGET/release"

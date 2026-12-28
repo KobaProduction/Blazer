@@ -126,6 +126,18 @@ fn pin(channel: ReleaseChannel) -> Result<Pin, &'static str> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn test_engine_spec(path: &Path) -> TrustedEngineSpec {
+    let channel = match std::env::var("BLAZER_TEST_BLAZECORE_CHANNEL") {
+        Ok(value) => ReleaseChannel::parse(&value).expect("unknown BlazeCore test channel"),
+        Err(std::env::VarError::NotPresent) => ReleaseChannel::Nightly,
+        Err(error) => panic!("invalid BlazeCore test channel: {error}"),
+    };
+    pin(channel)
+        .expect("approved BlazeCore test release")
+        .specification(path.to_owned())
+}
+
 fn channel_name(channel: ReleaseChannel) -> &'static str {
     match channel {
         ReleaseChannel::Stable => "stable",

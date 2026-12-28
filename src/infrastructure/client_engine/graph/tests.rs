@@ -149,7 +149,7 @@ fn a_block_outbound_cannot_be_silently_used_as_a_proxy_group_member() {
 #[test]
 #[ignore = "requires the pinned Windows BlazeCore binary via BLAZER_TEST_BLAZECORE_EXE"]
 fn native_blazecore_accepts_full_graph_for_proxy_and_managed_tun() {
-    let executable = trusted_engine();
+    let executable = crate::client_engine::import_tests::trusted_binary();
     let directory =
         std::env::temp_dir().join(format!("blazer-graph-render-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
@@ -298,16 +298,6 @@ fn local_rules() -> Vec<RouteRule> {
             action: RouteAction::Direct,
         },
     ]
-}
-#[cfg(windows)]
-fn trusted_engine() -> std::path::PathBuf {
-    let executable =
-        std::path::PathBuf::from(std::env::var_os("BLAZER_TEST_BLAZECORE_EXE").unwrap());
-    assert_eq!(
-        super::super::file_sha256(&executable).unwrap(),
-        super::super::APPROVED_ENGINE_SHA256
-    );
-    executable
 }
 #[cfg(windows)]
 fn check_native(path: &std::path::Path, executable: &std::path::Path, document: &[u8]) {
